@@ -1,0 +1,88 @@
+---
+type: Repository Guide
+title: Quest 3S SteamOS
+description: Port of the Steam Frame build of SteamOS to the Meta Quest 3S, for headsets with an unlocked bootloader.
+status: draft
+tags: [steamos, meta-quest-3s, linux, arm64]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-12T23:35:02Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-12T23:35:02Z
+---
+
+# Quest 3S SteamOS
+
+This repository ports the Steam Frame build of SteamOS to the Meta Quest 3S, whose board name is `panther`. The port targets the small number of Quest 3S units in circulation with an unlocked bootloader. Unfortunately, a retail unit ships with a locked bootloader, and the port, therefore, does not apply to it. Do note the work in this repo is done in part manually and in part through agentic workflows and coding agents.
+
+The usual way to play Steam games on a Quest is to stream them from a PC. This port runs SteamOS on the headset itself, with the same root file system as the Steam Frame. FEX translates x86 code to ARM64, Proton runs Windows games, and Mesa Turnip drives the Adreno 740 GPU. Earlier ports run the Steam Frame build on the Quest 1 and the Quest 2.
+
+The headset uses the Qualcomm XR2 Gen 2 chip, which Qualcomm names `anorak`. The nearest chip with mainline Linux support is the SM8550. Meta publishes the GPL kernel source for the Quest 3S, with the device trees for each board revision. Every write to the headset starts from a verified backup of every partition, and every new image boots from memory first.
+
+| Area | Coverage |
+|---|---|
+| Headset | Meta Quest 3S, board `panther`, with an unlocked and critical unlocked bootloader |
+| Firmware | Horizon OS userdebug builds and user builds, on either A/B slot |
+| Kernel | Meta's GPL kernel for the Quest 3S, branch `oculus-quest3s-kernel-master` of `facebookincubator/oculus-linux-kernel` |
+| Root file system | The SteamOS root file system of the Steam Frame, with Steam, SteamVR, gamescope, FEX and Mesa Turnip |
+| Boot | An Android boot image, which the bootloader loads with `fastboot boot` |
+
+## 1. Headset Check
+
+    adb shell getprop ro.build.type               # userdebug or user
+    adb shell getprop ro.boot.flash.locked        # 0 on an unlocked unit
+    adb shell getprop ro.boot.verifiedbootstate   # orange on an unlocked unit
+    adb reboot bootloader
+    fastboot oem device-info                      # Device unlocked: true, Device critical unlocked: true
+    fastboot getvar unlocked-reboot-count
+    fastboot reboot
+
+Each command reads a value and changes nothing. The check reboots the headset two times. The Android platform tools give `adb` and `fastboot`.
+
+## 2. Concepts
+
+**Unlocked unit.** A Quest 3S whose bootloader reports `Device unlocked: true`. The bootloader reads the unlock from a token that Meta signs for one serial number. Only Meta can make a token, and the token lets the bootloader load an image that Meta did not sign.
+
+**Unlocked boot count.** The token carries a count of unlocked boots, and `fastboot oem device-info` reports it. The bootloader relocks the unit when the count reaches 0. On the reference unit, the count stayed at 99 after four reboots.
+
+**Slot.** The headset holds two copies of its firmware, in slot `a` and slot `b`. The bootloader starts the active slot. Both slots share the `userdata` partition, and a user build of Android 14 cannot read the data of an Android 12 build.
+
+## 3. Hardware
+
+The reference unit is a `panther` PVT1.2 board. The live device tree and the drivers of Horizon OS v71 give each row.
+
+| Block | Part | Mainline Linux |
+|---|---|---|
+| SoC | Qualcomm XR2 Gen 2, `qcom,anorak`, soc id 549, 6 Cortex-A78C cores | Not supported. The SM8550 is the nearest supported chip |
+| GPU | Adreno 740v3, chip id `0x43050b00` | Mesa lists it as `FD740v3` |
+| Display | One LCD, 1920x3664, two DSI links with DSC, 72 to 120 Hz | The `msm` driver supports DSI and DSC. A panel driver is absent |
+| Backlight | A Meta backlight controller, with `mp3314a` and `tps65132` | Not supported |
+| Wi-Fi | Qualcomm QCA6490, PCI `17cb:1103` | `ath11k` |
+| Audio | Two `max98388` amplifiers, with the ADSP | `max98388` |
+| USB | DWC3, with `pmic_glink` and `ucsi_glink` | Supported on the SM8550 |
+| Battery | `bq27z561` fuel gauge | `bq27xxx` |
+| SyncBoss | A Nordic nRF52833 on SPI, for the IMU, the controllers and camera sync | Not supported |
+
+## 4. Rules
+
+**Never relock the bootloader.** A relock needs a new token from Meta to undo, and a relocked unit with a userdebug build is reported to stop at boot.
+
+**Never send these bootloader commands: `oem lock`, `oem lock critical`, `oem set-retail-device`, `oem set-production-mode`, `oem set-sensorlock`, `oem reset-devinfo`.** The strings of the bootloader show that they relock the unit, write a fuse or erase the unlock state.
+
+**Back up every partition before the first write to the headset.** The `persist`, `frp` and `keystore` partitions are unique to each unit, and no firmware package holds them.
+
+**Test each new image with `fastboot boot` before a flash.** The command loads the image into memory and writes nothing. A reboot returns the headset to its installed firmware.
+
+**Never run the flash scripts of the Steam Frame image against the headset.** They are Qualcomm emergency download (EDL) tools, and they rewrite whole storage units of a different device.
+
+**Never commit a binary from Valve or Meta.** The Steam Frame image and the Horizon OS firmware are proprietary. Each user supplies their own copy.
+
+## 5. Limitations
+
+| Limitation | Reason |
+|---|---|
+| Retail units are out of scope | A retail unit ships with a locked bootloader, and no public method unlocks it |
+| The Steam Frame kernel does not boot on the headset | It supports the SM8650 alone, and it does not include `ath11k` for the QCA6490 |
+| Head and controller tracking depend on Meta's software | Meta's tracking is closed software that runs in Horizon OS, and Meta does not publish its source |
+| This commit holds no kernel image or boot image | The port starts from the hardware survey above |
