@@ -3,7 +3,8 @@
 // It describes the panel to SteamVR so that vrcompositor drives it in direct mode through Vulkan
 // (VK_KHR_display on Mesa's display code, Turnip on KGSL): one 1920x3664 display, both eyes stacked,
 // each eye's image rotated by 270 degrees on the panel, with Meta's own lens model for the Quest 3S (see Lens below,
-// docs/design/prd-31-lens-model.md).
+// docs/design/prd-31-lens-model.md), and the time from vsync to photons from Meta's description of the panel's
+// backlight flashes (see Display timing below).
 //
 // Head pose: Meta's tracker (trackingservice, in the Android base) writes the head state into a shared memory
 // region; q3s-trackbridge hands its file descriptor over the abstract socket @q3s-trackbridge, and a pose thread
@@ -27,6 +28,7 @@
 #include <cstring>
 #include <thread>
 
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -107,6 +109,75 @@ void ToTexture(EVREye eye, float px, float py, float out[2])
 	out[1] = (-y * s - t) / (b - t);
 }
 }  // namespace lens
+
+// Display timing: the time from vsync to photons, from Meta's own description of the panel (prd-31, display
+// timing). Meta's kernel gives the current mode's vertical timing and the backlight flash of each eye, in lines
+// from the start of the vsync pulse:
+//   vsync_timing      "<vsync pulse + back porch>,<active lines>,<front porch>@<Hz>"
+//   backlight_timing  "<flash length>,<slice 0 (right eye) start>,<slice 1 (left eye) start>", a start past the frame
+//                     end written modulo vtotal; Meta's runtime adds vtotal to slice 1 when it is below slice 0.
+// Meta's runtime puts each eye's photons at the middle of its flash. The vsync time that SteamVR gets (the DRM
+// vblank timestamp, the display engine's MDP vsync) is the start of the programmable fetch, F lines before the
+// vsync pulse: the kernel's programmable_fetch_get_num_lines with this SoC's constants (SDE 9.3: 60 prefill lines
+// at 60 Hz, scaled to the panel's top rate of 120 Hz, and the fetch start delayed by one line).
+namespace timing {
+constexpr const char *kVsyncTiming = "/sys/class/drm/card0-sde-crtc-0/vsync_timing";
+constexpr const char *kBacklightTiming = "/sys/class/drm/card0-sde-crtc-0/backlight_timing";
+constexpr int kPrefillLines = 60 * 120 / 60;
+
+struct Panel {
+	int sync, active, porch, hz;     // vsync_timing
+	int flash, slice0, slice1;       // backlight_timing
+	bool operator==(const Panel &o) const { return !memcmp(this, &o, sizeof(*this)); }
+};
+
+struct Photons {
+	int fetch;                       // F, lines
+	double right, left, mean;        // seconds from the vsync time
+};
+
+bool ReadLine(const char *path, char *buf, size_t size)
+{
+	const int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	const ssize_t n = read(fd, buf, size - 1);
+	close(fd);
+	if (n <= 0)
+		return false;
+	buf[n] = 0;
+	return true;
+}
+
+bool Read(Panel *p)
+{
+	char buf[64];
+	*p = {};
+	return ReadLine(kVsyncTiming, buf, sizeof(buf)) &&
+	       sscanf(buf, "%d,%d,%d@%d", &p->sync, &p->active, &p->porch, &p->hz) == 4 &&
+	       ReadLine(kBacklightTiming, buf, sizeof(buf)) &&
+	       sscanf(buf, "%d,%d,%d", &p->flash, &p->slice0, &p->slice1) == 3 &&
+	       p->sync > 0 && p->active > 0 && p->porch > 0 && p->hz > 0 && p->flash > 0 && p->slice0 > 0 && p->slice1 > 0;
+}
+
+Photons Compute(const Panel &p)
+{
+	const int vtotal = p.sync + p.active + p.porch;
+	// programmable_fetch_get_num_lines: the whole front porch if it is shorter than needed, and 2 lines if the
+	// vsync pulse and back porch alone cover the prefill; then one line less for the delayed fetch start.
+	const int lines = p.sync >= kPrefillLines ? 2 : p.porch < kPrefillLines - p.sync ? p.porch : kPrefillLines - p.sync;
+	const int slice1 = p.slice1 < p.slice0 ? p.slice1 + vtotal : p.slice1;
+	const double line = 1.0 / ((double)vtotal * p.hz);
+	Photons t;
+	t.fetch = lines - 1;
+	t.right = (t.fetch + p.slice0 + 0.5 * p.flash) * line;
+	t.left = (t.fetch + slice1 + 0.5 * p.flash) * line;
+	// One value for both eyes (OpenVR has no per-eye time): the mean.
+	t.mean = 0.5 * (t.right + t.left);
+	return t;
+}
+}  // namespace timing
+
 // Meta's tracking origin is where tracking started. Until the floor comes from Meta's map (later task), driver
 // space is raised by this height, so that a headset started on the head is at about standing height.
 constexpr double kOriginHeight = 1.6;
@@ -190,9 +261,11 @@ public:
 		VRProperties()->SetFloatProperty(c, Prop_UserIpdMeters_Float, lens::kStop.iad);
 		VRProperties()->SetInt32Property(c, Prop_DistortionMeshResolution_Int32, lens::kMeshResolution);
 		VRProperties()->SetFloatProperty(c, Prop_UserHeadToEyeDepthMeters_Float, 0.0f);
-		// The backlight flashes after the frame has been scanned out: about one frame from vsync to photons
-		// (placeholder until it is measured from Meta's backlight timing, task 31).
-		VRProperties()->SetFloatProperty(c, Prop_SecondsFromVsyncToPhotons_Float, 1.0f / kRefreshHz);
+		// Vsync to photons from Meta's panel description (timing above), kept up to date by UpdateTiming.
+		panel_ = {};
+		next_timing_ = next_timing_log_ = 0;
+		timing_failed_ = false;
+		UpdateTiming();
 		VRProperties()->SetBoolProperty(c, Prop_IsOnDesktop_Bool, false);
 		VRProperties()->SetBoolProperty(c, Prop_DisplayDebugMode_Bool, false);
 		// Global settings this headset needs, applied below the user's settings (as the Frame's
@@ -253,6 +326,46 @@ public:
 		if (id_ != k_unTrackedDeviceIndexInvalid && !tracked_.load(std::memory_order_relaxed)) {
 			DriverPose_t p = GetPose();
 			VRServerDriverHost()->TrackedDevicePoseUpdated(id_, p, sizeof(p));
+		}
+	}
+
+	// Called on each vrserver frame; reads the panel's timing once a second. The kernel changes it at each mode
+	// change and when the panel temperature moves the backlight flashes (a few lines); SteamVR gets each change,
+	// as the Frame's driver_cv does with its panel's value.
+	void UpdateTiming()
+	{
+		const double now = Now(CLOCK_MONOTONIC);
+		if (id_ == k_unTrackedDeviceIndexInvalid || now < next_timing_)
+			return;
+		next_timing_ = now + 1.0;
+		timing::Panel p;
+		const bool ok = timing::Read(&p);
+		PropertyContainerHandle_t c = VRProperties()->TrackedDeviceToPropertyContainer(id_);
+		if (!ok) {
+			if (timing_failed_)
+				return;
+			// Until the panel's description can be read: one frame, as the flashes come at about the frame's end.
+			timing_failed_ = true;
+			if (panel_.hz == 0)
+				VRProperties()->SetFloatProperty(c, Prop_SecondsFromVsyncToPhotons_Float, 1.0f / kRefreshHz);
+			Log("q3s: cannot read or parse %s and %s; vsync to photons stays %s\n", timing::kVsyncTiming,
+			    timing::kBacklightTiming, panel_.hz ? "at the last value" : "one frame");
+			return;
+		}
+		timing_failed_ = false;
+		if (p == panel_)
+			return;
+		// The flashes move by a few lines a second while the panel warms up: log a new mode at once, otherwise
+		// at most once a minute.
+		const bool mode = p.sync != panel_.sync || p.active != panel_.active || p.porch != panel_.porch || p.hz != panel_.hz;
+		panel_ = p;
+		const timing::Photons t = timing::Compute(p);
+		VRProperties()->SetFloatProperty(c, Prop_SecondsFromVsyncToPhotons_Float, (float)t.mean);
+		if (mode || now >= next_timing_log_) {
+			next_timing_log_ = now + 60.0;
+			Log("q3s: vsync to photons %.3f ms (right eye %.3f, left eye %.3f); panel %d,%d,%d@%d, backlight %d,%d,%d, "
+			    "fetch %d lines\n", t.mean * 1e3, t.right * 1e3, t.left * 1e3, p.sync, p.active, p.porch, p.hz, p.flash,
+			    p.slice0, p.slice1, t.fetch);
 		}
 	}
 
@@ -474,6 +587,9 @@ private:
 
 	std::atomic<bool> running_{false}, tracked_{false};
 	std::thread thread_;
+	timing::Panel panel_ = {};       // the last panel timing given to SteamVR (vrserver's thread only)
+	double next_timing_ = 0, next_timing_log_ = 0;
+	bool timing_failed_ = false;
 	uint32_t id_ = k_unTrackedDeviceIndexInvalid;
 	VRInputComponentHandle_t proximity_ = k_ulInvalidInputComponentHandle;
 	Display display_;
@@ -497,6 +613,7 @@ public:
 	void RunFrame() override
 	{
 		hmd_.UpdatePose();
+		hmd_.UpdateTiming();
 		VREvent_t event;
 		while (VRServerDriverHost()->PollNextEvent(&event, sizeof(event))) {
 		}
