@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Measure SteamVR's frame pacing on the running headset: dropped, reprojected and mispresented frames and the
 # compositor's GPU time, once a second, next to the kernel's count of committed frames (frametiming.cpp).
-# Needs SteamVR running (q3s-steamvr.service) and docker (context colima-q3s-build). The OpenVR header (BSD licence)
+# Needs SteamVR running (steamvr.service in the session) and docker (context colima-q3s-build). The OpenVR header (BSD licence)
 # is fetched from Valve's OpenVR SDK at the tag driver_q3s uses; the program loads the headset's own libopenvr_api.so.
 # Usage: tools/frametiming/run.sh <work dir> [seconds]      Environment: Q3S_HOST (default root@10.42.0.1)
 set -euo pipefail
