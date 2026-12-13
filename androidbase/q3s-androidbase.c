@@ -281,10 +281,11 @@ static const char *fw_blocked[] = { "syncboss", "jedi", "lcon", "ruby", "archive
 	"barista", "cobalt", "captouch", "nrf", "unwind", "downgrade", "elk", "fwupdate" };
 
 // VINTF manifest fragments of HALs that the base never runs: power, thermal and clocks (Meta's perf_service), the
-// display composers and the GPU control HAL, whose hardware SteamOS owns, and Android's stats service (statsd:
-// there is no telemetry collection here). Hidden, they are not declared, and a client's HIDL getService() returns
-// at once instead of waiting forever for a HAL that never starts.
-static const char *vintf_blocked[] = { "perfservice", "graphics.composer", "display.composer", "gpucontrol", "frameworks.stats" };
+// display composers and the GPU control HAL, whose hardware SteamOS owns, Meta's sensor lock HAL (never run: see
+// the design's safety rules), and Android's stats service (statsd: there is no telemetry collection here).
+// Hidden, they are not declared, and a client's getService() returns at once instead of waiting forever for a
+// HAL that never starts.
+static const char *vintf_blocked[] = { "perfservice", "graphics.composer", "display.composer", "gpucontrol", "sensorlock", "frameworks.stats" };
 
 #define LIST(a) a, sizeof(a) / sizeof(a[0])
 
