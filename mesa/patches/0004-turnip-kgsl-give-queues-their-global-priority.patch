@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ciprian-Florin Ifrim
+ <94687473+CiprianFlorin-Ifrim@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 07:35:25 +0000
+Subject: [PATCH] turnip/kgsl: give queues their global priority
+
+Turnip on KGSL offered one queue priority and created every context at KGSL's default, so a high-priority queue (SteamVR's compositor) could not preempt a long low-priority submission (Steam's interface).
+
+KGSL context priorities run from 1 (highest) to 15; 0 means unset and becomes 8. KGSL dispatches them to its ringbuffers in groups of four, so 1, 4, 8 and 12 give four distinct rings for REALTIME, HIGH, MEDIUM and LOW. KGSL allows them to any UID while userspace has not set its privileged UID list. Offer the four priorities and create each context with its value. The sparse queue keeps the default.
+---
+ src/freedreno/vulkan/tu_knl_kgsl.cc | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
+index 822205c39..fd4128356 100644
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -54,13 +54,24 @@ safe_ioctl(int fd, unsigned long request, void *arg)
+    return ret;
+ }
+ 
++/* KGSL context priorities run from 1 (highest) to 15; 0 means "not set" and becomes 8. KGSL dispatches
++ * them to its ringbuffers in groups of four, so one value per group gives four distinct rings, highest
++ * first: REALTIME, HIGH, MEDIUM (KGSL's default), LOW. queue->priority is 0 (REALTIME) to 3 (LOW).
++ * KGSL lets any UID ask for any of them while userspace has not set a privileged UID list.
++ */
++static const uint32_t kgsl_context_priority[] = { 1, 4, 8, 12 };
++
+ static int
+ kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
+ {
++   /* The sparse queue's priority is 0 because drm/msm requires it; on KGSL it keeps the default. */
++   const uint32_t prio = queue->type == TU_QUEUE_SPARSE ?
++      0 : kgsl_context_priority[CLAMP(queue->priority, 0, 3)];
+    struct kgsl_drawctxt_create req = {
+       .flags = KGSL_CONTEXT_SAVE_GMEM |
+               KGSL_CONTEXT_NO_GMEM_ALLOC |
+-              KGSL_CONTEXT_PREAMBLE,
++              KGSL_CONTEXT_PREAMBLE |
++              (prio << KGSL_CONTEXT_PRIORITY_SHIFT),
+    };
+ 
+    int ret = safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_CREATE, &req);
+@@ -2332,7 +2343,7 @@ tu_knl_kgsl_load(struct tu_instance *instance, int fd)
+ 
+    device->has_raytracing = tu_kgsl_get_raytracing(fd);
+ 
+-   device->submitqueue_priority_count = 1;
++   device->submitqueue_priority_count = ARRAY_SIZE(kgsl_context_priority);
+    
+    device->timeline_type = vk_sync_timeline_get_type(&vk_kgsl_sync_type);
+ 
