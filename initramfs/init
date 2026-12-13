@@ -14,9 +14,13 @@
 export PATH=/bin
 /bin/busybox --install -s /bin
 
-mkdir -p /proc /sys /dev /tmp /run /var/lib/misc /etc /vendor /vendor_dlkm /odm
+mkdir -p /proc /sys /dev /tmp /run /var/lib/misc /etc /vendor /vendor_dlkm /odm /odm_dlkm
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
+# Firmware requests that miss /vendor/firmware fall back to a userspace helper (Android's ueventd
+# answers at once). Without one, each such request waits 60 s: the DSI display's optional dsi_prop
+# held the panel probe until after the regulator cleanup at about 30 s, so the panel rails went off.
+echo 1 > /sys/class/firmware/timeout 2>/dev/null
 # The kernel has no devtmpfs (Android's ueventd makes the nodes), so /dev is a tmpfs, and
 # mkdevs creates a node for every device in /sys/dev. It runs again after each stage.
 mount -t tmpfs -o mode=0755 tmpfs /dev
@@ -147,12 +151,19 @@ mount_lp() {
 mount_lp vendor_a 5852464 /dev/loop0 /vendor
 mount_lp vendor_dlkm_a 6682096 /dev/loop1 /vendor_dlkm
 mount_lp odm_a 2048 /dev/loop2 /odm
+mount_lp odm_dlkm_a 207072 /dev/loop3 /odm_dlkm
 
 if grep -q "393100085900611" /vendor/build.prop 2>/dev/null; then
   log "vendor build.prop matches v71"
   echo -n /vendor/firmware > /sys/module/firmware_class/parameters/path
   log "firmware path $(cat /sys/module/firmware_class/parameters/path)"
   load_modules /vendor_dlkm/lib/modules /vendor_dlkm/lib/modules/modules.blocklist
+  # Meta's own drivers live in odm_dlkm, which Android's init.insmod.sh loads after vendor_dlkm:
+  # the LCD bias regulator (tps65132), the backlight (mp3314, blu_fw_driver), the fan
+  # (pwm-tach-fan), SyncBoss, the speaker amplifiers and more. They must load before the kernel
+  # switches off unclaimed regulators about 30 s after boot, or the panel rails go down and the
+  # display stays deferred (tps65132 and mp3314 then fail with -107).
+  load_modules /odm_dlkm/lib/modules ""
   mkdevs
 else
   log "vendor build.prop does not match v71, vendor_dlkm modules not loaded"
