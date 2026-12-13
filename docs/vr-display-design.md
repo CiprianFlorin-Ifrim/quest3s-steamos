@@ -90,7 +90,7 @@ Each is a short test of a stated expectation, not an exploration.
 | V2 | Flip events carry timestamps once vblank interrupts are on; they match `/sys/class/drm/card0-sde-crtc-0/vsync_event` | `q3s-kms flip` with a CRTC sequence request first |
 | V3 | No stale lower-half picture when `wsi_display` reuses a buffer after one flip | `vkcube --wsi display` and SteamVR's compositor, by eye |
 | V4 | A KGSL timeline created by one process can be waited on and signalled by another | Read `kgsl_timeline.c` access rules first, then a two-process test |
-| V5 | vrcompositor selects DSI-1 by the EDID values the HMD driver reports | vrcompositor log. Result 2026-12-13: vrcompositor 2.17.10 selects by the window size from `GetWindowBounds` (or a display named "Valve Corporation"), not by EDID; it selects DSI-1 at 1920x3664 at 90 Hz and shows the SteamVR scene (screen grab; user check pending) |
+| V5 | vrcompositor selects DSI-1 by the EDID values the HMD driver reports | vrcompositor log. Result 2026-12-13: vrcompositor 2.17.10 selects by the window size from `GetWindowBounds` (or a display named "Valve Corporation"), not by EDID; it selects DSI-1 at 1920x3664 at 90 Hz and shows the SteamVR scene (screen grab, and confirmed by the user on the panel) |
 | V6 | The lens model | Not per unit and not in the system partitions: Meta's runtime is the updatable app `com.oculus.vrruntimeservice` on userdata. Persist holds the per-unit decenter for the three IPD stops (`screen_offset.json`); `vendor_a/build.prop` holds the SDE hardware CAC constants (`vendor.display.cac_*`). Derive the geometric model from the runtime app (read from Android) or measure it. Open: method to be chosen by the user |
 
 ## Order of work
