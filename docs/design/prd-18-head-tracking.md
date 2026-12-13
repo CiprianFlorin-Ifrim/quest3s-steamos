@@ -1,6 +1,8 @@
 # Head Tracking Design
 
-Status: proposed 2026-12-13, waiting for the user's approval. Task 18 in TASKS.md.
+Task 18 in TASKS.md.
+
+Status: approach approved by the user on 2026-12-13 (option A, as a system component with a binder client, not a copy of the quest2-steamos sandbox). The details below follow the research of the same day; the risks in "Open points" are checked first.
 
 ## Goal
 
@@ -47,41 +49,98 @@ quest2-steamos runs Meta's tracking services on Linux. It mounts the headset's A
 | B. Valve's `XRService` | The Frame's own stack | Cannot run: SoC check, Valve's camera driver and SPI IMU, Valve's signed DSP images |
 | C. An open SLAM (Basalt in Monado, as OQVR) on the raw cameras and IMU | Open code; OQVR shows it works on a Quest 2 | Needs our own camera capture for the 3S cameras and our own IMU reader on SyncBoss; OQVR rates its result "works with limits"; SteamVR would need a bridge from Monado |
 
-Recommendation: option A.
+Chosen: option A. Meta's programs are ordinary arm64 Linux programs built against bionic, so they run directly on our kernel at full speed; what they need around them is bionic and Meta's libraries (from the read-only partitions), binder (already in our kernel), the binder name services, and Android properties and logging. Running them in glibc processes (as libhybris does) would still need binder between them and would mix two C libraries in one process; recompiling needs Meta's source.
 
-## Design for option A
+## The client interface
 
-All new code is ours, written for the 3S, in C (shell only for mounts and the start sequence). quest2-steamos is the reference for what is needed, not a source to copy.
+`trackingservice` has a proper client path, which Meta's own runtime uses:
 
-1. **Island.** A start script mounts the headset's `system_a`, `system_ext_a`, `vendor_a`, `odm_a` and `product_a` read only (from `super` through device-mapper, as dm-linear tables read from the partition metadata) in a private mount namespace, with `/data`, `/vision` and `/dev/socket` as RAM folders. Nothing is written to a headset partition, and persist stays read only.
-2. **Android services.** In a chroot with Android's linker: `servicemanager`, `hwservicemanager`, `vndservicemanager`, `cdsprpcd`, the graphics allocator, the sensors service, `cameramuxmodeservice`, `mrsystemservice`, `trackingservice`. Only these are started. Android's `init` is never run, so no `.rc` script runs.
-3. **Shim.** A preload library in C for what Android's `init` gives a service: system properties, the log socket, and refusal of any request for a service that is not on the list.
-4. **Pose reader.** A C program that reads `TSHeadTracker` read only, picks the newest valid `HeadTrackingStateV5`, and publishes it in `/dev/shm` with a seqlock. Layout to be confirmed from the 3S `libposeprediction.so`.
-5. **SteamVR driver.** `driver_q3s` reads the pose from `/dev/shm`, predicts it to the time SteamVR asks for, and reports it with `TrackedDevicePoseUpdated`. It falls back to the fixed pose when no fresh pose comes.
+- It serves `oculus.internal.tracking.IMemoryBrokerService/default` itself. `IMemoryBrokerService::getSharedMemoryFileDescriptor(ITrackingServiceClient, SharedMemoryType, ...)` returns a file descriptor for a shared-memory region; `registerSharedMemory` and `unregisterClient` manage clients, and `IMemoryBrokerClient::onMemoryReallocation` tells a client when a region moves.
+- The region types (`SharedMemoryType`) are `HEAD_TRACKER`, `CONTROLLER`, `HAND_TRACKER`, `BODY_TRACKER`, `EYE_TRACKER`, `FACE_TRACKER` and more. The head region holds `HeadTrackingStateV5` entries (`libposeprediction.so`: `checkHeadTrackingStateValidV5`, `extrapolateHeadTrackingStateToTimeV5`); the controller region holds `ControllerTrackingStateV6`.
+- Meta ships the client side as `system_ext/lib64/libmemorybrokerclient.so` (`memorybroker::ClientConnection(name)`, `ClientConnection::getSharedMemory(SharedMemoryType, size)`) and `memorybrokerservice-aidl-V2-ndk_platform.so`.
+
+## Client checks in trackingservice
+
+Read from the 3S `trackingservice` (disassembly and strings):
+
+- To identify a client, it asks the `permission` service (`IPermissionController`, which the Java system server provides on Android) for the packages of the caller's UID. With no package (a native client) it reads `/proc/<pid>/cmdline` and uses that as the client's name. Without the `permission` service, or with no name at all, it stops with a fatal assert ("Cannot get permission service", "Unknown native client with uid: %d, pid: %d").
+- It uses `checkCallingPermission` for named permissions. The named list covers maps, anchors, colocation, eye, face and avatar data (`com.oculus.permission.ACCESS_TRACKING_ENV`, `USE_ANCHOR_API`, `EYE_TRACKING`, `FACE_TRACKING`, `CODEC_AVATAR` and others) and `android.permission.DUMP` and `RECORD_AUDIO`. Head and controller poses are not in it.
+- It uses AppOps (`AppOpsManager::startOpNoThrow`, `checkOp`) for some operations ("Access denied. Failed to start AppOp %d for package %s").
+- It also looks up `oculus.internal.power.IVrPowerManager/default` (the tracker waits for its RUNNING state) and `OVRRemoteService` (the controller list), the two framework services quest2-steamos had to stand in for on the Quest 2.
+
+So a native `permission` service is required, and the power manager and the remote service must answer. These are small native services in our supervisor, not a Java framework.
+
+## Design
+
+All new code is ours and written for the 3S. It is in C, except the bridge, which uses Meta's C++ client library and so is C++ (OpenVR's driver interface is C++ too).
+
+### Components
+
+| Component | Language | Runs as | What it does |
+|---|---|---|---|
+| `q3s-android-base` | C | systemd unit | Prepares the base: device-mapper targets for the logical partitions in `super` (read only), mounts them in a private mount namespace, binderfs, RAM folders for `/data`, `/vision`, `/dev/socket`, covers for firmware (see Safety) |
+| `q3s-supervisor` | C (bionic, built with the NDK) | inside the base, as Android's `init` would be | Property service (the property areas and `/dev/socket/property_service`, filled from the partitions' `build.prop` files and `property_contexts`), the log socket (`/dev/socket/logdw`, lines to the journal), starts and watches the allow-listed services with the user, groups, capabilities, limits and task profile of their `.rc` entries; refuses every other start request |
+| Native stand-ins | C (bionic) | in the supervisor | `permission` (packages for a UID: none for native clients; `checkPermission`: granted only to the allow-listed clients and permissions), `IVrPowerManager` (reports RUNNING; follows SteamVR's standby later), `OVRRemoteService` (the paired controllers, from the sensors service; no pairing, firmware or OTA calls) and AppOps if the checks show that it is needed |
+| Meta's services | Meta's binaries | inside the base | `servicemanager`, `hwservicemanager`, `vndservicemanager`, `cdsprpcd`, the graphics allocator (camera buffers only), the sensors service, `cameramuxmodeservice`, `mrsystemservice`, `trackingservice` |
+| `q3s-trackbridge` | C++ (bionic, Meta's client library) | inside the base, as its own allow-listed client | Connects as a tracking client, gets the `HEAD_TRACKER` (later `CONTROLLER`, `HAND_TRACKER`) file descriptors from `getSharedMemoryFileDescriptor`, and hands them to SteamVR's side over a Unix socket (`SCM_RIGHTS`), again after `onMemoryReallocation` |
+| `driver_q3s` | C++ (OpenVR) | in vrserver | Receives the descriptors, maps them read only, reads the newest valid `HeadTrackingStateV5` on each frame (orientation, position, velocities, accelerations, timestamp), reports it with its velocities so that SteamVR predicts, and falls back to the fixed pose when no fresh state comes |
+
+The pose path is zero-copy: Meta's tracker writes the state into the region and the driver reads it from the same memory. No program copies poses, nothing polls, and no program reads another process's memory.
+
+### Isolation
+
+- The base runs in its own mount namespace and a user namespace. Android's `system` user is UID 1000, which is `steamos` on SteamOS, so the namespace maps Android's UIDs onto a dedicated range on SteamOS.
+- udev rules give that range access to the devices the services need, and nothing more: the SyncBoss nodes, the camera nodes (`media*`, `video*`, `v4l-subdev*`), `cvp`, the FastRPC and DSP nodes, `kgsl-3d0`, `dma_heap`, `powerstate_mgr0`, `vd6281`.
+- Meta's services never see the SteamOS root or the display; SteamVR keeps the panel.
+
+### Performance
+
+- Meta's scheduling for the tracker (`task_profiles trackingPolicy`, `ioprio rt 4`, `capabilities SYS_NICE` in `trackingservice.rc`; the `tracking` cpuset in `init.anorak.cgroup.rc` and `task_profiles.json`) becomes a systemd slice with the same CPUs, priorities and IO class.
+- The DSP and EVA offload works as on Android, through Meta's `cdsprpcd` and the kernel's `msm_eva`.
+- Each service gets Android's open-file limit (32768); quest2-steamos found that the tracker runs out of descriptors for camera buffers with systemd's default of 1024.
+
+### Lifecycle
+
+- systemd orders the units: base, supervisor, sensors service, tracking service, bridge. Each one restarts on failure, and the supervisor reports to systemd's watchdog.
+- vrserver can start before tracking and survive its restarts: the driver keeps the fixed pose until the bridge hands over a region, and goes back to it if the state stops changing.
+
+### Later tasks on the same base
+
+The same client path gives `CONTROLLER` (task 17), `HAND_TRACKER` (task 33, with `oculus.internal.tracking.IHandTrackingService`) and `BODY_TRACKER`.
 
 ## Safety
 
 These are part of the design, not options:
 
-- **No firmware update.** Meta's `fw_init` (`odm/bin/fw_init`) is never started. The firmware folders are covered so that no SyncBoss, controller or camera firmware image is visible, and the SyncBoss firmware-update sysfs files are bound to `/dev/null`. The shim refuses `syncboss_input_update_firmware` and any request to start `fw_init`.
-- **No sensor lock.** `vendor.oculus.hardware.sensorlock-service` is never started, and the shim refuses requests for it.
-- **No writes to the headset's storage.** Partitions mounted read only; `/data`, `/vision` and Meta's scratch areas are RAM folders; persist stays read only (`blockdev --setro`).
-- **Isolation.** A private mount namespace; everything it mounts goes away when it stops.
-- **One step at a time.** First the service managers only, then the sensors service with a 60 s limit and its log checked, then the tracking service.
-- **Nothing from Meta in the repository.** Meta's programs run from the headset's own partitions at run time.
+- **No firmware update.** Meta's `fw_init` (`odm/bin/fw_init`) is never started. The firmware folders the services can see are covered so that no SyncBoss, controller or camera firmware image is visible, and the SyncBoss firmware-update sysfs files are bound to `/dev/null`. The supervisor refuses any request to start `fw_init` or a firmware tool, and the `OVRRemoteService` stand-in has no firmware, OTA or pairing calls.
+- **No sensor lock.** `vendor.oculus.hardware.sensorlock-service` is never started, and the supervisor refuses requests for it.
+- **No writes to the headset's storage.** The partitions are mounted read only; `/data`, `/vision` and Meta's scratch areas are RAM folders; persist stays read only (`blockdev --setro`).
+- **Allow lists everywhere.** Only the listed services start; only the listed clients and permissions are granted.
+- **One step at a time,** with the checks below; each step can be stopped and leaves nothing behind.
+- **Nothing from Meta in the repository.** Meta's programs and libraries run from the headset's own partitions at run time; ours are built from source.
+
+## Open points, checked first
+
+| Id | Question | How |
+|---|---|---|
+| R1 | Does `getSharedMemoryFileDescriptor` serve a native client that holds no `ITrackingServiceClient` from Meta's runtime, or must the bridge register as a full client first? | Read the 3S `trackingservice` code around the memory broker; then try it on the headset |
+| R2 | Which operations use AppOps, and does head tracking need an AppOps service? | Read the `startOpNoThrow` callers; then check the service's log for "Failed to start AppOp" |
+| R3 | What does `cameramuxmodeservice` and `mrsystemservice` need from the framework? | Their strings and service lookups; their logs on the first start |
+| R4 | Does the 3S `HeadTrackingStateV5` have the Quest 2 layout (size 0xa0, time at +0x60)? | `libposeprediction.so` of the 3S |
 
 ## Checks
 
 | Id | Expectation | Test |
 |---|---|---|
-| T1 | The 3S partitions mount read only from `super`, and Meta's programs start under Android's linker in the chroot | `servicemanager` stays up; `service list` answers |
-| T2 | The sensors service opens SyncBoss and the cameras and streams IMU data, with no firmware update | its log; `/sys/.../syncboss0` state; no write to firmware sysfs files |
-| T3 | `trackingservice` publishes `TSHeadTracker` with valid `HeadTrackingStateV5` entries | the pose reader prints a valid, changing pose when the headset moves |
+| T1 | The base mounts the 3S partitions read only from `super`, and the service managers run under the supervisor | `service list` answers; no write to any partition |
+| T2 | The sensors service opens SyncBoss and the cameras and streams IMU data, with no firmware update | its log; the SyncBoss state; the firmware sysfs files untouched |
+| T3 | `trackingservice` reaches RUNNING and the bridge gets the `HEAD_TRACKER` descriptor | the bridge prints a valid, changing `HeadTrackingStateV5` when the headset moves |
 | T4 | SteamVR follows the head | the view moves with the head, by the user's eyes |
 
 ## Order of work
 
-1. Partition mounts from `super` (read only) and the island skeleton; check T1.
-2. Shim and the service list; the sensors service; check T2.
-3. `trackingservice` and the pose reader; check T3.
-4. The driver change; check T4.
+1. Answer R1 to R4 from the 3S binaries.
+2. `q3s-android-base` and `q3s-supervisor` with the service managers; check T1.
+3. The stand-ins and the sensors service; check T2.
+4. `trackingservice` and `q3s-trackbridge`; check T3.
+5. The driver change and the systemd units; check T4.
