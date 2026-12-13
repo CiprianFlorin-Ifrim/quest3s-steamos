@@ -1,30 +1,28 @@
-// q3s-trackbridge: a tracking client of Meta's trackingservice, through its memory broker.
+// q3s-trackbridge: a tracking client of Meta's trackingservice, through its memory broker, and the hand-off of the
+// head tracking region to SteamVR's driver.
 //
-// It registers its own ITrackingServiceClient binder, asks IMemoryBrokerService for the file descriptor of a shared
-// memory region (getSharedMemoryFileDescriptor, code 1, with the region type as a byte) and maps it read only.
+// It registers its own ITrackingServiceClient binder, asks IMemoryBrokerService for the file descriptor of the
+// HEAD_TRACKER region (getSharedMemoryFileDescriptor, code 1, with the region type as a byte) and checks it.
 // Interface details come from Meta's NDK library memorybrokerservice-aidl-V2-ndk_platform.so: the reply is a status
-// header, a non-null marker, then a MemoryAllocation (size, ParcelFileDescriptor, three int32). Region types from
-// trackingservice: CONTROLLER 3, HAND_TRACKER 6, HEAD_TRACKER 7.
+// header, a non-null marker, then a MemoryAllocation (size, ParcelFileDescriptor, total size, data size, data
+// offset). Region types from trackingservice: CONTROLLER 3, HAND_TRACKER 6, HEAD_TRACKER 7. The broker gives the
+// region only to the client with VR focus, which q3s-standins gives to this program by name.
 //
-// This first stage reads the head region and reports what it holds, for check T3 of prd-18: the allocation, then
-// the newest head state twice a second. Layout of the head region, from Meta's reader (libheadtracker.oculus.so,
-// getSharedMemory(HEAD_TRACKER, 5552)); the data starts at the allocation's offset (16):
-//   +0x0000  u32 sequence, u32 sequence copy        seqlock of the newest state (bit 0 picks the copy)
-//   +0x0008  HeadTrackingStateV5[2] (0xa0 bytes each) the newest state, double buffered
-//   +0x0148  history used for interpolation (not read here)
-//   +0x15a0  u32 sequence, u32 sequence copy, i32[2]  seqlock of the tracking status (1: tracking)
-// HeadTrackingStateV5: valid byte at 0x00, orientation quaternion (x, y, z, w) at 0x10, position (m) at 0x20,
-// time (ns, tracking clock) at 0x60.
+// Then it serves the descriptor to driver_q3s over an abstract Unix socket, as include/q3s_headregion.h describes
+// (with the region layout). The driver maps the region itself, so no program copies poses. When Meta's tracker
+// dies, the region goes with it: the bridge exits, the supervisor starts it again, and the driver's connection
+// closes, so it connects again for the new region.
 //
-// It runs inside the Android base (bionic, Meta's libbinder_ndk), as user system. VR focus (the access rule of the
-// memory broker) is given to this program by name in q3s-standins.
-// Usage: q3s-trackbridge [seconds]
+// It runs inside the Android base (bionic, Meta's libbinder_ndk), as user system.
+// Usage: q3s-trackbridge                 serve the region
+//        q3s-trackbridge --print <s>     print the newest state twice a second for <s> seconds (check T3), then exit
 #include <android/binder_ibinder.h>
 #include <android/binder_parcel.h>
 #include <android/binder_status.h>
 #include <dlfcn.h>
 #include <errno.h>
-#include <math.h>
+#include <poll.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -32,20 +30,21 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "q3s_headregion.h"
 
 #define BROKER_NAME "oculus.internal.tracking.IMemoryBrokerService/default"
 #define BROKER_DESCRIPTOR "oculus.internal.tracking.IMemoryBrokerService"
 #define CLIENT_DESCRIPTOR "oculus.internal.tracking.ITrackingServiceClient"
 #define BROKER_GET_SHARED_MEMORY_FD 1
 #define REGION_HEAD_TRACKER 7
-
-#define HTS_SIZE 0xa0
-#define HEAD_DATA_SIZE 5552
-#define HEAD_STATUS 0x15a0
 #define ASHMEM_GET_SIZE _IO(0x77, 4)   // the broker's regions are ashmem: fstat gives no size
+#define MAX_PEERS 8
 
 static AIBinder *(*sm_wait)(const char *);
 
@@ -53,26 +52,27 @@ static void *on_create(void *args) { return args; }
 static void on_destroy(void *data) { (void)data; }
 
 // ITrackingServiceClient has no methods of its own; it only names the client to the broker.
-static binder_status_t client_tx(AIBinder *b, transaction_code_t code, const AParcel *in, AParcel *out)
-{
-	(void)b; (void)code; (void)in; (void)out;
-	return STATUS_UNKNOWN_TRANSACTION;
-}
-
 static binder_status_t no_tx(AIBinder *b, transaction_code_t code, const AParcel *in, AParcel *out)
 {
 	(void)b; (void)code; (void)in; (void)out;
 	return STATUS_UNKNOWN_TRANSACTION;
 }
 
-static double now_s(void)
+static void on_broker_death(void *cookie)
+{
+	(void)cookie;
+	fprintf(stderr, "q3s-trackbridge: trackingservice died; exiting so that the region is asked for again\n");
+	_exit(1);
+}
+
+static double clock_s(clockid_t id)
 {
 	struct timespec t;
-	clock_gettime(CLOCK_MONOTONIC, &t);
+	clock_gettime(id, &t);
 	return t.tv_sec + t.tv_nsec * 1e-9;
 }
 
-// Ask the broker for one region. Returns the descriptor, or -1. size_out gets the mapped size.
+// Ask the broker for one region. Returns the descriptor, or -1. fields: total size, data size, data offset.
 static int get_region(AIBinder *broker, AIBinder *client, int8_t type, int32_t fields[3])
 {
 	AParcel *in = NULL, *out = NULL;
@@ -93,7 +93,7 @@ static int get_region(AIBinder *broker, AIBinder *client, int8_t type, int32_t f
 	AParcel_readInt32(out, &psize);
 	if (AParcel_readParcelFileDescriptor(out, &fd) != STATUS_OK) fd = -1;
 	for (int i = 0; i < 3; i++) AParcel_readInt32(out, &fields[i]);
-	printf("q3s-trackbridge: region %d: fd %d, parcelable size %d, fields %d %d %d\n", type, fd, psize, fields[0], fields[1], fields[2]);
+	printf("q3s-trackbridge: region %d: total %d, data %d at offset %d\n", type, fields[0], fields[1], fields[2]);
 done:
 	if (st) AStatus_delete(st);
 	AParcel_delete(out);
@@ -107,53 +107,132 @@ static float qlen2(const uint8_t *p)
 	return q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
 }
 
-// Meta's seqlock read of a double-buffered value: read the copy that "sequence copy" points at, then accept it when
-// "sequence" still matches; else read the other copy and check again.
-static uint32_t seq_load(const uint8_t *p)
-{
-	return __atomic_load_n((const uint32_t *)p, __ATOMIC_ACQUIRE);
-}
-
-static uint32_t read_latest(const uint8_t *base, size_t value_off, size_t size, void *out)
-{
-	uint32_t s = seq_load(base + 4);
-	for (;;) {
-		memcpy(out, base + value_off + (s & 1) * size, size);
-		__atomic_thread_fence(__ATOMIC_ACQUIRE);
-		uint32_t now = seq_load(base);
-		if (now == s) return s;
-		memcpy(out, base + value_off + (~now & 1) * size, size);
-		__atomic_thread_fence(__ATOMIC_ACQUIRE);
-		s = seq_load(base);
-		if (s == now) return s;
-	}
-}
-
 static void print_state(int round, uint32_t seq, int32_t status, const uint8_t *e)
 {
 	float q[4], p[3];
 	int64_t t;
-	memcpy(q, e + 0x10, 16);
-	memcpy(p, e + 0x20, 12);
-	memcpy(&t, e + 0x60, 8);
+	memcpy(q, e + Q3S_HTS_ORIENTATION, 16);
+	memcpy(p, e + Q3S_HTS_POSITION, 12);
+	memcpy(&t, e + Q3S_HTS_TIME, 8);
 	printf("round %d: seq %u, status %d, valid %d, t %.6f s, q (%.5f %.5f %.5f %.5f) |q|^2 %.5f, p (%.4f %.4f %.4f) m\n",
-	       round, seq, status, e[0], t * 1e-9, q[0], q[1], q[2], q[3], qlen2(e + 0x10), p[0], p[1], p[2]);
+	       round, seq, status, e[Q3S_HTS_VALID], t * 1e-9, q[0], q[1], q[2], q[3], qlen2(e + Q3S_HTS_ORIENTATION), p[0], p[1], p[2]);
 	fflush(stdout);
+}
+
+// The clock of the state times: the one that the newest state's time is closest to (Meta calls it the tracking
+// clock). Both are read around the state; the newest state is at most a few milliseconds old.
+static int state_clock(const uint8_t *data)
+{
+	uint8_t s[Q3S_HTS_SIZE];
+	int64_t t;
+	q3s_read_latest(data, Q3S_HEAD_STATE_OFFSET, Q3S_HTS_SIZE, s);
+	memcpy(&t, s + Q3S_HTS_TIME, 8);
+	double mono = clock_s(CLOCK_MONOTONIC) - t * 1e-9, boot = clock_s(CLOCK_BOOTTIME) - t * 1e-9;
+	printf("q3s-trackbridge: newest state is %.3f ms behind CLOCK_MONOTONIC, %.3f ms behind CLOCK_BOOTTIME\n", mono * 1e3, boot * 1e3);
+	return (mono >= -0.001 && mono < 0.1) ? CLOCK_MONOTONIC : (boot >= -0.001 && boot < 0.1) ? CLOCK_BOOTTIME : -1;
+}
+
+static int print_mode(const uint8_t *data, double seconds)
+{
+	double start = clock_s(CLOCK_MONOTONIC), end = start + seconds;
+	uint32_t first = 0;
+	int round = 0;
+	while (clock_s(CLOCK_MONOTONIC) < end) {
+		uint8_t state[Q3S_HTS_SIZE];
+		int32_t status = 0;
+		uint32_t seq = q3s_read_latest(data, Q3S_HEAD_STATE_OFFSET, Q3S_HTS_SIZE, state);
+		q3s_read_latest(data + Q3S_HEAD_STATUS_OFFSET, 8, sizeof(status), &status);
+		if (round == 0) first = seq;
+		print_state(round++, seq, status, state);
+		usleep(500 * 1000);
+	}
+	uint8_t state[Q3S_HTS_SIZE];
+	uint32_t last = q3s_read_latest(data, Q3S_HEAD_STATE_OFFSET, Q3S_HTS_SIZE, state);
+	double dt = clock_s(CLOCK_MONOTONIC) - start;
+	printf("q3s-trackbridge: %u state updates in %.1f s (%.0f Hz)\n", last - first, dt, (last - first) / dt);
+	return 0;
+}
+
+static int send_region(int peer, int fd, const struct q3s_region_msg *m)
+{
+	struct iovec iov = { (void *)m, sizeof(*m) };
+	union { char buf[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } u;
+	struct msghdr msg = { 0 };
+	msg.msg_iov = &iov;
+	msg.msg_iovlen = 1;
+	msg.msg_control = u.buf;
+	msg.msg_controllen = sizeof(u.buf);
+	struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+	c->cmsg_level = SOL_SOCKET;
+	c->cmsg_type = SCM_RIGHTS;
+	c->cmsg_len = CMSG_LEN(sizeof(int));
+	memcpy(CMSG_DATA(c), &fd, sizeof(int));
+	return sendmsg(peer, &msg, MSG_NOSIGNAL) == (ssize_t)sizeof(*m) ? 0 : -1;
+}
+
+static int serve(int fd, const struct q3s_region_msg *m)
+{
+	int ls = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+	struct sockaddr_un a = { .sun_family = AF_UNIX };
+	memcpy(a.sun_path + 1, Q3S_REGION_SOCKET, strlen(Q3S_REGION_SOCKET));
+	socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + strlen(Q3S_REGION_SOCKET));
+	if (ls < 0 || bind(ls, (struct sockaddr *)&a, alen) < 0 || listen(ls, 4) < 0) {
+		fprintf(stderr, "q3s-trackbridge: socket @%s: %s\n", Q3S_REGION_SOCKET, strerror(errno));
+		return 1;
+	}
+	printf("q3s-trackbridge: serving the head region on @%s\n", Q3S_REGION_SOCKET);
+	fflush(stdout);
+	struct pollfd pf[1 + MAX_PEERS];
+	int npeers = 0;
+	for (;;) {
+		pf[0] = (struct pollfd){ ls, POLLIN, 0 };
+		if (poll(pf, (nfds_t)(1 + npeers), -1) < 0) { if (errno == EINTR) continue; return 1; }
+		for (int i = npeers; i >= 1; i--) {
+			if (!(pf[i].revents & (POLLHUP | POLLERR | POLLIN))) continue;
+			char b[16];
+			if ((pf[i].revents & POLLIN) && recv(pf[i].fd, b, sizeof(b), MSG_DONTWAIT) > 0) continue;   // nothing is expected
+			close(pf[i].fd);
+			pf[i] = pf[npeers--];
+			printf("q3s-trackbridge: a client left (%d connected)\n", npeers);
+		}
+		if (!(pf[0].revents & POLLIN)) continue;
+		int p = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
+		if (p < 0) continue;
+		struct ucred cr;
+		socklen_t cl = sizeof(cr);
+		if (getsockopt(p, SOL_SOCKET, SO_PEERCRED, &cr, &cl) < 0 || (cr.uid != 0 && cr.uid != 1000)) {
+			fprintf(stderr, "q3s-trackbridge: refused a client (pid %d, uid %d)\n", cr.pid, (int)cr.uid);
+			close(p);
+			continue;
+		}
+		if (npeers == MAX_PEERS || send_region(p, fd, m) < 0) {
+			fprintf(stderr, "q3s-trackbridge: could not serve pid %d: %s\n", cr.pid, npeers == MAX_PEERS ? "too many clients" : strerror(errno));
+			close(p);
+			continue;
+		}
+		pf[1 + npeers++] = (struct pollfd){ p, POLLIN, 0 };
+		printf("q3s-trackbridge: gave the head region to pid %d, uid %d (%d connected)\n", cr.pid, (int)cr.uid, npeers);
+		fflush(stdout);
+	}
 }
 
 int main(int argc, char **argv)
 {
-	double seconds = argc > 1 ? atof(argv[1]) : 5;
+	double print_seconds = argc > 2 && !strcmp(argv[1], "--print") ? atof(argv[2]) : 0;
+	setvbuf(stdout, NULL, _IOLBF, 0);
 	void *h = dlopen("libbinder_ndk.so", RTLD_NOW);
 	sm_wait = h ? (AIBinder *(*)(const char *))dlsym(h, "AServiceManager_waitForService") : NULL;
-	if (!sm_wait) { fprintf(stderr, "q3s-trackbridge: no AServiceManager_waitForService\n"); return 1; }
+	void (*pool_start)(void) = h ? (void (*)(void))dlsym(h, "ABinderProcess_startThreadPool") : NULL;
+	if (!sm_wait || !pool_start) { fprintf(stderr, "q3s-trackbridge: libbinder_ndk lacks a platform symbol\n"); return 1; }
+	pool_start();   // a binder thread delivers the death notice
 
-	AIBinder_Class *client_cls = AIBinder_Class_define(CLIENT_DESCRIPTOR, on_create, on_destroy, client_tx);
+	AIBinder_Class *client_cls = AIBinder_Class_define(CLIENT_DESCRIPTOR, on_create, on_destroy, no_tx);
 	AIBinder_Class *broker_cls = AIBinder_Class_define(BROKER_DESCRIPTOR, on_create, on_destroy, no_tx);
 	AIBinder *client = AIBinder_new(client_cls, NULL);
 	AIBinder *broker = sm_wait(BROKER_NAME);
 	if (!broker || !AIBinder_associateClass(broker, broker_cls)) { fprintf(stderr, "q3s-trackbridge: no memory broker\n"); return 1; }
-	printf("q3s-trackbridge: connected to %s\n", BROKER_NAME);
+	AIBinder_DeathRecipient *death = AIBinder_DeathRecipient_new(on_broker_death);
+	if (AIBinder_linkToDeath(broker, death, NULL) != STATUS_OK) { fprintf(stderr, "q3s-trackbridge: cannot watch trackingservice\n"); return 1; }
 
 	int32_t fields[3] = { 0 };
 	int fd = -1;
@@ -162,37 +241,27 @@ int main(int argc, char **argv)
 		if (fd < 0) sleep(1);
 	}
 	if (fd < 0) return 1;
-	struct stat st;
-	long long size = 0;
-	int ashmem = ioctl(fd, ASHMEM_GET_SIZE, 0);
-	if (ashmem > 0) size = ashmem;
-	else if (fstat(fd, &st) == 0 && st.st_size > 0) size = st.st_size;
-	printf("q3s-trackbridge: region size %lld (ashmem %d)\n", size, ashmem);
-	if (size <= 0) { fprintf(stderr, "q3s-trackbridge: region has no size\n"); return 1; }
+	int size = ioctl(fd, ASHMEM_GET_SIZE, 0);
+	if (size <= 0) { struct stat st; size = fstat(fd, &st) == 0 ? (int)st.st_size : 0; }
+	if (size <= 0 || fields[1] != (int32_t)Q3S_HEAD_DATA_SIZE || fields[2] < 0 || fields[2] + fields[1] > size) {
+		fprintf(stderr, "q3s-trackbridge: unexpected head region (size %d, data %d at %d)\n", size, fields[1], fields[2]);
+		return 1;
+	}
 	const uint8_t *m = mmap(NULL, (size_t)size, PROT_READ, MAP_SHARED, fd, 0);
 	if (m == MAP_FAILED) { fprintf(stderr, "q3s-trackbridge: mmap: %s\n", strerror(errno)); return 1; }
-	st.st_size = size;
-	printf("q3s-trackbridge: head region mapped read only, %lld bytes\n", size);
-	printf("  first 64 bytes:");
-	for (int i = 0; i < 64 && i < st.st_size; i++) printf("%s%02x", i % 16 ? " " : "\n   ", m[i]);
-	printf("\n");
-
-	if (fields[1] != HEAD_DATA_SIZE || fields[2] < 0 || fields[2] + HEAD_DATA_SIZE > size) { fprintf(stderr, "q3s-trackbridge: unexpected head region layout\n"); return 1; }
 	const uint8_t *data = m + fields[2];
-	double start = now_s(), end = start + seconds;
-	uint32_t first = 0;
-	int round = 0;
-	while (now_s() < end) {
-		uint8_t state[HTS_SIZE];
-		int32_t status = 0;
-		uint32_t seq = read_latest(data, 8, HTS_SIZE, state);
-		read_latest(data + HEAD_STATUS, 8, sizeof(status), &status);
-		if (round == 0) first = seq;
-		print_state(round++, seq, status, state);
-		usleep(500 * 1000);
+	if (print_seconds > 0) return print_mode(data, print_seconds);
+
+	// The tracker fills the region once it runs; wait for a valid state before naming the clock.
+	uint8_t s[Q3S_HTS_SIZE];
+	for (int i = 0; i < 300; i++) {
+		q3s_read_latest(data, Q3S_HEAD_STATE_OFFSET, Q3S_HTS_SIZE, s);
+		if (s[Q3S_HTS_VALID]) break;
+		usleep(100 * 1000);
 	}
-	uint8_t state[HTS_SIZE];
-	uint32_t last = read_latest(data, 8, HTS_SIZE, state);
-	printf("q3s-trackbridge: %u state updates in %.1f s (%.0f Hz)\n", last - first, now_s() - start, (last - first) / (now_s() - start));
-	return 0;
+	int clock = state_clock(data);
+	if (clock < 0) { fprintf(stderr, "q3s-trackbridge: the state times follow neither CLOCK_MONOTONIC nor CLOCK_BOOTTIME\n"); return 1; }
+	struct q3s_region_msg msg = { Q3S_REGION_MAGIC, Q3S_REGION_VERSION, REGION_HEAD_TRACKER, (uint32_t)size, (uint32_t)fields[2],
+		(uint32_t)fields[1], clock, 0 };
+	return serve(fd, &msg);
 }

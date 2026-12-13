@@ -30,7 +30,7 @@ if [ -n "$NDK" ]; then
 fi
 if [ -n "$NDK" ]; then
   clang --target=aarch64-linux-android31 --sysroot="$T/sysroot" -resource-dir="$T/lib/clang/18" --rtlib=compiler-rt --unwindlib=none \
-    -fuse-ld=lld -O2 -Wall -Wextra -o "$OUT/q3s-trackbridge" "$HERE/q3s-trackbridge.c" -lbinder_ndk -ldl -lm
+    -fuse-ld=lld -O2 -Wall -Wextra -I "$HERE/../include" -o "$OUT/q3s-trackbridge" "$HERE/q3s-trackbridge.c" -lbinder_ndk -ldl
   echo "built $OUT/q3s-trackbridge"
 fi
 if [ -n "$NDK" ]; then
