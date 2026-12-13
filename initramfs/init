@@ -325,6 +325,15 @@ ExecStart=/bin/sh -c 'for p in $$(pgrep --parent 2 "^(card0-crtc|crtc_event:|crt
 WantedBy=multi-user.target
 EOF
   ln -sf /etc/systemd/system/q3s-display-priorities.service "$r/etc/systemd/system/multi-user.target.wants/q3s-display-priorities.service"
+  # q3sgpu, our GPU userspace (Mesa with Turnip on KGSL and the patches in mesa/patches), is carried in
+  # the boot ramdisk when the image was built with Q3SGPU_TAR. It replaces the Frame's Mesa at the same
+  # system paths, so every program finds it without VK_ICD_FILENAMES or LD_LIBRARY_PATH. The copy lands
+  # in the RAM overlay. -f replaces the Frame's own symlinks (libgbm.so.1 and others), which busybox cp -a
+  # alone refuses with "File exists".
+  if [ -d /q3sgpu ]; then
+    if cp -af /q3sgpu/. "$r/"; then log "q3sgpu installed ($(du -sk /q3sgpu | cut -f1) KiB)"
+    else log "q3sgpu: copy failed"; fi
+  fi
   # A copy of the init log for later reading.
   mkdir -p "$r/var/log/q3s" && cp $LOGFILE "$r/var/log/q3s/init.log"
 }
