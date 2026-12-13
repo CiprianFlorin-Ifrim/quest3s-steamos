@@ -316,9 +316,11 @@ prepare_root() {
     printf 'PermitRootLogin prohibit-password\nListenAddress 10.42.0.1\nAuthorizedKeysFile /etc/ssh/q3s_authorized_keys .ssh/authorized_keys\n' \
       > "$r/etc/ssh/sshd_config.d/90-q3s.conf"
   fi
-  # The USB link keeps its address in SteamOS too, whatever starts or stops.
+  # The USB link keeps its address in SteamOS too, whatever starts or stops. Its default route goes through
+  # the Mac, which shares its internet when tools/usb-internet.sh is on; metric 1024, so Wi-Fi
+  # (NetworkManager, 600) wins once it is up.
   mkdir -p "$r/etc/systemd/network" "$r/etc/systemd/system/multi-user.target.wants"
-  printf '[Match]\nName=usb0\n[Link]\nRequiredForOnline=no\n[Network]\nAddress=10.42.0.1/24\nLinkLocalAddressing=no\nConfigureWithoutCarrier=yes\nKeepConfiguration=static\n' > "$r/etc/systemd/network/10-q3s-usb0.network"
+  printf '[Match]\nName=usb0\n[Link]\nRequiredForOnline=no\n[Network]\nAddress=10.42.0.1/24\nLinkLocalAddressing=no\nConfigureWithoutCarrier=yes\nKeepConfiguration=static\n[Route]\nGateway=10.42.0.2\nMetric=1024\n' > "$r/etc/systemd/network/10-q3s-usb0.network"
   ln -sf /usr/lib/systemd/system/systemd-networkd.service "$r/etc/systemd/system/multi-user.target.wants/systemd-networkd.service"
   # Device access for the VR stack, which runs as user steamos. The modes are those of Meta's own
   # vendor/etc/ueventd.rc: /dev/kgsl-3d0 0666, and every dma-buf heap 0444 (Turnip on KGSL allocates
