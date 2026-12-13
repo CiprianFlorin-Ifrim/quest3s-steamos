@@ -16,7 +16,9 @@
 //   /dev/cpuset       Android's cpuset hierarchy (cgroup v1, cpuset only), and /dev/cgroup_info/cgroup.rc
 //   SyncBoss swd/update_firmware                 /dev/null bound over it (no microcontroller flashing)
 //   /sys/power/state wakeup_count wake_lock wake_unlock   RAM copies (SteamOS keeps power control)
-// On the SteamOS side it gives the SyncBoss control files to system, as Meta's init.anorak.rc does.
+//   /sys/class/backlight/panel0-backlight/brightness      RAM copy (SteamOS keeps the display)
+// On the SteamOS side it gives the SyncBoss control files and the status LED files to system, as Meta's init
+// scripts do.
 //   /proc /sys        proc, and SteamOS's /sys, with selinuxfs (SELinux has no policy loaded)
 // Everything it mounts belongs to its own mount namespace and goes away with the last process in it.
 //
@@ -406,6 +408,28 @@ static void syncboss_sysfs(void)
 	printf("SyncBoss control files given to system: %d\n", n);
 }
 
+// Meta's light HAL drives the status LED (red, green, blue) and the white camera indicator. Meta's sensors HAL asks
+// it to switch the status LED off while the tracking cameras run. Give it the files of these four LEDs that
+// Android's ueventd.rc (/sys/class/leds/*: delay_on, delay_off, breath, brightness, trigger) and the light HAL's
+// init script (max_brightness) give to system. The owner changes only, so SteamOS's "leds" group keeps its
+// access; the other LEDs (the camera torches) are not touched.
+static void led_sysfs(void)
+{
+	static const char *leds[] = { "red", "green", "blue", "white:indicator" };
+	static const char *files[] = { "delay_on", "delay_off", "breath", "brightness", "trigger", "max_brightness" };
+	int n = 0;
+	for (size_t i = 0; i < sizeof(leds) / sizeof(leds[0]); i++)
+		for (size_t j = 0; j < sizeof(files) / sizeof(files[0]); j++) {
+			char p[256];
+			struct stat st;
+			snprintf(p, sizeof(p), "/sys/class/leds/%s/%s", leds[i], files[j]);
+			if (stat(p, &st) < 0) continue;   // delay_on and delay_off exist only with the timer trigger
+			if (chown(p, 1000, (gid_t)-1) == 0) n++;
+			else fprintf(stderr, "q3s-androidbase: %s: %s\n", p, strerror(errno));
+		}
+	printf("LED files given to system: %d\n", n);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 5) { fprintf(stderr, "usage: q3s-androidbase <slot suffix> <root dir> <tools dir> <program> [args...]\n"); return 2; }
@@ -413,6 +437,7 @@ int main(int argc, char **argv)
 	snprintf(root, sizeof(root), "%s", argv[2]);
 
 	syncboss_sysfs();
+	led_sysfs();
 	if (unshare(CLONE_NEWNS) < 0) die("unshare(CLONE_NEWNS)");
 	do_mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
 	mkdir(root, 0755);
@@ -479,6 +504,9 @@ int main(int argc, char **argv)
 	shadow_sysfs("/sys/power/wakeup_count", "0\n");
 	shadow_sysfs("/sys/power/wake_lock", "\n");
 	shadow_sysfs("/sys/power/wake_unlock", "\n");
+	// SteamOS owns the display. Meta's light HAL opens the panel backlight at start (Android's backlight light,
+	// which only Android's system server would set); it gets a RAM copy.
+	shadow_sysfs("/sys/class/backlight/panel0-backlight/brightness", "255\n");
 	{
 		// The same file through the SPI device path, if the swd device is also listed there.
 		char p[256];
