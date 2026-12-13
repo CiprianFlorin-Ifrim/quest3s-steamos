@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build the SteamVR driver package driver_q3s for SteamOS on the Quest 3S (arm64).
-# Runs in ubuntu:24.04 arm64 (glibc 2.39, as SteamOS 0.3.0). The OpenVR driver header (BSD licence) is
-# fetched from Valve's OpenVR SDK at OPENVR_TAG, the newest SDK not newer than the image's SteamVR 2.17.10.
+# Runs in ubuntu:24.04 arm64 (glibc 2.39, as SteamOS 0.3.0) with the whole repository mounted (the driver includes
+# ../../include/q3s_headregion.h). The OpenVR driver header (BSD licence) is fetched from Valve's OpenVR SDK at
+# OPENVR_TAG, the newest SDK not newer than the image's SteamVR 2.17.10.
 # Usage: build.sh <output dir>     (writes <output dir>/q3s, the driver folder that SteamVR loads)
 set -euo pipefail
 OPENVR_TAG=v2.15.6
