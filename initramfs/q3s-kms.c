@@ -3,10 +3,15 @@
 //
 // Usage: q3s-kms [-t secs] [-m hz] [-p plane[,plane]] [-v] <command> [arg]
 //   report          Show connectors, modes, CRTCs, planes, driver limits and the backlight. Changes nothing.
+//   props           Print every property value of every connector, CRTC and plane, one per line, for diffs.
+//                   Blob properties print their length and a checksum. Changes nothing.
 //   show            Light the panel with a test pattern on two half-width planes (left and right half).
 //   single          The same pattern on one 1920-wide plane. On the Quest 3S panel the driver accepts it, but only a
 //                   strip at one edge shows the frame: this panel needs one plane per layer mixer (show).
 //   flip            A moving band with page flips; prints the flip timing every second.
+//   vsync           The same as flip, with a CRTC sequence event queued for every frame (as Mesa's display code
+//                   does), which turns vblank interrupts on. Compares the flip-event, sequence-event and SDE
+//                   hardware vsync times (/sys/class/drm/card0-sde-crtc-0/vsync_event).
 //   mode <hz>       The same as show, in the 1920x3664 mode with this refresh rate (120, 90, 80 or 72).
 //   cycle <n>       Turn the panel on and off n times (on for -t seconds, default 2).
 //   backlight <n>   Show the pattern and set the backlight to n (or "ramp": max to 0 and back), then restore it.
@@ -15,6 +20,9 @@
 //   -m hz     The refresh rate for show, single, flip, cycle and backlight (default: the panel's preferred mode).
 //   -p list   Use these plane ids instead of searching for planes the driver accepts.
 //   -v        Print every rejected plane layout.
+//   -H heap   Allocate the framebuffers from /dev/dma_heap/<heap> (Turnip on KGSL exports from "system"), fill
+//             them with the CPU under DMA_BUF_IOCTL_SYNC, and import them into msm_drm (PRIME), as the Vulkan
+//             display WSI does with GPU memory. Without -H they are msm_drm dumb buffers.
 // The picture is held until the timeout or Ctrl+C, then the panel is turned off. When a commit fails, the tool
 // repeats it as a TEST_ONLY commit with DRM debug logging on and prints the kernel's log for it.
 #define _GNU_SOURCE
@@ -25,6 +33,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-heap.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -44,7 +54,8 @@
 #define U64(p) ((uint64_t)(uintptr_t)(p))
 
 static volatile sig_atomic_t stop;
-static int verbose;
+static int verbose, heap_mode;
+static const char *heap_name = "system";
 
 static void on_signal(int sig) { (void)sig; stop = 1; }
 
@@ -377,6 +388,40 @@ static int fb_create(int fd, struct fb *f, uint32_t w, uint32_t h)
 	return 0;
 }
 
+static void draw_pattern(uint32_t *px, uint32_t stride, uint32_t w, uint32_t h);
+
+// A framebuffer on a dma-buf from /dev/dma_heap/system, drawn by the CPU with cache maintenance, imported by PRIME.
+static int fb_create_heap(int fd, struct fb *f, uint32_t w, uint32_t h)
+{
+	uint32_t pitch = w * 4;
+	uint64_t size = (uint64_t)pitch * h;
+	char hpath[128];
+	snprintf(hpath, sizeof(hpath), "/dev/dma_heap/%s", heap_name);
+	int hfd = open(hpath, O_RDONLY | O_CLOEXEC);
+	if (hfd < 0) return -errno;
+	struct dma_heap_allocation_data a = { .len = size, .fd_flags = O_RDWR | O_CLOEXEC };
+	int e = xioctl(hfd, DMA_HEAP_IOCTL_ALLOC, &a);
+	close(hfd);
+	if (e) return e;
+	void *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, (int)a.fd, 0);
+	if (px == MAP_FAILED) return -errno;
+	// Import first: the heap's DMA_BUF_IOCTL_SYNC maintains the caches only for devices already attached.
+	struct drm_prime_handle ph = { .fd = (int)a.fd };
+	if ((e = xioctl(fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &ph))) return e;
+	struct dma_buf_sync sync = { DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE };
+	if ((e = xioctl((int)a.fd, DMA_BUF_IOCTL_SYNC, &sync))) return e;
+	draw_pattern(px, w, w, h);
+	sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
+	if ((e = xioctl((int)a.fd, DMA_BUF_IOCTL_SYNC, &sync))) return e;
+	struct drm_mode_fb_cmd2 c = { .width = w, .height = h, .pixel_format = DRM_FORMAT_XRGB8888 };
+	c.handles[0] = ph.handle; c.pitches[0] = pitch;
+	if ((e = xioctl(fd, DRM_IOCTL_MODE_ADDFB2, &c))) return e;
+	close((int)a.fd);
+	*f = (struct fb){ w, h, pitch, ph.handle, c.fb_id, size, px };
+	printf("framebuffer on a %s dma-buf, drawn by the CPU, imported by PRIME\n", hpath);
+	return 0;
+}
+
 static void fb_destroy(int fd, struct fb *f)
 {
 	if (!f->id) return;
@@ -690,6 +735,40 @@ static void bl_write(long v)
 	write_file(path, buf);
 }
 
+static void dump_obj(const char *kind, uint32_t id, uint32_t type)
+{
+	static struct props p;
+	if (get_props(D.fd, id, type, &p)) return;
+	for (uint32_t i = 0; i < p.n; i++) {
+		struct drm_mode_get_property gp = { .prop_id = p.id[i] };
+		xioctl(D.fd, DRM_IOCTL_MODE_GETPROPERTY, &gp);
+		if ((gp.flags & DRM_MODE_PROP_BLOB) && p.val[i]) {
+			uint32_t len = 0, sum = 0;
+			char *b = get_blob(D.fd, (uint32_t)p.val[i], &len);
+			for (uint32_t k = 0; b && k < len; k++) sum = sum * 31 + (uint8_t)b[k];
+			free(b);
+			printf("%s %u %s = blob len %u sum %08x\n", kind, id, p.name[i], len, sum);
+		} else {
+			printf("%s %u %s = %llu\n", kind, id, p.name[i], (unsigned long long)p.val[i]);
+		}
+	}
+}
+
+static void cmd_props(void)
+{
+	uint32_t crtcs[16], conns[16], encs[16], planes[MAXPLANES];
+	struct drm_mode_card_res r = { 0 };
+	if (xioctl(D.fd, DRM_IOCTL_MODE_GETRESOURCES, &r)) return;
+	r.count_fbs = 0;
+	r.crtc_id_ptr = U64(crtcs); r.connector_id_ptr = U64(conns); r.encoder_id_ptr = U64(encs);
+	if (xioctl(D.fd, DRM_IOCTL_MODE_GETRESOURCES, &r)) return;
+	for (uint32_t i = 0; i < r.count_connectors; i++) dump_obj("connector", conns[i], DRM_MODE_OBJECT_CONNECTOR);
+	for (uint32_t i = 0; i < r.count_crtcs; i++) dump_obj("crtc", crtcs[i], DRM_MODE_OBJECT_CRTC);
+	struct drm_mode_get_plane_res pr = { .count_planes = MAXPLANES, .plane_id_ptr = U64(planes) };
+	if (xioctl(D.fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr)) return;
+	for (uint32_t i = 0; i < pr.count_planes && i < MAXPLANES; i++) dump_obj("plane", planes[i], DRM_MODE_OBJECT_PLANE);
+}
+
 static void cmd_report(void)
 {
 	char name[64] = "", date[64] = "", desc[128] = "";
@@ -704,6 +783,34 @@ static void cmd_report(void)
 
 struct flipstat { int frames, late; double min, max, sum, last; };
 
+static int vsync_mode;
+
+static int queue_sequence(void)
+{
+	struct drm_crtc_queue_sequence q = { .crtc_id = D.crtc, .flags = DRM_CRTC_SEQUENCE_RELATIVE, .sequence = 1 };
+	return xioctl(D.fd, DRM_IOCTL_CRTC_QUEUE_SEQUENCE, &q);
+}
+
+// SDE's hardware vsync time in ns (Meta's sysfs node: "VSYNC=<ns>"), or 0.
+static double sde_vsync_ms(void)
+{
+	char buf[128];
+	unsigned long long ns = 0;
+	if (read_file("/sys/class/drm/card0-sde-crtc-0/vsync_event", buf, sizeof(buf)) == 0)
+		sscanf(buf, "VSYNC=%llu", &ns);
+	return ns / 1e6;
+}
+
+struct offstat { int n; double sum, min, max; };
+
+static void off_add(struct offstat *o, double v)
+{
+	if (!o->n || v < o->min) o->min = v;
+	if (!o->n || v > o->max) o->max = v;
+	o->sum += v;
+	o->n++;
+}
+
 static void cmd_flip(const struct layout *l, struct fb *fbs, const uint32_t *base, double secs, int kfd)
 {
 	const uint32_t band = 48, step = 16;
@@ -713,8 +820,16 @@ static void cmd_flip(const struct layout *l, struct fb *fbs, const uint32_t *bas
 	double period = 1e3 / D.modes[cur_mode].vrefresh;
 	struct flipstat all = { 0, 0, 1e9, 0, 0, 0 }, sec = all;
 	double t_end = now_ms() + secs * 1e3, t_sec = now_ms(), draw_max = 0;
-	int events = 0;
+	int events = 0, flip_ts = 0;
+	struct flipstat seq_all = all;
+	struct offstat flip_seq = { 0 }, seq_hw = { 0 }, flip_seq_s = { 0 }, seq_hw_s = { 0 };
+	double last_seq = 0;
 	printf("flipping between %d buffers, band %u px moving %u px per frame, expected interval %.2f ms\n", nfb, band, step, period);
+	if (vsync_mode) {
+		int e = queue_sequence();
+		if (e) { printf("CRTC sequence event refused: %s\n", strerror(-e)); return; }
+		printf("vblank events on (CRTC_QUEUE_SEQUENCE for every frame)\n");
+	}
 	fflush(stdout);
 	while (!stop && (secs <= 0 || now_ms() < t_end)) {
 		int next = (cur + 1) % nfb;
@@ -744,9 +859,26 @@ static void cmd_flip(const struct layout *l, struct fb *fbs, const uint32_t *bas
 			ssize_t n = read(D.fd, ev, sizeof(ev));
 			for (ssize_t off = 0; n > 0 && off + (ssize_t)sizeof(struct drm_event) <= n;) {
 				struct drm_event *h = (struct drm_event *)(ev + off);
+				if (h->type == DRM_EVENT_CRTC_SEQUENCE) {
+					struct drm_event_crtc_sequence *cs = (struct drm_event_crtc_sequence *)h;
+					double t = cs->time_ns / 1e6, hw = sde_vsync_ms();
+					if (seq_all.last > 0) {
+						double d = t - seq_all.last;
+						seq_all.sum += d; seq_all.frames++;
+						if (d < seq_all.min) seq_all.min = d;
+						if (d > seq_all.max) seq_all.max = d;
+						if (d > period * 1.5) seq_all.late++;
+					}
+					seq_all.last = last_seq = t;
+					if (hw > 0) { off_add(&seq_hw, t - hw); off_add(&seq_hw_s, t - hw); }
+					int e = queue_sequence();
+					if (e) { printf("CRTC sequence event refused: %s\n", strerror(-e)); return; }
+				}
 				if (h->type == DRM_EVENT_FLIP_COMPLETE) {
 					struct drm_event_vblank *vb = (struct drm_event_vblank *)h;
 					double t = vb->tv_sec * 1e3 + vb->tv_usec / 1e3;
+					if (t > 0) flip_ts++;
+					if (t > 0 && last_seq > 0) { off_add(&flip_seq, t - last_seq); off_add(&flip_seq_s, t - last_seq); }
 					if (!events++) printf("first flip event: sequence %u, timestamp %u.%06u s%s\n", vb->sequence, vb->tv_sec, vb->tv_usec,
 							      t > 0 ? "" : " (no timestamp: using the time the event arrived)");
 					if (t <= 0) t = now_ms();
@@ -769,6 +901,12 @@ static void cmd_flip(const struct layout *l, struct fb *fbs, const uint32_t *bas
 		if (now_ms() - t_sec >= 1000) {
 			if (sec.frames) printf("  %d flips, interval avg %.2f ms (min %.2f, max %.2f), %d late, draw max %.1f ms\n", sec.frames,
 					       sec.sum / sec.frames, sec.min, sec.max, sec.late, draw_max);
+			if (vsync_mode && flip_seq_s.n)
+				printf("    flip event minus sequence event: avg %.3f ms (min %.3f, max %.3f)\n", flip_seq_s.sum / flip_seq_s.n, flip_seq_s.min, flip_seq_s.max);
+			if (vsync_mode && seq_hw_s.n)
+				printf("    sequence event minus SDE vsync: avg %.3f ms (min %.3f, max %.3f)\n", seq_hw_s.sum / seq_hw_s.n, seq_hw_s.min, seq_hw_s.max);
+			flip_seq_s = (struct offstat){ 0 };
+			seq_hw_s = (struct offstat){ 0 };
 			fflush(stdout);
 			double last = sec.last;
 			sec = (struct flipstat){ 0, 0, 1e9, 0, 0, last };
@@ -776,7 +914,14 @@ static void cmd_flip(const struct layout *l, struct fb *fbs, const uint32_t *bas
 			draw_max = 0;
 		}
 	}
-	printf("%d flip events received\n", events);
+	printf("%d flip events received, %d with a timestamp\n", events, flip_ts);
+	if (vsync_mode && seq_all.frames)
+		printf("sequence events: %d intervals, avg %.3f ms (min %.3f, max %.3f), %d late\n", seq_all.frames,
+		       seq_all.sum / seq_all.frames, seq_all.min, seq_all.max, seq_all.late);
+	if (vsync_mode && flip_seq.n)
+		printf("flip event minus sequence event: avg %.3f ms (min %.3f, max %.3f) over %d\n", flip_seq.sum / flip_seq.n, flip_seq.min, flip_seq.max, flip_seq.n);
+	if (vsync_mode && seq_hw.n)
+		printf("sequence event minus SDE vsync: avg %.3f ms (min %.3f, max %.3f) over %d\n", seq_hw.sum / seq_hw.n, seq_hw.min, seq_hw.max, seq_hw.n);
 	if (all.frames)
 		printf("total: %d flips, interval avg %.2f ms (%.1f Hz), min %.2f, max %.2f, %d late (over 1.5 frames)\n", all.frames,
 		       all.sum / all.frames, 1e3 / (all.sum / all.frames), all.min, all.max, all.late);
@@ -785,7 +930,7 @@ static void cmd_flip(const struct layout *l, struct fb *fbs, const uint32_t *bas
 
 static void usage(void)
 {
-	fprintf(stderr, "usage: q3s-kms [-t secs] [-m hz] [-p plane[,plane]] [-v] report|show|single|flip|mode <hz>|cycle <n>|backlight <n|ramp>\n");
+	fprintf(stderr, "usage: q3s-kms [-t secs] [-m hz] [-p plane[,plane]] [-v] report|props|show|single|flip|vsync|mode <hz>|cycle <n>|backlight <n|ramp>\n");
 	exit(2);
 }
 
@@ -794,12 +939,13 @@ int main(int argc, char **argv)
 	double secs = -1;
 	int hz = 0, c;
 	const char *force = NULL;
-	while ((c = getopt(argc, argv, "t:m:p:vh")) != -1) {
+	while ((c = getopt(argc, argv, "t:m:p:vH:h")) != -1) {
 		switch (c) {
 		case 't': secs = atof(optarg); break;
 		case 'm': hz = atoi(optarg); break;
 		case 'p': force = optarg; break;
 		case 'v': verbose = 1; break;
+		case 'H': heap_mode = 1; heap_name = optarg; break;
 		default: usage();
 		}
 	}
@@ -816,6 +962,7 @@ int main(int argc, char **argv)
 	if ((e = xioctl(D.fd, DRM_IOCTL_SET_CLIENT_CAP, &cap))) die("client cap atomic", e);
 
 	if (!strcmp(cmd, "report")) { cmd_report(); return 0; }
+	if (!strcmp(cmd, "props")) { cmd_props(); return 0; }
 
 	int n_planes = 2;
 	long bl_target = -1;
@@ -823,6 +970,7 @@ int main(int argc, char **argv)
 	if (!strcmp(cmd, "show")) ;
 	else if (!strcmp(cmd, "single")) n_planes = 1;
 	else if (!strcmp(cmd, "flip")) ;
+	else if (!strcmp(cmd, "vsync")) vsync_mode = 1;
 	else if (!strcmp(cmd, "mode")) { if (!arg) usage(); hz = atoi(arg); }
 	else if (!strcmp(cmd, "cycle")) { if (!arg) usage(); cycles = atoi(arg); if (secs < 0) secs = 2; }
 	else if (!strcmp(cmd, "backlight")) {
@@ -847,13 +995,17 @@ int main(int argc, char **argv)
 	printf("panel: connector %u, crtc %u\n", D.conn, D.crtc);
 	set_mode_blob(hz);
 
-	int nfb = !strcmp(cmd, "flip") ? 3 : 1;
+	int nfb = (!strcmp(cmd, "flip") || vsync_mode) ? 3 : 1;
 	struct fb fbs[3] = { 0 };
 	uint32_t *base = NULL;
 	double t0 = now_ms();
 	for (int i = 0; i < nfb; i++) {
-		if ((e = fb_create(D.fd, &fbs[i], PANEL_W, PANEL_H))) die("framebuffer", e);
-		draw_pattern(fbs[i].px, fbs[i].pitch / 4, PANEL_W, PANEL_H);
+		if (heap_mode) {
+			if ((e = fb_create_heap(D.fd, &fbs[i], PANEL_W, PANEL_H))) die("heap framebuffer", e);
+		} else {
+			if ((e = fb_create(D.fd, &fbs[i], PANEL_W, PANEL_H))) die("framebuffer", e);
+			draw_pattern(fbs[i].px, fbs[i].pitch / 4, PANEL_W, PANEL_H);
+		}
 	}
 	if (nfb > 1) { base = malloc((size_t)PANEL_W * PANEL_H * 4); draw_pattern(base, PANEL_W, PANEL_W, PANEL_H); }
 	printf("%d framebuffer(s) %ux%u XR24, pitch %u, drawn in %.0f ms\n", nfb, PANEL_W, PANEL_H, fbs[0].pitch, now_ms() - t0);
@@ -883,7 +1035,7 @@ int main(int argc, char **argv)
 		goto out_kfd;
 	}
 	if (do_on(&l, fbs[0].id)) goto out_kfd;
-	if (!strcmp(cmd, "flip")) cmd_flip(&l, fbs, base, secs, kfd);
+	if (!strcmp(cmd, "flip") || vsync_mode) cmd_flip(&l, fbs, base, secs, kfd);
 	else if (bl_target >= 0 || ramp) {
 		long orig = bl_read("brightness"), max = bl_read("max_brightness");
 		printf("backlight %s: brightness %ld of %ld\n", bl_dir, orig, max);
