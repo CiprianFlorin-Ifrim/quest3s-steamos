@@ -1,0 +1,264 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ciprian-Florin Ifrim
+ <94687473+CiprianFlorin-Ifrim@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 06:19:20 +0000
+Subject: [PATCH] dma-buf: add the sync_file import and export ioctls of Linux
+ 6.0
+
+Userspace drivers bridge explicit and implicit synchronization through DMA_BUF_IOCTL_EXPORT_SYNC_FILE and DMA_BUF_IOCTL_IMPORT_SYNC_FILE: Mesa's window system code, and gamescope for client buffers. They arrived in Linux 6.0. This kernel is 5.10.
+
+The 5.10 reservation object keeps one exclusive fence and a list of shared fences. Export returns the exclusive fence for a read and the exclusive and shared fences for a write. Import adds a shared fence for a read. For a write it sets the exclusive fence, and because dma_resv_add_excl_fence() drops the shared fences, the new exclusive fence also waits for every fence still pending on the buffer. Signalled fences are left out, so merged fences do not chain up from frame to frame.
+---
+ drivers/dma-buf/dma-buf.c    | 186 +++++++++++++++++++++++++++++++++++
+ include/uapi/linux/dma-buf.h |  29 ++++++
+ 2 files changed, 215 insertions(+)
+
+diff --git a/drivers/dma-buf/dma-buf.c b/drivers/dma-buf/dma-buf.c
+index da4f934f9a..c139cd9922 100644
+--- a/drivers/dma-buf/dma-buf.c
++++ b/drivers/dma-buf/dma-buf.c
+@@ -22,6 +22,8 @@
+ #include <linux/seq_file.h>
+ #include <linux/poll.h>
+ #include <linux/dma-resv.h>
++#include <linux/dma-fence-array.h>
++#include <linux/sync_file.h>
+ #include <linux/mm.h>
+ #include <linux/mount.h>
+ #include <linux/pseudo_fs.h>
+@@ -403,6 +405,184 @@ static long dma_buf_set_name_user(struct dma_buf *dmabuf, const char __user *buf
+ 	return ret;
+ }
+ 
++/*
++ * DMA_BUF_IOCTL_EXPORT_SYNC_FILE and DMA_BUF_IOCTL_IMPORT_SYNC_FILE of Linux 6.0, on the 5.10
++ * reservation object, which keeps one exclusive (writer) fence and a list of shared (reader) fences.
++ * Userspace drivers use them to bridge explicit and implicit synchronization (Mesa's window system
++ * code, gamescope).
++ */
++
++/*
++ * Collect the unsignalled fences that an access must wait for: the exclusive fence for a read, the
++ * exclusive fence and every shared fence for a write. The returned array has @extra free slots at its
++ * end. Signalled fences are left out, so that merged fences do not chain up from frame to frame.
++ */
++static int dma_buf_collect_fences(struct dma_resv *resv, bool write, unsigned int extra,
++				  struct dma_fence ***out, unsigned int *out_count)
++{
++	struct dma_fence *excl, **shared, **fences;
++	unsigned int shared_count, count = 0, i;
++	int ret;
++
++	ret = dma_resv_get_fences_rcu(resv, &excl, &shared_count, &shared);
++	if (ret)
++		return ret;
++
++	fences = kmalloc_array(shared_count + 1 + extra, sizeof(*fences), GFP_KERNEL);
++	if (!fences) {
++		dma_fence_put(excl);
++		for (i = 0; i < shared_count; i++)
++			dma_fence_put(shared[i]);
++		kfree(shared);
++		return -ENOMEM;
++	}
++
++	if (excl && !dma_fence_is_signaled(excl))
++		fences[count++] = excl;
++	else
++		dma_fence_put(excl);
++
++	for (i = 0; i < shared_count; i++) {
++		if (write && !dma_fence_is_signaled(shared[i]))
++			fences[count++] = shared[i];
++		else
++			dma_fence_put(shared[i]);
++	}
++	kfree(shared);
++
++	*out = fences;
++	*out_count = count;
++	return 0;
++}
++
++/*
++ * Return one fence that signals when all @count fences have signalled. Takes ownership of @fences
++ * and of the references it holds. Returns NULL when out of memory.
++ */
++static struct dma_fence *dma_buf_merge_fences(struct dma_fence **fences, unsigned int count)
++{
++	struct dma_fence_array *array;
++	struct dma_fence *fence;
++
++	if (count <= 1) {
++		fence = count ? fences[0] : dma_fence_get_stub();
++		kfree(fences);
++		return fence;
++	}
++
++	array = dma_fence_array_create(count, fences, dma_fence_context_alloc(1), 1, false);
++	if (!array) {
++		while (count--)
++			dma_fence_put(fences[count]);
++		kfree(fences);
++		return NULL;
++	}
++	return &array->base;
++}
++
++static long dma_buf_export_sync_file(struct dma_buf *dmabuf, void __user *user_data)
++{
++	struct dma_buf_export_sync_file arg;
++	struct dma_fence **fences, *fence;
++	struct sync_file *sync_file;
++	unsigned int count;
++	int fd, ret;
++
++	if (copy_from_user(&arg, user_data, sizeof(arg)))
++		return -EFAULT;
++
++	if (arg.flags & ~DMA_BUF_SYNC_RW)
++		return -EINVAL;
++	if ((arg.flags & DMA_BUF_SYNC_RW) == 0)
++		return -EINVAL;
++
++	fd = get_unused_fd_flags(O_CLOEXEC);
++	if (fd < 0)
++		return fd;
++
++	ret = dma_buf_collect_fences(dmabuf->resv, arg.flags & DMA_BUF_SYNC_WRITE, 0, &fences, &count);
++	if (ret)
++		goto err_put_fd;
++
++	fence = dma_buf_merge_fences(fences, count);
++	if (!fence) {
++		ret = -ENOMEM;
++		goto err_put_fd;
++	}
++
++	sync_file = sync_file_create(fence);
++	dma_fence_put(fence);
++	if (!sync_file) {
++		ret = -ENOMEM;
++		goto err_put_fd;
++	}
++
++	arg.fd = fd;
++	if (copy_to_user(user_data, &arg, sizeof(arg))) {
++		ret = -EFAULT;
++		fput(sync_file->file);
++		goto err_put_fd;
++	}
++
++	fd_install(fd, sync_file->file);
++	return 0;
++
++err_put_fd:
++	put_unused_fd(fd);
++	return ret;
++}
++
++static long dma_buf_import_sync_file(struct dma_buf *dmabuf, const void __user *user_data)
++{
++	struct dma_buf_import_sync_file arg;
++	struct dma_fence *fence, **fences, *merged;
++	unsigned int count;
++	int ret;
++
++	if (copy_from_user(&arg, user_data, sizeof(arg)))
++		return -EFAULT;
++
++	if (arg.flags & ~DMA_BUF_SYNC_RW)
++		return -EINVAL;
++	if ((arg.flags & DMA_BUF_SYNC_RW) == 0)
++		return -EINVAL;
++
++	fence = sync_file_get_fence(arg.fd);
++	if (!fence)
++		return -EINVAL;
++
++	dma_resv_lock(dmabuf->resv, NULL);
++
++	if (arg.flags & DMA_BUF_SYNC_WRITE) {
++		/*
++		 * The fence becomes the exclusive fence. dma_resv_add_excl_fence() drops the shared
++		 * fences, so the new exclusive fence also waits for every fence still pending on the
++		 * buffer, which keeps the readers and the previous writer ordered before this write.
++		 */
++		ret = dma_buf_collect_fences(dmabuf->resv, true, 1, &fences, &count);
++		if (ret) {
++			dma_fence_put(fence);
++		} else {
++			fences[count++] = fence;
++			merged = dma_buf_merge_fences(fences, count);
++			if (merged) {
++				dma_resv_add_excl_fence(dmabuf->resv, merged);
++				dma_fence_put(merged);
++			} else {
++				ret = -ENOMEM;
++			}
++		}
++	} else {
++		ret = dma_resv_reserve_shared(dmabuf->resv, 1);
++		if (!ret)
++			dma_resv_add_shared_fence(dmabuf->resv, fence);
++		dma_fence_put(fence);
++	}
++
++	dma_resv_unlock(dmabuf->resv);
++	return ret;
++}
++
+ static long dma_buf_ioctl(struct file *file,
+ 			  unsigned int cmd, unsigned long arg)
+ {
+@@ -446,6 +626,12 @@ static long dma_buf_ioctl(struct file *file,
+ 	case DMA_BUF_SET_NAME_B:
+ 		return dma_buf_set_name_user(dmabuf, (const char __user *)arg);
+ 
++	case DMA_BUF_IOCTL_EXPORT_SYNC_FILE:
++		return dma_buf_export_sync_file(dmabuf, (void __user *)arg);
++
++	case DMA_BUF_IOCTL_IMPORT_SYNC_FILE:
++		return dma_buf_import_sync_file(dmabuf, (const void __user *)arg);
++
+ 	default:
+ 		return -ENOTTY;
+ 	}
+diff --git a/include/uapi/linux/dma-buf.h b/include/uapi/linux/dma-buf.h
+index f76d11725c..c28ec391ba 100644
+--- a/include/uapi/linux/dma-buf.h
++++ b/include/uapi/linux/dma-buf.h
+@@ -47,4 +47,33 @@ struct dma_buf_sync {
+ #define DMA_BUF_SET_NAME_A	_IOW(DMA_BUF_BASE, 1, __u32)
+ #define DMA_BUF_SET_NAME_B	_IOW(DMA_BUF_BASE, 1, __u64)
+ 
++/**
++ * struct dma_buf_export_sync_file - Get a sync_file from a dma-buf
++ * @flags: DMA_BUF_SYNC_READ: the sync_file waits for the current writer.
++ *         DMA_BUF_SYNC_WRITE: the sync_file waits for the current writer and all readers.
++ * @fd: returned sync_file file descriptor
++ *
++ * As in Linux 6.0.
++ */
++struct dma_buf_export_sync_file {
++	__u32 flags;
++	__s32 fd;
++};
++
++/**
++ * struct dma_buf_import_sync_file - Insert a sync_file into a dma-buf
++ * @flags: DMA_BUF_SYNC_READ: the fence is added as a reader.
++ *         DMA_BUF_SYNC_WRITE: the fence is added as the writer.
++ * @fd: sync_file file descriptor
++ *
++ * As in Linux 6.0.
++ */
++struct dma_buf_import_sync_file {
++	__u32 flags;
++	__s32 fd;
++};
++
++#define DMA_BUF_IOCTL_EXPORT_SYNC_FILE	_IOWR(DMA_BUF_BASE, 2, struct dma_buf_export_sync_file)
++#define DMA_BUF_IOCTL_IMPORT_SYNC_FILE	_IOW(DMA_BUF_BASE, 3, struct dma_buf_import_sync_file)
++
+ #endif
