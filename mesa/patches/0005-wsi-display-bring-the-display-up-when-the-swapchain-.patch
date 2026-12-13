@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ciprian-Florin Ifrim
+ <94687473+CiprianFlorin-Ifrim@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 08:35:04 +0000
+Subject: [PATCH] wsi/display: bring the display up when the swapchain is
+ created
+
+The first present turns the display on with a mode set. On panels with a long power-on sequence, the page flip and the vblank counter then stop for that long after the application has started presenting: about 450 ms on the Quest 3S DSI panel. A compositor that waits for the next vblank in a real-time thread uses up its RLIMIT_RTTIME in that time and gets SIGXCPU. SteamVR's vrcompositor does this when rtkit gives its render thread real-time priority.
+
+When the swapchain is created and the connector is not active, do the mode set there, with the swapchain's planes off, in one blocking commit. The first present is then a plain page flip, and vblanks run from the start. If the commit fails, the connector stays inactive and the first present does the full setup, as before.
+---
+ src/vulkan/wsi/wsi_common_display.c | 70 +++++++++++++++++++++++++++++
+ 1 file changed, 70 insertions(+)
+
+diff --git a/src/vulkan/wsi/wsi_common_display.c b/src/vulkan/wsi/wsi_common_display.c
+index 23cbb0020..ea80bb032 100644
+--- a/src/vulkan/wsi/wsi_common_display.c
++++ b/src/vulkan/wsi/wsi_common_display.c
+@@ -3175,6 +3175,74 @@ out:
+    return ret;
+ }
+ 
++/*
++ * Bring the display up with the swapchain's mode and its planes off, when we
++ * take control of it.  Without this, the first present also turns the display
++ * on, and on panels that need a long power-on sequence (about 450 ms on the
++ * Quest 3S DSI panel) the page flip and the vblank counter stop for that long
++ * after the application has started presenting.  A compositor that waits for
++ * the next vblank in a real-time thread can then use up its RLIMIT_RTTIME and
++ * get SIGXCPU.  Doing the mode set here, from the thread that creates the
++ * swapchain, makes the first present a plain page flip.
++ *
++ * If the commit fails, the connector stays inactive and the first present
++ * does the full setup, as before.
++ */
++static void
++wsi_display_bring_up(wsi_display_connector *connector)
++{
++   const drmModeModeInfo *mode = &connector->current_drm_mode;
++   int fd = connector->wsi->fd;
++   uint32_t crtc_id = connector->crtc_id;
++   const uint32_t *prop = connector->plane_property;
++   uint32_t blob_id;
++
++   if (connector->active)
++      return;
++
++   drmModeAtomicReq *req = drmModeAtomicAlloc();
++   if (!req)
++      return;
++
++   if (drmModeCreatePropertyBlob(fd, mode, sizeof(*mode), &blob_id) != 0) {
++      drmModeAtomicFree(req);
++      return;
++   }
++
++   drmModeAtomicAddProperty(req, connector->id, connector->property[CRTC_ID], crtc_id);
++   drmModeAtomicAddProperty(req, crtc_id, connector->crtc_property[MODE_ID], blob_id);
++   drmModeAtomicAddProperty(req, crtc_id, connector->crtc_property[ACTIVE], 1);
++   if (connector->crtc_property[GAMMA_LUT] != -1)
++      drmModeAtomicAddProperty(req, crtc_id, connector->crtc_property[GAMMA_LUT], 0);
++   if (connector->crtc_property[DEGAMMA_LUT] != -1)
++      drmModeAtomicAddProperty(req, crtc_id, connector->crtc_property[DEGAMMA_LUT], 0);
++   if (connector->crtc_property[CTM] != -1)
++      drmModeAtomicAddProperty(req, crtc_id, connector->crtc_property[CTM], 0);
++
++   /* Our planes stay off until the first present gives them an image. */
++   const uint32_t extra = MAX2(MAX2(connector->split_count, 1) - 1, connector->split_planes_used);
++   drmModeAtomicAddProperty(req, connector->plane_id, prop[FB_ID], 0);
++   drmModeAtomicAddProperty(req, connector->plane_id, prop[CRTC_ID], 0);
++   for (uint32_t i = 0; i < extra; i++) {
++      drmModeAtomicAddProperty(req, connector->split_plane_ids[i], prop[FB_ID], 0);
++      drmModeAtomicAddProperty(req, connector->split_plane_ids[i], prop[CRTC_ID], 0);
++   }
++
++   /* Blocking: return once the display is up and its vblanks run. */
++   int ret = drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
++   drmModeAtomicFree(req);
++   drmModeDestroyPropertyBlob(fd, blob_id);
++
++   if (ret) {
++      wsi_display_debug("bring-up of %s failed: %s\n", mode->name, strerror(errno));
++      return;
++   }
++
++   connector->active = true;
++   connector->split_planes_used = 0;
++   wsi_display_debug("display up in %s before the first present\n", mode->name);
++}
++
+ static void
+ _wsi_display_cleanup_state(struct wsi_display_swapchain *chain)
+ {
+@@ -3634,6 +3702,8 @@ wsi_display_surface_create_swapchain(
+       goto fail_cond_destroy;
+    }
+ 
++   wsi_display_bring_up(display_mode->connector);
++
+    result = wsi_swapchain_init(wsi_device, &chain->base, device,
+                                create_info, &image_params.base,
+                                allocator);
