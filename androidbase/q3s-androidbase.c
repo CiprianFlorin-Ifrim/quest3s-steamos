@@ -19,7 +19,8 @@
 //   /sys/class/backlight/panel0-backlight/brightness      RAM copy (SteamOS keeps the display)
 // On the SteamOS side it gives the SyncBoss control files and the status LED files to system, as Meta's init
 // scripts do.
-//   /proc /sys        proc, and SteamOS's /sys, with selinuxfs (SELinux has no policy loaded)
+//   /proc /sys        proc, and SteamOS's /sys, with selinuxfs (SELinux has no policy loaded; in this namespace
+//                     deny_unknown reads 0 and the class names of Android's policy are listed)
 // Everything it mounts belongs to its own mount namespace and goes away with the last process in it.
 //
 //   /postinstall      the tools folder given on the command line, read only (Android uses it only for updates)
@@ -409,6 +410,98 @@ static void syncboss_sysfs(void)
 	printf("SyncBoss control files given to system: %d\n", n);
 }
 
+// The class and permission names of Android's own policy, in selinuxfs, in this namespace only. With no policy
+// loaded, selinuxfs lists no class, so libselinux cannot name the classes that servicemanager and hwservicemanager
+// check (service_manager, hwservice_manager) and logs "Unknown class" on every request (hundreds of lines a
+// second). With the names from plat_sepolicy.cil (classorder for the class values; common permissions first, then
+// the class's own, as the kernel numbers them), libselinux names them and asks the kernel, which has no policy
+// and allows, as before.
+static void selinux_classes(void)
+{
+	enum { MAXC = 192, MAXCOMMON = 32 };
+	static char buf[4 << 20];
+	static struct { char name[64]; const char *perms; size_t plen; const char *common; } cls[MAXC];
+	static struct { char name[64]; const char *perms; size_t plen; } com[MAXCOMMON];
+	int ncls = 0, ncom = 0;
+	FILE *f = fopen(at("/system/etc/selinux/plat_sepolicy.cil"), "r");
+	if (!f) die("plat_sepolicy.cil");
+	size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+	fclose(f);
+	buf[n] = 0;
+	const char *order = NULL;
+	for (char *l = buf; l && *l; ) {
+		char *e = strchr(l, '\n');
+		if (e) *e = 0;
+		// Keywords are matched with their space: "(class " is not "(classcommon " or "(classpermission ".
+		char name[64], other[64];
+		const char *list = strchr(l, ' ') ? strchr(strchr(l, ' ') + 1, '(') : NULL;
+		if (!strncmp(l, "(common ", 8) && list && ncom < MAXCOMMON && sscanf(l + 8, "%63s", name) == 1) {
+			snprintf(com[ncom].name, sizeof(com[0].name), "%s", name);
+			com[ncom].perms = list + 1;
+			com[ncom].plen = strcspn(list + 1, ")");
+			ncom++;
+		} else if (!strncmp(l, "(class ", 7) && list && ncls < MAXC && sscanf(l + 7, "%63s", name) == 1) {
+			snprintf(cls[ncls].name, sizeof(cls[0].name), "%s", name);
+			cls[ncls].perms = list + 1;
+			cls[ncls].plen = strcspn(list + 1, ")");
+			ncls++;
+		} else if (!strncmp(l, "(classcommon ", 13) && sscanf(l + 13, "%63s %63[^)]", name, other) == 2) {
+			for (int i = 0; i < ncls; i++)
+				if (!strcmp(cls[i].name, name))
+					for (int j = 0; j < ncom; j++)
+						if (!strcmp(com[j].name, other)) cls[i].common = com[j].name;
+		} else if (!strncmp(l, "(classorder (", 13) && !order) {
+			order = l + 13;
+		}
+		l = e ? e + 1 : NULL;
+	}
+	if (!order || !ncls) fail("plat_sepolicy.cil has no classes");
+	tmpfs(at("/sys/fs/selinux/class"), "mode=0555");
+	int value = 0, written = 0;
+	for (const char *o = order; *o && *o != ')'; ) {
+		size_t len = strcspn(o, " )");
+		if (len) {
+			char name[64];
+			snprintf(name, sizeof(name), "%.*s", (int)len, o);
+			value++;
+			for (int i = 0; i < ncls; i++) {
+				if (strcmp(cls[i].name, name)) continue;
+				char dir[512], file[640], num[16];
+				snprintf(dir, sizeof(dir), "%s/sys/fs/selinux/class/%s", root, name);
+				if (mkdir(dir, 0555) < 0) die(dir);
+				snprintf(file, sizeof(file), "%s/index", dir);
+				snprintf(num, sizeof(num), "%d", value);
+				FILE *x = fopen(file, "w");
+				if (!x || fputs(num, x) < 0 || fclose(x)) die(file);
+				snprintf(file, sizeof(file), "%s/perms", dir);
+				if (mkdir(file, 0555) < 0) die(file);
+				int perm = 0;
+				const char *lists[2] = { NULL, cls[i].perms };
+				size_t lens[2] = { 0, cls[i].plen };
+				for (int j = 0; j < ncom && cls[i].common; j++)
+					if (com[j].name == cls[i].common) { lists[0] = com[j].perms; lens[0] = com[j].plen; }
+				for (int k = 0; k < 2; k++)
+					for (const char *pp = lists[k], *end = pp ? pp + lens[k] : NULL; pp && pp < end; ) {
+						size_t pl = strcspn(pp, " )");
+						if (pl && pp + pl <= end) {
+							snprintf(file, sizeof(file), "%s/perms/%.*s", dir, (int)pl, pp);
+							snprintf(num, sizeof(num), "%d", ++perm);
+							x = fopen(file, "w");
+							if (!x || fputs(num, x) < 0 || fclose(x)) die(file);
+						}
+						pp += pl + (pp[pl] == ' ');
+						if (!pl) break;
+					}
+				written++;
+			}
+		}
+		o += len + (o[len] == ' ');
+		if (!len) break;
+	}
+	do_mount(NULL, at("/sys/fs/selinux/class"), NULL, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, "mode=0555");
+	printf("SELinux class names from plat_sepolicy.cil: %d classes\n", written);
+}
+
 // Meta's light HAL drives the status LED (red, green, blue) and the white camera indicator. Meta's sensors HAL asks
 // it to switch the status LED off while the tracking cameras run. Give it the files of these four LEDs that
 // Android's ueventd.rc (/sys/class/leds/*: delay_on, delay_off, breath, brightness, trigger) and the light HAL's
@@ -478,6 +571,7 @@ int main(int argc, char **argv)
 	if (!du || fputs("0\n", du) < 0 || fclose(du)) die("deny_unknown file");
 	do_mount(at("/mnt/.selinux_deny_unknown"), at("/sys/fs/selinux/deny_unknown"), NULL, MS_BIND | MS_RDONLY, NULL);
 	do_mount(NULL, at("/sys/fs/selinux/deny_unknown"), NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL);
+	selinux_classes();
 	if (access("/persist/calibration", F_OK) == 0) {
 		do_mount("/persist", at("/persist"), NULL, MS_BIND, NULL);
 		do_mount(NULL, at("/persist"), NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL);
