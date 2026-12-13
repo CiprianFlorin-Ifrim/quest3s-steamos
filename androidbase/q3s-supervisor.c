@@ -22,6 +22,13 @@
 //                                    and capabilities (names as in init scripts, such as SYS_NICE)
 //                mkdir <path> <mode> <user> <group>   make a folder before the services start (what the
 //                                    "on post-fs-data" sections of their init scripts would make)
+//                cpuset <name> <cpus|all> [wake_affine]   make the cpuset /dev/cpuset/<name> (cgroup v1, mounted
+//                                    by q3s-androidbase) as Meta's init.anorak.cgroup.rc makes it, with its cpus
+//                                    and tasks files owned by system; removed again when the supervisor stops
+//
+// Task profiles: of the "task_profiles" of a service's init script entry, the cpuset part (JoinCgroup on the
+// cpuset controller, from /vendor/etc/task_profiles.json, else /system/etc/task_profiles.json) is applied as
+// the service starts. Profile actions on other controllers are not: systemd owns them on SteamOS.
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <dlfcn.h>
@@ -51,6 +58,7 @@
 #define MAX_ARGS 16
 #define MAX_GROUPS 16
 #define MAX_IFACES 8
+#define AID_SYSTEM 1000
 
 static void slog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void slog(const char *fmt, ...)
@@ -163,6 +171,9 @@ struct svc {
 	int has_caps, oneshot, held, ioprio_class, ioprio_level, found;
 	char ifaces[MAX_IFACES][128];
 	int nifaces;
+	char profiles[4][48];
+	int nprofiles;
+	char cpuset[64];   // from the task profiles: the cpuset the service joins, or empty
 	int start_now;
 	pid_t pid;
 	time_t restart_at;
@@ -283,6 +294,8 @@ static int parse_rc(const char *path)
 				if (c < sizeof(cap_names) / sizeof(cap_names[0])) cur->caps |= 1ull << c;
 				else slog("%s: unknown capability %s, skipped", cur->name, tok[i]);
 			}
+		} else if (!strcmp(tok[0], "task_profiles")) {
+			for (int i = 1; i < nt && cur->nprofiles < 4; i++) snprintf(cur->profiles[cur->nprofiles++], sizeof(cur->profiles[0]), "%s", tok[i]);
 		} else if (!strcmp(tok[0], "oneshot")) {
 			cur->oneshot = 1;
 		} else if (!strcmp(tok[0], "ioprio") && nt > 2) {
@@ -334,6 +347,14 @@ static void svc_start(struct svc *s)
 		struct rlimit rl = { 32768, 32768 };
 		setrlimit(RLIMIT_NOFILE, &rl);
 		if (s->ioprio_class) syscall(SYS_ioprio_set, 1, 0, (s->ioprio_class << 13) | s->ioprio_level);
+		if (s->cpuset[0]) {
+			char p[128], v[16];
+			snprintf(p, sizeof(p), "/dev/cpuset/%s/cgroup.procs", s->cpuset);
+			int fd = open(p, O_WRONLY | O_CLOEXEC);
+			int n = snprintf(v, sizeof(v), "%d", getpid());
+			if (fd < 0 || write(fd, v, (size_t)n) != n) _exit(123);
+			close(fd);
+		}
 		if (s->uid != 0 && s->has_caps && prctl(PR_SET_KEEPCAPS, 1) < 0) _exit(120);
 		if (setgroups(s->ngroups, s->groups) < 0 || setresgid(s->gid, s->gid, s->gid) < 0 || setresuid(s->uid, s->uid, s->uid) < 0) _exit(121);
 		if (s->has_caps) {
@@ -359,6 +380,183 @@ static void svc_stop(struct svc *s)
 	if (s->pid > 0) kill(-s->pid, SIGTERM);
 	s->restart_at = 0;
 	s->held = 1;
+}
+
+// ---- cpusets and task profiles ----
+
+static char cpusets[32][64];
+static int ncpusets;
+
+static int write_file(const char *path, const char *v)
+{
+	int fd = open(path, O_WRONLY | O_CLOEXEC);
+	if (fd < 0) return -1;
+	ssize_t n = write(fd, v, strlen(v));
+	close(fd);
+	return n == (ssize_t)strlen(v) ? 0 : -1;
+}
+
+static int read_file(const char *path, char *buf, size_t n)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return -1;
+	ssize_t r = read(fd, buf, n - 1);
+	close(fd);
+	if (r < 0) return -1;
+	buf[r] = 0;
+	buf[strcspn(buf, "\n")] = 0;
+	return 0;
+}
+
+static void make_cpuset(const char *name, const char *cpus, int wake_affine)
+{
+	char dir[128], p[160], all[64], mems[64];
+	snprintf(dir, sizeof(dir), "/dev/cpuset/%s", name);
+	if (mkdir(dir, 0755) < 0 && errno != EEXIST) { slog("cpuset %s: %s", name, strerror(errno)); return; }
+	if (ncpusets < 32) snprintf(cpusets[ncpusets++], sizeof(cpusets[0]), "%s", name);
+	if (read_file("/dev/cpuset/cpus", all, sizeof(all)) || read_file("/dev/cpuset/mems", mems, sizeof(mems))) { slog("cpuset %s: no root cpus or mems", name); return; }
+	snprintf(p, sizeof(p), "%s/cpus", dir);
+	if (write_file(p, strcmp(cpus, "all") ? cpus : all)) slog("cpuset %s: cpus %s: %s", name, cpus, strerror(errno));
+	snprintf(p, sizeof(p), "%s/mems", dir);
+	if (write_file(p, mems)) slog("cpuset %s: mems: %s", name, strerror(errno));
+	snprintf(p, sizeof(p), "%s/sched_wake_affine", dir);
+	if (wake_affine && write_file(p, "1")) slog("cpuset %s: sched_wake_affine: %s", name, strerror(errno));
+	static const char *owned[] = { "cpus", "tasks", "cgroup.procs" };
+	for (size_t i = 0; i < 3; i++) {
+		snprintf(p, sizeof(p), "%s/%s", dir, owned[i]);
+		if (chown(p, AID_SYSTEM, AID_SYSTEM) < 0 || chmod(p, 0664) < 0) slog("cpuset %s: %s: %s", name, owned[i], strerror(errno));
+	}
+	if (chown(dir, AID_SYSTEM, AID_SYSTEM) < 0) slog("cpuset %s: %s", name, strerror(errno));
+	slog("cpuset %s: cpus %s%s", name, strcmp(cpus, "all") ? cpus : all, wake_affine ? ", wake affine" : "");
+}
+
+static void remove_cpusets(void)
+{
+	for (int i = ncpusets - 1; i >= 0; i--) {
+		char dir[128];
+		snprintf(dir, sizeof(dir), "/dev/cpuset/%s", cpusets[i]);
+		if (rmdir(dir) < 0 && errno != ENOENT) slog("cpuset %s not removed: %s", cpusets[i], strerror(errno));
+	}
+}
+
+// The string value of "key" inside [b, end), or NULL.
+static const char *json_str(const char *b, const char *end, const char *key, char *out, size_t n)
+{
+	char pat[64];
+	snprintf(pat, sizeof(pat), "\"%s\"", key);
+	for (const char *p = b; (p = strstr(p, pat)) && p < end; p += strlen(pat)) {
+		const char *v = p + strlen(pat);
+		while (v < end && (*v == ' ' || *v == '\t' || *v == '\n' || *v == '\r')) v++;
+		if (v >= end || *v++ != ':') continue;
+		while (v < end && (*v == ' ' || *v == '\t' || *v == '\n' || *v == '\r')) v++;
+		if (v >= end || *v != '"') continue;
+		const char *q = memchr(v + 1, '"', (size_t)(end - v - 1));
+		if (!q || (size_t)(q - v - 1) >= n) return NULL;
+		memcpy(out, v + 1, (size_t)(q - v - 1));
+		out[q - v - 1] = 0;
+		return q + 1;
+	}
+	return NULL;
+}
+
+// The end of the JSON value that opens at *p ('{' or '['), skipping strings.
+static const char *json_close(const char *p, const char *end)
+{
+	int depth = 0;
+	for (; p < end; p++) {
+		if (*p == '"') { for (p++; p < end && *p != '"'; p++) if (*p == '\\') p++; continue; }
+		if (*p == '{' || *p == '[') depth++;
+		else if ((*p == '}' || *p == ']') && --depth == 0) return p;
+	}
+	return NULL;
+}
+
+// The object in array section "section" whose "Name" is name: [*ob, *oe), or 0 when there is none.
+static int json_find_named(const char *buf, const char *section, const char *name, const char **ob, const char **oe)
+{
+	char pat[80];
+	snprintf(pat, sizeof(pat), "\"%s\"", section);
+	const char *sec = strstr(buf, pat), *end = buf + strlen(buf);
+	if (!sec || !(sec = strchr(sec, '['))) return 0;
+	const char *secend = json_close(sec, end);
+	if (!secend) return 0;
+	for (const char *p = sec + 1; p < secend; p++) {
+		if (*p != '{') continue;
+		const char *q = json_close(p, secend + 1);
+		if (!q) return 0;
+		char n[64];
+		// the object's own Name comes before its nested arrays in Android's files
+		const char *nested = strpbrk(p + 1, "[{");
+		if (json_str(p, nested && nested < q ? nested : q, "Name", n, sizeof(n)) && !strcmp(n, name)) { *ob = p; *oe = q; return 1; }
+		p = q;
+	}
+	return 0;
+}
+
+// The cpuset that task profile "profile" joins, from one task_profiles.json buffer (aggregates followed once).
+static int profile_cpuset(const char *buf, const char *profile, char *out, size_t n, int depth)
+{
+	const char *ob, *oe;
+	if (json_find_named(buf, "Profiles", profile, &ob, &oe)) {
+		for (const char *p = ob; (p = strstr(p, "\"JoinCgroup\"")) && p < oe; p++) {
+			const char *pe = strchr(p, '}');
+			char ctl[32], path[64];
+			if (!pe || pe > oe) break;
+			if (json_str(p, pe, "Controller", ctl, sizeof(ctl)) && !strcmp(ctl, "cpuset") && json_str(p, pe, "Path", path, sizeof(path))) {
+				snprintf(out, n, "%s", path);
+				return 1;
+			}
+		}
+		return 0;
+	}
+	if (depth == 0 && json_find_named(buf, "AggregateProfiles", profile, &ob, &oe)) {
+		const char *a = strstr(ob, "\"Profiles\"");
+		if (!a || a > oe || !(a = strchr(a, '['))) return 0;
+		char sub[64];
+		for (const char *p = a; (p = strchr(p + 1, '"')) && p < oe; ) {
+			const char *q = strchr(p + 1, '"');
+			if (!q || q > oe || (size_t)(q - p - 1) >= sizeof(sub)) break;
+			memcpy(sub, p + 1, (size_t)(q - p - 1));
+			sub[q - p - 1] = 0;
+			if (profile_cpuset(buf, sub, out, n, 1)) return 1;
+			p = q;
+		}
+	}
+	return 0;
+}
+
+static char *slurp(const char *path)
+{
+	FILE *f = fopen(path, "r");
+	if (!f) return NULL;
+	fseek(f, 0, SEEK_END);
+	long n = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	char *b = n > 0 ? malloc((size_t)n + 1) : NULL;
+	if (b && fread(b, 1, (size_t)n, f) != (size_t)n) { free(b); b = NULL; }
+	if (b) b[n] = 0;
+	fclose(f);
+	return b;
+}
+
+static void resolve_task_profiles(void)
+{
+	char *vendor = slurp("/vendor/etc/task_profiles.json"), *system = slurp("/system/etc/task_profiles.json");
+	for (int i = 0; i < nsvc; i++) {
+		struct svc *s = &svcs[i];
+		for (int j = 0; j < s->nprofiles && !s->cpuset[0]; j++) {
+			if (!(vendor && profile_cpuset(vendor, s->profiles[j], s->cpuset, sizeof(s->cpuset), 0)))
+				if (system) profile_cpuset(system, s->profiles[j], s->cpuset, sizeof(s->cpuset), 0);
+		}
+		if (s->cpuset[0]) {
+			char d[128];
+			snprintf(d, sizeof(d), "/dev/cpuset/%s", s->cpuset);
+			if (access(d, F_OK)) { slog("%s: task profile cpuset %s does not exist, not joined", s->name, s->cpuset); s->cpuset[0] = 0; }
+			else slog("%s: joins cpuset %s (task profiles)", s->name, s->cpuset);
+		}
+	}
+	free(vendor);
+	free(system);
 }
 
 // ---- control messages ----
@@ -544,6 +742,10 @@ static void load_config(const char *path)
 			snprintf(s->path, sizeof(s->path), "%s", s->args[0]);
 			s->found = 2;   // defined here, not from an init script
 			s->start_now = 1;
+		} else if (!strcmp(a, "cpuset") && c) {
+			char cpus[64], opt[32] = "";
+			if (sscanf(c, "%63s %31s", cpus, opt) < 1) { slog("bad cpuset line for %s", b); continue; }
+			make_cpuset(b, cpus, !strcmp(opt, "wake_affine"));
 		} else if (!strcmp(a, "mkdir") && c) {
 			char mode[16], user[64], group[64];
 			unsigned uid, gid;
@@ -559,6 +761,7 @@ int main(int argc, char **argv)
 {
 	if (argc != 2) { fprintf(stderr, "usage: q3s-supervisor <config file>\n"); return 2; }
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	prctl(PR_SET_CHILD_SUBREAPER, 1);   // as init: orphans of the services come back here, not to systemd
 	umask(0);
 
 	int logfd = unix_socket("/dev/socket/logdw", SOCK_DGRAM, 0222);
@@ -580,6 +783,7 @@ int main(int argc, char **argv)
 	run_and_wait(lc);
 
 	parse_all_rc();
+	resolve_task_profiles();
 	for (int i = 0; i < nsvc; i++) {
 		struct svc *s = &svcs[i];
 		if (s->found < 1) { slog("%s: no usable init script entry, not started", s->name); continue; }
@@ -612,6 +816,8 @@ int main(int argc, char **argv)
 				for (int i = 0; i < nsvc; i++) if (svcs[i].pid > 0) kill(-svcs[i].pid, SIGTERM);
 				sleep(2);
 				for (int i = 0; i < nsvc; i++) if (svcs[i].pid > 0) kill(-svcs[i].pid, SIGKILL);
+				while (waitpid(-1, NULL, 0) > 0) {}
+				remove_cpusets();
 				return 0;
 			}
 		}

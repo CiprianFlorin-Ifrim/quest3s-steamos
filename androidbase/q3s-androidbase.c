@@ -12,6 +12,7 @@
 //   /persist /mnt/vendor/persist                 SteamOS's /persist, which is mounted read only
 //   /vendor/firmware /odm/firmware /system/etc/firmware   filtered: no SyncBoss, controller or update images
 //   /system /vendor /odm etc/vintf/manifest   filtered: HALs the base never runs are not declared
+//   /dev/cpuset       Android's cpuset hierarchy (cgroup v1, cpuset only), and /dev/cgroup_info/cgroup.rc
 //   SyncBoss swd/update_firmware                 /dev/null bound over it (no microcontroller flashing)
 //   /sys/power/state wakeup_count wake_lock wake_unlock   RAM copies (SteamOS keeps power control)
 // On the SteamOS side it gives the SyncBoss control files to system, as Meta's init.anorak.rc does.
@@ -365,6 +366,30 @@ static const char *syncboss_control[] = { "cpu_affinity", "enable_data_headers",
 	"next_avail_seq_num", "num_rejected_transactions", "poll_prio", "power", "reset", "spi_max_clk_rate", "stats",
 	"streaming", "transaction_length", "transaction_period_us" };
 
+// Android's cpuset hierarchy at /dev/cpuset: cgroup v1, cpuset only, "noprefix" (files "cpus", "tasks"), owned by
+// system, as Android's cgroups.json mounts it. systemd keeps the cgroup v2 tree and every other controller; SteamOS
+// enables no cpuset controller in v2, so the kernel lets cpuset be bound to this v1 hierarchy instead. The
+// hierarchy is kernel-wide: the supervisor removes the cpusets it makes when it stops, which frees cpuset again.
+// /dev/cgroup_info/cgroup.rc tells Android's libprocessgroup (in Meta's services) which controllers exist, in
+// the format of the headset's libcgrouprc: header {version 1, count}, then {version, flags, name[16], path[32]}
+// per controller (flags 1: mounted). Only cpuset is listed; task profile actions on other controllers are skipped
+// by libprocessgroup.
+static void cpuset_hierarchy(void)
+{
+	mkdir(at("/dev/cpuset"), 0755);
+	do_mount("none", at("/dev/cpuset"), "cgroup", MS_NOSUID | MS_NODEV | MS_NOEXEC, "cpuset,noprefix");
+	if (chown(at("/dev/cpuset"), 1000, 1000) < 0 || chmod(at("/dev/cpuset"), 0755) < 0) die("/dev/cpuset");
+	struct { uint32_t version, flags; char name[16], path[32]; } c = { 1, 1, "cpuset", "/dev/cpuset" };
+	struct { uint32_t version, count; } h = { 1, 1 };
+	_Static_assert(sizeof(c) == 56, "libcgrouprc controller entry is 56 bytes");
+	mkdir(at("/dev/cgroup_info"), 0711);
+	if (chown(at("/dev/cgroup_info"), 1000, 1000) < 0) die("/dev/cgroup_info");
+	int fd = open(at("/dev/cgroup_info/cgroup.rc"), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0444);
+	if (fd < 0 || write(fd, &h, sizeof(h)) != sizeof(h) || write(fd, &c, sizeof(c)) != sizeof(c) || close(fd) < 0) die("cgroup.rc");
+	if (chown(at("/dev/cgroup_info/cgroup.rc"), 1000, 1000) < 0) die("cgroup.rc");
+	printf("cpuset hierarchy at /dev/cpuset, cgroup.rc written\n");
+}
+
 static void syncboss_sysfs(void)
 {
 	int n = 0;
@@ -439,6 +464,7 @@ int main(int argc, char **argv)
 	for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++) make_node(nodes[i], 0666, 0, 0);
 	make_node("kmsg", 0620, 0, 1000);
 	make_rule_nodes();
+	cpuset_hierarchy();
 	filter_dir("/vendor/firmware", LIST(fw_blocked), "firmware");
 	filter_dir("/odm/firmware", LIST(fw_blocked), "firmware");
 	filter_dir("/system/etc/firmware", LIST(fw_blocked), "firmware");
