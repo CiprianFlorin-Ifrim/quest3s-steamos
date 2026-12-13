@@ -298,6 +298,16 @@ prepare_root() {
   mkdir -p "$r/etc/systemd/network" "$r/etc/systemd/system/multi-user.target.wants"
   printf '[Match]\nName=usb0\n[Link]\nRequiredForOnline=no\n[Network]\nAddress=10.42.0.1/24\nLinkLocalAddressing=no\nConfigureWithoutCarrier=yes\nKeepConfiguration=static\n' > "$r/etc/systemd/network/10-q3s-usb0.network"
   ln -sf /usr/lib/systemd/system/systemd-networkd.service "$r/etc/systemd/system/multi-user.target.wants/systemd-networkd.service"
+  # Device access for the VR stack, which runs as user steamos. The modes are those of Meta's own
+  # vendor/etc/ueventd.rc: /dev/kgsl-3d0 0666, and every dma-buf heap 0444 (Turnip on KGSL allocates
+  # its exportable memory from /dev/dma_heap/system, opened read only). The kernel creates both as root
+  # 0600. The backlight rule follows the Frame's 99-backlight.rules (brightness writable by group video).
+  mkdir -p "$r/etc/udev/rules.d"
+  cat > "$r/etc/udev/rules.d/70-q3s-vr-devices.rules" <<'EOF'
+KERNEL=="kgsl-3d0", MODE="0666"
+SUBSYSTEM=="dma_heap", MODE="0444"
+SUBSYSTEM=="backlight", KERNEL=="panel0-backlight", RUN+="/bin/chgrp video /sys%p/brightness", RUN+="/bin/chmod g+w /sys%p/brightness"
+EOF
   # A copy of the init log for later reading.
   mkdir -p "$r/var/log/q3s" && cp $LOGFILE "$r/var/log/q3s/init.log"
 }
