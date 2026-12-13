@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Build the boot ramdisk (uncompressed newc cpio) for the minimal init.
+# Runs inside the image from docker/kernel-build. Usage: build.sh <output.cpio>
+set -euo pipefail
+OUT="${1:?usage: build.sh <output.cpio>}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+command -v busybox >/dev/null || { apt-get update -qq && apt-get install -y -qq busybox-static >/dev/null; }
+ROOT="$(mktemp -d)"
+mkdir -p "$ROOT"/{bin,dev,proc,sys,tmp,run,etc,var/lib/misc}
+cp "$(command -v busybox)" "$ROOT/bin/busybox"
+cp "$HERE/init" "$ROOT/init"
+chmod 755 "$ROOT/init" "$ROOT/bin/busybox"
+mknod -m 600 "$ROOT/dev/console" c 5 1
+mknod -m 666 "$ROOT/dev/null" c 1 3
+(cd "$ROOT" && find . | sort | cpio -o -H newc --owner=0:0 --quiet) > "$OUT"
+echo "wrote $OUT ($(stat -c %s "$OUT") bytes), busybox $("$ROOT/bin/busybox" | head -1)"

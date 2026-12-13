@@ -1,0 +1,230 @@
+#!/bin/busybox sh
+# Minimal init for the Quest 3S on the self-built kernel.
+#
+# 1. Load the vendor ramdisk modules (storage, clocks, USB controller).
+# 2. Mount vendor_a, vendor_dlkm_a and odm_a from super, read only, through loop devices.
+# 3. Point the firmware loader at /vendor/firmware, then load the vendor_dlkm modules,
+#    which start the ADSP (qcom_q6v5_pas) and with it the USB-C power delivery link.
+# 4. Bring up a USB gadget: a serial shell (ACM) and Ethernet (NCM, telnet on 10.42.0.1).
+# 5. Save the log to the unused "pstore" partition after each stage. If USB is not configured
+#    after the deadline, reboot, so that Android starts again and the log can be read.
+#
+# It never exits, because the kernel panics when PID 1 exits.
+
+export PATH=/bin
+/bin/busybox --install -s /bin
+
+mkdir -p /proc /sys /dev /tmp /run /var/lib/misc /etc /vendor /vendor_dlkm /odm
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+# The kernel has no devtmpfs (Android's ueventd makes the nodes), so /dev is a tmpfs, and
+# mkdevs creates a node for every device in /sys/dev. It runs again after each stage.
+mount -t tmpfs -o mode=0755 tmpfs /dev
+mkdevs() {
+  for t in block char; do
+    for e in /sys/dev/$t/*; do
+      [ -e "$e/uevent" ] || continue
+      name=$(sed -n 's/^DEVNAME=//p' "$e/uevent")
+      [ -n "$name" ] || continue
+      [ -e "/dev/$name" ] && continue
+      mkdir -p "/dev/$(dirname "$name")"
+      mm=$(basename "$e")
+      if [ $t = block ]; then mknod "/dev/$name" b "${mm%%:*}" "${mm##*:}"; else mknod "/dev/$name" c "${mm%%:*}" "${mm##*:}"; fi
+    done
+  done
+}
+mkdevs
+mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
+mount -t configfs configfs /sys/kernel/config
+mount -t tmpfs tmpfs /tmp
+
+# pstore RAM does not survive a reset on this headset, so the log goes to the unused
+# 2 MiB "pstore" partition (all zeros on v71). Partitions are found by their GPT name,
+# because device names can differ without Android's ueventd.
+LOGFILE=/tmp/q3s-init.log
+part_dev() {
+  for u in /sys/class/block/*/uevent; do
+    if grep -q "^PARTNAME=$1$" "$u" 2>/dev/null; then
+      sed -n 's/^DEVNAME=//p' "$u"; return 0
+    fi
+  done
+  return 1
+}
+log() {
+  echo "q3s-init: $*" > /dev/kmsg
+  echo "$(cut -d' ' -f1 /proc/uptime) $*" >> $LOGFILE
+}
+save_log() {
+  logdev=$(part_dev pstore) || return 0
+  mkdevs
+  echo "$(cut -d' ' -f1 /proc/uptime) save_log $1 to /dev/$logdev" >> $LOGFILE
+  { echo "=== q3s-init log, stage $1"; cat $LOGFILE; echo "=== dmesg"; dmesg | tail -n 4000; echo "=== end"; } > /tmp/q3s-save.txt
+  head -c 2000000 /tmp/q3s-save.txt > /tmp/q3s-save.trunc
+  dd if=/tmp/q3s-save.trunc of="/dev/$logdev" bs=4096 conv=fsync 2>> $LOGFILE
+}
+log "start, kernel $(uname -r)"
+
+# Status on the RGB LED, when its driver is loaded: blue = ramdisk modules loaded,
+# green = vendor mounted and vendor_dlkm modules loaded, cyan = USB configured,
+# red = USB failed and the reboot is coming.
+led() {
+  for c in red green blue; do echo 0 > /sys/class/leds/$c/brightness 2>/dev/null; done
+  for c in "$@"; do echo 255 > /sys/class/leds/$c/brightness 2>/dev/null; done
+}
+
+# Load modules like modprobe: soft "pre" dependencies first, then the hard dependencies from
+# modules.dep (recursively), then the module. modules.load is alphabetical, so a plain insmod
+# in its order fails for most modules.
+ATTEMPTED=/tmp/modules.attempted
+touch $ATTEMPTED
+load_mod() {
+  local dir=$1 ko=$2 base name pre p f d
+  base=${ko%.ko}
+  name=$(echo "$base" | tr '-' '_')
+  [ -d "/sys/module/$name" ] && return 0
+  grep -qx "$dir/$ko" $ATTEMPTED && return 0
+  echo "$dir/$ko" >> $ATTEMPTED
+  [ -f "$dir/$ko" ] || { log "module file missing: $dir/$ko"; return 1; }
+  if [ -n "$BLOCKLIST" ] && grep -qE "^blocklist[[:space:]]+($base|$name)$" "$BLOCKLIST" 2>/dev/null; then
+    return 0
+  fi
+  pre=$(grep -E "^softdep ($base|$name) " "$dir/modules.softdep" 2>/dev/null | sed -n 's/.* pre: *//; s/ post:.*//; p' | head -1)
+  for p in $pre; do
+    for f in "$p.ko" "$(echo "$p" | tr '_' '-').ko" "$(echo "$p" | tr '-' '_').ko"; do
+      [ -f "$dir/$f" ] && { load_mod "$dir" "$f"; break; }
+    done
+  done
+  for d in $(grep -m1 "/$ko:" "$dir/modules.dep" | cut -d: -f2); do
+    load_mod "$dir" "$(basename "$d")"
+  done
+  if insmod "$dir/$ko" 2>/dev/null; then
+    LOADED=$((LOADED + 1))
+  else
+    FAILED=$((FAILED + 1)); log "insmod failed: $dir/$ko"
+  fi
+}
+load_modules() {
+  local dir=$1 m
+  BLOCKLIST=$2; LOADED=0; FAILED=0
+  while read -r m; do
+    [ -z "$m" ] && continue
+    load_mod "$dir" "$(basename "$m")"
+  done < "$dir/modules.load"
+  log "modules from $dir: loaded=$LOADED failed=$FAILED, in /sys/module: $(ls /sys/module | wc -l)"
+}
+
+load_modules /lib/modules ""
+mkdevs
+log "device nodes: $(ls /dev | wc -l), kmsg=$([ -c /dev/kmsg ] && echo yes || echo no)"
+led blue
+save_log after-ramdisk-modules
+
+# A panic must reboot the headset, and not enter the Qualcomm download mode.
+if echo 0 > /sys/module/qcom_dload_mode/parameters/download_mode 2>/dev/null; then
+  log "download_mode=0"
+fi
+
+# Logical partitions in super, as single linear extents in 512-byte sectors (from lpdump on v71).
+i=0; SUPER=""
+while [ -z "$SUPER" ] && [ $i -lt 20 ]; do SUPER=$(part_dev super); [ -z "$SUPER" ] && sleep 1; i=$((i + 1)); done
+log "super is /dev/$SUPER after ${i}s, pstore is /dev/$(part_dev pstore), block devices: $(ls /sys/class/block | grep -cE '^sd[a-z]$') disks"
+if [ -z "$SUPER" ]; then
+  # Without storage the log cannot be saved. An early reboot (about 40 s after the kernel
+  # starts, against about 200 s for the late fallback) shows this case from the outside.
+  log "super not found, early reboot"
+  led red
+  sleep 3
+  reboot -f
+fi
+mount_lp() {
+  name=$1; sector=$2; dev=$3; target=$4
+  if losetup -r -o $((sector * 512)) "$dev" "/dev/$SUPER" && mount -t ext4 -o ro,noload "$dev" "$target"; then
+    log "mounted $name at $target"
+  else
+    log "mount of $name failed"
+  fi
+}
+mount_lp vendor_a 5852464 /dev/loop0 /vendor
+mount_lp vendor_dlkm_a 6682096 /dev/loop1 /vendor_dlkm
+mount_lp odm_a 2048 /dev/loop2 /odm
+
+if grep -q "393100085900611" /vendor/build.prop 2>/dev/null; then
+  log "vendor build.prop matches v71"
+  echo -n /vendor/firmware > /sys/module/firmware_class/parameters/path
+  log "firmware path $(cat /sys/module/firmware_class/parameters/path)"
+  load_modules /vendor_dlkm/lib/modules /vendor_dlkm/lib/modules/modules.blocklist
+  mkdevs
+else
+  log "vendor build.prop does not match v71, vendor_dlkm modules not loaded"
+fi
+
+for r in /sys/class/remoteproc/*; do log "remoteproc $(cat $r/name) $(cat $r/state)"; done
+led green
+save_log after-vendor-dlkm-modules
+
+# USB gadget: ACM serial plus NCM Ethernet.
+UDC_NAME=a600000.dwc3
+MODE=/sys/devices/platform/soc/a600000.ssusb/mode
+i=0
+while [ ! -e /sys/class/udc/$UDC_NAME ] && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
+log "udc after ${i}s: $(ls /sys/class/udc 2>/dev/null) mode=$(cat $MODE 2>/dev/null) typec=$(ls /sys/class/typec 2>/dev/null | tr '\n' ' ')"
+
+G=/sys/kernel/config/usb_gadget/q3s
+mkdir -p $G/strings/0x409 $G/configs/c.1/strings/0x409 $G/functions/acm.GS0 $G/functions/ncm.usb0
+echo 0x1d6b > $G/idVendor
+echo 0x0104 > $G/idProduct
+echo 0x0200 > $G/bcdUSB
+echo q3s-initramfs > $G/strings/0x409/serialnumber
+echo quest3s-steamos > $G/strings/0x409/manufacturer
+echo "Quest 3S initramfs" > $G/strings/0x409/product
+echo "acm+ncm" > $G/configs/c.1/strings/0x409/configuration
+echo 500 > $G/configs/c.1/MaxPower
+ln -s $G/functions/acm.GS0 $G/configs/c.1/
+ln -s $G/functions/ncm.usb0 $G/configs/c.1/
+
+usb_ok=0
+for t in 1 2 3 4 5 6 7 8; do
+  [ -n "$(cat $G/UDC)" ] || echo $UDC_NAME > $G/UDC 2>/dev/null
+  sleep 4
+  state=$(cat /sys/class/udc/$UDC_NAME/state 2>/dev/null)
+  log "bind try $t: UDC=$(cat $G/UDC) state=$state mode=$(cat $MODE 2>/dev/null) partner=$([ -d /sys/class/typec/port0-partner ] && echo yes || echo no)"
+  if [ "$state" = "configured" ]; then usb_ok=1; led green blue; break; fi
+  echo none > $MODE 2>/dev/null; sleep 2; echo peripheral > $MODE 2>/dev/null
+done
+
+mkdevs
+if ifconfig usb0 10.42.0.1 netmask 255.255.255.0 up 2>/dev/null; then
+  printf 'start 10.42.0.2\nend 10.42.0.2\ninterface usb0\nlease_file /var/lib/misc/udhcpd.leases\noption subnet 255.255.255.0\n' > /etc/udhcpd.conf
+  touch /var/lib/misc/udhcpd.leases
+  udhcpd /etc/udhcpd.conf
+  telnetd -l /bin/sh -b 10.42.0.1:23
+  log "usb0 10.42.0.1 up, udhcpd and telnetd started"
+fi
+
+(
+  while true; do
+    [ -c /dev/ttyGS0 ] || mkdevs
+    if [ -c /dev/ttyGS0 ]; then
+      stty -F /dev/ttyGS0 raw -echo 2>/dev/null
+      /bin/sh < /dev/ttyGS0 > /dev/ttyGS0 2>&1
+    fi
+    sleep 1
+  done
+) &
+log "serial shell on ttyGS0, usb_ok=$usb_ok"
+save_log after-usb
+
+# Without USB the headset cannot be reached. Reboot warm after the deadline, so that the
+# log survives in pstore and Android starts again.
+if [ "$usb_ok" != "1" ]; then
+  for r in /sys/class/remoteproc/*; do log "remoteproc $(cat $r/name) $(cat $r/state)"; done
+  log "USB not configured, warm reboot in 60s"
+  led red
+  sleep 60
+  log "rebooting"
+  save_log before-reboot
+  sync
+  reboot -f
+fi
+
+while true; do sleep 3600; done
