@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ciprian-Florin Ifrim
+ <94687473+CiprianFlorin-Ifrim@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 06:07:52 +0000
+Subject: [PATCH] turnip/kgsl: pair the GPU with a separate DRM display device
+
+On some Qualcomm platforms the GPU is driven by KGSL while the display is a separate DRM device with no GPU, such as Qualcomm's SDE display driver "msm_drm" on Meta's Quest headsets. Turnip on KGSL then reported no DRM nodes and refused every instance that enabled VK_KHR_display, so DRM compositors and the display WSI could not use the GPU.
+
+Find the display device by its driver name through its render node, report its primary and render nodes through VK_EXT_physical_device_drm, open its primary node for the display WSI when the instance enables VK_KHR_display, as the msm backend does, and treat that device as this GPU's own in the WSI.
+---
+ src/freedreno/vulkan/tu_device.cc   |  2 +-
+ src/freedreno/vulkan/tu_knl_kgsl.cc | 85 +++++++++++++++++++++++++++--
+ src/freedreno/vulkan/tu_wsi.cc      | 22 ++++++++
+ 3 files changed, 104 insertions(+), 5 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 73345aec4..0f85f724e 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -382,7 +382,7 @@ get_device_extensions(const struct tu_physical_device *device,
+       .EXT_mutable_descriptor_type = true,
+       .EXT_nested_command_buffer = true,
+       .EXT_non_seamless_cube_map = true,
+-      .EXT_physical_device_drm = !is_kgsl(device->instance),
++      .EXT_physical_device_drm = !is_kgsl(device->instance) || device->has_master,
+       .EXT_pipeline_creation_cache_control = true,
+       .EXT_pipeline_creation_feedback = true,
+ #ifdef TU_USE_WSI_PLATFORM
+diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
+index 9e0fc9356..2e01eb3c7 100644
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -10,6 +10,11 @@
+ #include <stdint.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
++#ifdef HAVE_LIBDRM
++#include <xf86drm.h>
++#endif
+ 
+ #define __user
+ #include "ion/ion.h"
+@@ -1792,13 +1797,69 @@ tu_kgsl_get_raytracing(int fd)
+    return value;
+ }
+ 
++#ifdef HAVE_LIBDRM
++/* On some Qualcomm platforms the GPU is driven by KGSL while the display is a separate DRM device with
++ * no GPU: Qualcomm's SDE display driver, "msm_drm", on Meta's Quest headsets. Pair the KGSL GPU with
++ * that device, so that VK_EXT_physical_device_drm names its nodes (DRM compositors use them to find
++ * their KMS device) and VK_KHR_display can drive it, as the msm backend does with its own nodes.
++ *
++ * The device is identified through its render node, because opening a primary node can make the caller
++ * DRM master when no master exists. Returns the primary node path, or false if there is no such device.
++ */
++static const char *const kgsl_display_drivers[] = { "msm_drm" };
++
++static bool
++kgsl_pair_display_device(struct tu_physical_device *device, char *primary, size_t primary_size)
++{
++   drmDevicePtr devices[8];
++   int count = drmGetDevices2(0, devices, ARRAY_SIZE(devices));
++   bool found = false;
++
++   for (int i = 0; i < count && !found; i++) {
++      const drmDevicePtr d = devices[i];
++      if (!(d->available_nodes & (1 << DRM_NODE_PRIMARY)) ||
++          !(d->available_nodes & (1 << DRM_NODE_RENDER)))
++         continue;
++
++      int render_fd = open(d->nodes[DRM_NODE_RENDER], O_RDWR | O_CLOEXEC);
++      if (render_fd < 0)
++         continue;
++      drmVersionPtr version = drmGetVersion(render_fd);
++      close(render_fd);
++      if (!version)
++         continue;
++
++      bool match = false;
++      for (unsigned k = 0; k < ARRAY_SIZE(kgsl_display_drivers); k++)
++         match |= strcmp(version->name, kgsl_display_drivers[k]) == 0;
++      drmFreeVersion(version);
++      if (!match)
++         continue;
++
++      struct stat primary_st, render_st;
++      if (stat(d->nodes[DRM_NODE_PRIMARY], &primary_st) != 0 ||
++          stat(d->nodes[DRM_NODE_RENDER], &render_st) != 0)
++         continue;
++
++      device->has_master = true;
++      device->master_major = major(primary_st.st_rdev);
++      device->master_minor = minor(primary_st.st_rdev);
++      device->has_local = true;
++      device->local_major = major(render_st.st_rdev);
++      device->local_minor = minor(render_st.st_rdev);
++      snprintf(primary, primary_size, "%s", d->nodes[DRM_NODE_PRIMARY]);
++      found = true;
++   }
++
++   if (count > 0)
++      drmFreeDevices(devices, count);
++   return found;
++}
++#endif
++
+ VkResult
+ tu_knl_kgsl_load(struct tu_instance *instance, int fd)
+ {
+-   if (instance->vk.enabled_extensions.KHR_display) {
+-      return vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
+-                       "I can't KHR_display");
+-   }
+ 
+    struct tu_physical_device *device = (struct tu_physical_device *)
+       vk_zalloc(&instance->vk.alloc, sizeof(*device), 8,
+@@ -1865,6 +1926,20 @@ tu_knl_kgsl_load(struct tu_instance *instance, int fd)
+    device->local_fd = fd;
+    device->kgsl_dma_fd = dma_fd;
+ 
++#ifdef HAVE_LIBDRM
++   {
++      char display_primary[64];
++      if (kgsl_pair_display_device(device, display_primary, sizeof(display_primary))) {
++         /* The display WSI drives the display through this fd, as with the msm backend. */
++         if (instance->vk.enabled_extensions.KHR_display)
++            device->master_fd = open(display_primary, O_RDWR | O_CLOEXEC);
++         if (TU_DEBUG(STARTUP))
++            mesa_logi("KGSL GPU paired with display device %s%s", display_primary,
++                      device->master_fd >= 0 ? ", opened for VK_KHR_display" : "");
++      }
++   }
++#endif
++
+    device->dev_id.gpu_id =
+       ((info.chip_id >> 24) & 0xff) * 100 +
+       ((info.chip_id >> 16) & 0xff) * 10 +
+@@ -1964,6 +2039,8 @@ tu_knl_kgsl_load(struct tu_instance *instance, int fd)
+    return VK_SUCCESS;
+ 
+ fail:
++   if (device->master_fd >= 0)
++      close(device->master_fd);
+    vk_free(&instance->vk.alloc, device);
+    close(fd);
+    if (dma_fd >= 0)
+diff --git a/src/freedreno/vulkan/tu_wsi.cc b/src/freedreno/vulkan/tu_wsi.cc
+index 4db6d5e13..3634cf03a 100644
+--- a/src/freedreno/vulkan/tu_wsi.cc
++++ b/src/freedreno/vulkan/tu_wsi.cc
+@@ -14,6 +14,14 @@
+ #include "wsi_common_drm.h"
+ 
+ #include "tu_device.h"
++#include "tu_knl.h"
++
++#ifdef HAVE_LIBDRM
++#include <string.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
++#include <xf86drm.h>
++#endif
+ 
+ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+ tu_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+@@ -27,6 +35,20 @@ tu_wsi_can_present_on_device(VkPhysicalDevice physicalDevice, int fd)
+ {
+ #ifdef HAVE_LIBDRM
+    VK_FROM_HANDLE(tu_physical_device, pdevice, physicalDevice);
++   /* KGSL has no DRM fd of its own: compare with the paired display device's render node. */
++   if (strcmp(pdevice->instance->knl->name, "kgsl") == 0) {
++      if (!pdevice->has_local)
++         return false;
++      drmDevicePtr d;
++      if (drmGetDevice2(fd, 0, &d) != 0)
++         return false;
++      struct stat st;
++      bool same = (d->available_nodes & (1 << DRM_NODE_RENDER)) &&
++                  stat(d->nodes[DRM_NODE_RENDER], &st) == 0 &&
++                  st.st_rdev == makedev(pdevice->local_major, pdevice->local_minor);
++      drmFreeDevice(&d);
++      return same;
++   }
+    return wsi_common_drm_devices_equal(fd, pdevice->local_fd);
+ #else
+    return true;
