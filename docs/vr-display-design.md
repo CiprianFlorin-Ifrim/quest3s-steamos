@@ -56,8 +56,8 @@ vrcompositor drives the panel itself through Mesa's `wsi_display`, on our Turnip
 3. **Real-time priorities:** the Frame's `set_kernel_thread_priorities.sh`, with the SDE thread names (`crtc_event`, `crtc_commit`, `kgsl` workers).
 4. **Session:** boot to the Frame's `gamescope-session.target` as user `steamos` instead of `multi-user.target`, with our masks kept for Frame-only hardware services. SteamVR must run in the user's systemd manager, as the Frame's `steamvr.service` does: SDL asks rtkit (the Frame's `rtkit-limits.conf`, maximum priority 80) for the compositor's real-time threads only when a session bus exists.
 5. **SteamVR settings:** a driver settings file with `forcedDriver`, `motionSmoothing` off, refresh rate, and the compositor's `TU_DEBUG` (start from the Frame's `sysmem,preempt`). Hide `drivers/cv` and handle the SM8650 model check in SteamVR's mount namespace, as both Quest ports found necessary. The HMD driver names an additional settings file (`Prop_AdditionalDeviceSettingsPath_String`, as the Frame's `frame_hmd_additional.vrsettings`) that turns on `enableLinuxVulkanAsync`: vrcompositor fetches its compute queue only in async mode.
-6a. **Kernel options:** `CONFIG_SYSVIPC` for SteamVR's semaphores, kept CRC-compatible by `kernel/patches/0002` (the `task_struct` fields go into the KABI padding).
 6. **Mesa build:** Valve's Mesa commit (`26.3.0-devel 8aa73b4b19`) if it is public, else the nearest upstream, built with `-Dfreedreno-kmds=msm,kgsl` plus zink, installed over the Frame's Mesa in the root overlay.
+7. **Kernel options:** `CONFIG_SYSVIPC` for SteamVR's semaphores, kept CRC-compatible by `kernel/patches/0002` (the `task_struct` fields go into the KABI padding).
 
 ### New code
 
