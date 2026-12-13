@@ -1,0 +1,598 @@
+// q3s-supervisor: the part of Android's init that Meta's tracking services need, and nothing more.
+// It runs inside the root that q3s-androidbase builds (bionic, Android's own libc and linker).
+//
+//   - Log socket /dev/socket/logdw: liblog's lines from every service go to standard output (the journal).
+//   - Properties: the context index /dev/__properties__/property_info (one context), then bionic's own property
+//     writer (__system_property_area_init, __system_property_add), filled from the partitions' build.prop files
+//     (ro.* keeps its first value, as in init) and from the configuration file.
+//   - Property service /dev/socket/property_service: sets properties; ro.* cannot change; ctl.start, ctl.stop
+//     and ctl.interface_start work only for the services on the allow list; every other control is refused.
+//   - Environment from /init.environ.rc, then linkerconfig, as init does before it starts services.
+//   - Services: the allow-listed names are looked up in the partitions' init scripts (etc/init/*.rc). Each one
+//     starts with the user, groups, capabilities, I/O priority and "oneshot" of its own entry, and an
+//     open-file limit of 32768. A service that stops is started again after 5 s, unless it is oneshot. No init
+//     script command ("on" sections) is ever run.
+//
+// Usage: q3s-supervisor <config file>
+// Config lines:  service <name>      allow and start <name> at once
+//                allow <name>        allow <name>, start it only on request (ctl.start)
+//                prop <name> <value> set a property before the services start
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <grp.h>
+#include <linux/capability.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/signalfd.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_SVC 32
+#define MAX_ARGS 16
+#define MAX_GROUPS 16
+#define MAX_IFACES 8
+
+static void slog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void slog(const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	fputs("q3s-supervisor: ", stdout);
+	vprintf(fmt, ap);
+	fputc('\n', stdout);
+	fflush(stdout);
+	va_end(ap);
+}
+
+static void fatal(const char *what) { slog("%s: %s", what, strerror(errno)); exit(1); }
+
+// ---- bionic's property writer (platform symbols of libc.so, not in the NDK) ----
+
+static int (*prop_area_init)(void);
+static int (*prop_add)(const char *, unsigned int, const char *, unsigned int);
+static int (*prop_update)(void *, const char *, unsigned int);
+static const void *(*prop_find)(const char *);
+
+static void prop_bind(void)
+{
+	prop_area_init = (int (*)(void))dlsym(RTLD_DEFAULT, "__system_property_area_init");
+	prop_add = (int (*)(const char *, unsigned int, const char *, unsigned int))dlsym(RTLD_DEFAULT, "__system_property_add");
+	prop_update = (int (*)(void *, const char *, unsigned int))dlsym(RTLD_DEFAULT, "__system_property_update");
+	prop_find = (const void *(*)(const char *))dlsym(RTLD_DEFAULT, "__system_property_find");
+	if (!prop_area_init || !prop_add || !prop_update || !prop_find) { slog("libc has no property writer"); exit(1); }
+}
+
+// Property values longer than 91 bytes are allowed for ro.* only, as in init.
+static int prop_set(const char *name, const char *value)
+{
+	size_t nl = strlen(name), vl = strlen(value);
+	if (nl == 0 || nl > 255) return -1;
+	if (vl > 91 && strncmp(name, "ro.", 3)) return -1;
+	const void *pi = prop_find(name);
+	if (pi) {
+		if (!strncmp(name, "ro.", 3)) return -2;
+		return prop_update((void *)pi, value, (unsigned)vl);
+	}
+	return prop_add(name, (unsigned)nl, value, (unsigned)vl);
+}
+
+// /dev/__properties__/property_info, as libpropertyinfoserializer writes it, with one context and one type
+// for every property: a root trie node with no children, prefixes or exact matches.
+static void write_property_info(void)
+{
+	static const char context[] = "u:object_r:default_prop:s0";
+	static const char type[] = "string";
+	static const char rootname[] = "root";
+	uint8_t buf[512];
+	memset(buf, 0, sizeof(buf));
+	uint32_t *w = (uint32_t *)buf;
+	uint32_t off = 24;                                     // header: 6 words
+	uint32_t contexts = off; off += 8;                     // count, offset[0]
+	uint32_t types = off; off += 8;
+	uint32_t entry = off; off += 16;                       // PropertyEntry
+	uint32_t node = off; off += 28;                        // TrieNodeInternal
+	uint32_t ctx_str = off; memcpy(buf + off, context, sizeof(context)); off += sizeof(context);
+	uint32_t type_str = off; memcpy(buf + off, type, sizeof(type)); off += sizeof(type);
+	uint32_t name_str = off; memcpy(buf + off, rootname, sizeof(rootname)); off += sizeof(rootname);
+	off = (off + 3) & ~3u;
+	w[0] = 1; w[1] = 1; w[2] = off; w[3] = contexts; w[4] = types; w[5] = node;
+	w[contexts / 4] = 1; w[contexts / 4 + 1] = ctx_str;
+	w[types / 4] = 1; w[types / 4 + 1] = type_str;
+	w[entry / 4] = name_str; w[entry / 4 + 1] = sizeof(rootname) - 1; w[entry / 4 + 2] = 0; w[entry / 4 + 3] = 0;
+	w[node / 4] = entry;                                   // no children, prefixes or exact matches
+	int fd = open("/dev/__properties__/property_info", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0444);
+	if (fd < 0 || write(fd, buf, off) != (ssize_t)off) fatal("property_info");
+	close(fd);
+}
+
+// build.prop files: "name=value" lines; "import" and comments are skipped. ro.* keeps its first value.
+static int load_prop_file(const char *path)
+{
+	FILE *f = fopen(path, "re");
+	if (!f) return 0;
+	char line[1024];
+	int n = 0;
+	while (fgets(line, sizeof(line), f)) {
+		line[strcspn(line, "\r\n")] = 0;
+		char *p = line;
+		while (*p == ' ' || *p == '\t') p++;
+		if (!*p || *p == '#' || !strncmp(p, "import ", 7)) continue;
+		char *eq = strchr(p, '=');
+		if (!eq) continue;
+		*eq = 0;
+		char *name = p, *value = eq + 1;
+		char *e = eq;
+		while (e > name && (e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+		while (*value == ' ' || *value == '\t') value++;
+		if (prop_set(name, value) == 0) n++;
+	}
+	fclose(f);
+	return n;
+}
+
+// ---- services ----
+
+struct svc {
+	char name[64], path[256];
+	char *argv[MAX_ARGS + 1];
+	char args[MAX_ARGS][128];
+	uid_t uid;
+	gid_t gid, groups[MAX_GROUPS];
+	int ngroups;
+	uint64_t caps;
+	int has_caps, oneshot, held, ioprio_class, ioprio_level, found;
+	char ifaces[MAX_IFACES][128];
+	int nifaces;
+	int start_now;
+	pid_t pid;
+	time_t restart_at;
+	int restarts;
+};
+
+static struct svc svcs[MAX_SVC];
+static int nsvc;
+static char *service_env[64];
+static int nenv;
+
+static const struct { const char *name; unsigned id; } aids[] = {
+	{ "root", 0 }, { "system", 1000 }, { "radio", 1001 }, { "bluetooth", 1002 }, { "graphics", 1003 }, { "input", 1004 },
+	{ "audio", 1005 }, { "camera", 1006 }, { "log", 1007 }, { "compass", 1008 }, { "mount", 1009 }, { "wifi", 1010 },
+	{ "adb", 1011 }, { "install", 1012 }, { "media", 1013 }, { "dhcp", 1014 }, { "sdcard_rw", 1015 }, { "vpn", 1016 },
+	{ "keystore", 1017 }, { "usb", 1018 }, { "drm", 1019 }, { "mdnsr", 1020 }, { "gps", 1021 }, { "media_rw", 1023 },
+	{ "mtp", 1024 }, { "drmrpc", 1026 }, { "nfc", 1027 }, { "sdcard_r", 1028 }, { "clat", 1029 }, { "loop_radio", 1030 },
+	{ "mediadrm", 1031 }, { "package_info", 1032 }, { "logd", 1036 }, { "shared_relro", 1037 }, { "audioserver", 1041 },
+	{ "debuggerd", 1045 }, { "mediacodec", 1046 }, { "cameraserver", 1047 }, { "tombstoned", 1058 }, { "statsd", 1066 },
+	{ "incidentd", 1067 }, { "lmkd", 1069 }, { "gpu_service", 1072 }, { "network_stack", 1073 }, { "context_hub", 1080 },
+	{ "shell", 2000 }, { "cache", 2001 }, { "diag", 2002 }, { "net_bt_admin", 3001 }, { "net_bt", 3002 }, { "inet", 3003 },
+	{ "net_raw", 3004 }, { "net_admin", 3005 }, { "net_bw_stats", 3006 }, { "net_bw_acct", 3007 }, { "readproc", 3009 },
+	{ "wakelock", 3010 }, { "uhid", 3011 }, { "readtracefs", 3012 }, { "everybody", 9997 }, { "misc", 9998 }, { "nobody", 9999 },
+};
+
+// Android IDs, then the vendor and odm group files (vendor-defined IDs, "name:x:id:").
+static int aid(const char *name, unsigned *out)
+{
+	for (size_t i = 0; i < sizeof(aids) / sizeof(aids[0]); i++)
+		if (!strcmp(aids[i].name, name)) { *out = aids[i].id; return 0; }
+	static const char *files[] = { "/vendor/etc/group", "/odm/etc/group", "/vendor/etc/passwd", "/odm/etc/passwd" };
+	for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+		FILE *f = fopen(files[i], "re");
+		if (!f) continue;
+		char line[256];
+		while (fgets(line, sizeof(line), f)) {
+			char *c1 = strchr(line, ':');
+			if (!c1) continue;
+			*c1 = 0;
+			char *c2 = strchr(c1 + 1, ':');
+			if (strcmp(line, name) || !c2) continue;
+			*out = (unsigned)strtoul(c2 + 1, NULL, 10);
+			fclose(f);
+			return 0;
+		}
+		fclose(f);
+	}
+	return -1;
+}
+
+static const char *cap_names[] = {
+	"CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP",
+	"LINUX_IMMUTABLE", "NET_BIND_SERVICE", "NET_BROADCAST", "NET_ADMIN", "NET_RAW", "IPC_LOCK", "IPC_OWNER",
+	"SYS_MODULE", "SYS_RAWIO", "SYS_CHROOT", "SYS_PTRACE", "SYS_PACCT", "SYS_ADMIN", "SYS_BOOT", "SYS_NICE",
+	"SYS_RESOURCE", "SYS_TIME", "SYS_TTY_CONFIG", "MKNOD", "LEASE", "AUDIT_WRITE", "AUDIT_CONTROL", "SETFCAP",
+	"MAC_OVERRIDE", "MAC_ADMIN", "SYSLOG", "WAKE_ALARM", "BLOCK_SUSPEND", "AUDIT_READ",
+};
+
+static struct svc *svc_by_name(const char *name)
+{
+	for (int i = 0; i < nsvc; i++)
+		if (!strcmp(svcs[i].name, name)) return &svcs[i];
+	return NULL;
+}
+
+// One init script: fill in the allow-listed services it defines. Returns the number found.
+static int parse_rc(const char *path)
+{
+	FILE *f = fopen(path, "re");
+	if (!f) return 0;
+	char line[1024];
+	struct svc *cur = NULL;
+	int found = 0;
+	while (fgets(line, sizeof(line), f)) {
+		line[strcspn(line, "\r\n")] = 0;
+		char *tok[MAX_ARGS + 2];
+		int nt = 0;
+		for (char *s = strtok(line, " \t"); s && nt < MAX_ARGS + 2; s = strtok(NULL, " \t")) {
+			if (*s == '#') break;
+			tok[nt++] = s;
+		}
+		if (!nt) continue;
+		if (!strcmp(tok[0], "service") || !strcmp(tok[0], "on") || !strcmp(tok[0], "import")) {
+			cur = NULL;
+			if (strcmp(tok[0], "service") || nt < 3) continue;
+			struct svc *s = svc_by_name(tok[1]);
+			if (!s || s->found) continue;
+			cur = s;
+			s->found = 1;
+			found++;
+			snprintf(s->path, sizeof(s->path), "%s", tok[2]);
+			int na = 0;
+			for (int i = 2; i < nt && na < MAX_ARGS; i++, na++) {
+				snprintf(s->args[na], sizeof(s->args[na]), "%s", tok[i]);
+				s->argv[na] = s->args[na];
+			}
+			s->argv[na] = NULL;
+			s->uid = 0;
+			s->gid = 0;
+			continue;
+		}
+		if (!cur) continue;
+		unsigned id;
+		if (!strcmp(tok[0], "user") && nt > 1) {
+			if (aid(tok[1], &id)) { slog("%s: unknown user %s", cur->name, tok[1]); cur->found = -1; } else cur->uid = id;
+		} else if (!strcmp(tok[0], "group") && nt > 1) {
+			for (int i = 1; i < nt; i++) {
+				if (aid(tok[i], &id)) { slog("%s: unknown group %s, skipped", cur->name, tok[i]); continue; }
+				if (i == 1) cur->gid = id;
+				else if (cur->ngroups < MAX_GROUPS) cur->groups[cur->ngroups++] = id;
+			}
+		} else if (!strcmp(tok[0], "capabilities")) {
+			cur->has_caps = 1;
+			for (int i = 1; i < nt; i++) {
+				size_t c;
+				for (c = 0; c < sizeof(cap_names) / sizeof(cap_names[0]); c++)
+					if (!strcmp(cap_names[c], tok[i])) break;
+				if (c < sizeof(cap_names) / sizeof(cap_names[0])) cur->caps |= 1ull << c;
+				else slog("%s: unknown capability %s, skipped", cur->name, tok[i]);
+			}
+		} else if (!strcmp(tok[0], "oneshot")) {
+			cur->oneshot = 1;
+		} else if (!strcmp(tok[0], "ioprio") && nt > 2) {
+			cur->ioprio_class = !strcmp(tok[1], "rt") ? 1 : !strcmp(tok[1], "be") ? 2 : !strcmp(tok[1], "idle") ? 3 : 0;
+			cur->ioprio_level = atoi(tok[2]);
+		} else if (!strcmp(tok[0], "interface") && nt > 2 && cur->nifaces < MAX_IFACES) {
+			snprintf(cur->ifaces[cur->nifaces++], sizeof(cur->ifaces[0]), "%s/%s", tok[1], tok[2]);
+		}
+	}
+	fclose(f);
+	return found;
+}
+
+static void parse_all_rc(void)
+{
+	static const char *dirs[] = { "/system/etc/init", "/system_ext/etc/init", "/vendor/etc/init", "/odm/etc/init", "/product/etc/init" };
+	for (size_t d = 0; d < sizeof(dirs) / sizeof(dirs[0]); d++) {
+		DIR *dir = opendir(dirs[d]);
+		if (!dir) continue;
+		struct dirent *e;
+		while ((e = readdir(dir))) {
+			size_t l = strlen(e->d_name);
+			if (l < 4 || strcmp(e->d_name + l - 3, ".rc")) continue;
+			char p[512];
+			snprintf(p, sizeof(p), "%s/%s", dirs[d], e->d_name);
+			parse_rc(p);
+		}
+		closedir(dir);
+	}
+}
+
+static void svc_state(struct svc *s, const char *state)
+{
+	char n[128];
+	snprintf(n, sizeof(n), "init.svc.%s", s->name);
+	prop_set(n, state);
+}
+
+static void svc_start(struct svc *s)
+{
+	if (s->pid > 0 || s->found != 1) return;
+	pid_t pid = fork();
+	if (pid < 0) { slog("fork for %s: %s", s->name, strerror(errno)); return; }
+	if (pid == 0) {
+		sigset_t none;
+		sigemptyset(&none);
+		sigprocmask(SIG_SETMASK, &none, NULL);
+		setsid();
+		struct rlimit rl = { 32768, 32768 };
+		setrlimit(RLIMIT_NOFILE, &rl);
+		if (s->ioprio_class) syscall(SYS_ioprio_set, 1, 0, (s->ioprio_class << 13) | s->ioprio_level);
+		if (s->uid != 0 && s->has_caps && prctl(PR_SET_KEEPCAPS, 1) < 0) _exit(120);
+		if (setgroups(s->ngroups, s->groups) < 0 || setresgid(s->gid, s->gid, s->gid) < 0 || setresuid(s->uid, s->uid, s->uid) < 0) _exit(121);
+		if (s->has_caps) {
+			struct __user_cap_header_struct h = { _LINUX_CAPABILITY_VERSION_3, 0 };
+			struct __user_cap_data_struct d[2];
+			memset(d, 0, sizeof(d));
+			d[0].effective = d[0].permitted = d[0].inheritable = (uint32_t)s->caps;
+			d[1].effective = d[1].permitted = d[1].inheritable = (uint32_t)(s->caps >> 32);
+			if (syscall(SYS_capset, &h, d) < 0) _exit(122);
+			for (int c = 0; c < 64; c++)
+				if (s->caps >> c & 1) prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, c, 0, 0);
+		}
+		execve(s->path, s->argv, service_env);
+		_exit(127);
+	}
+	s->pid = pid;
+	svc_state(s, "running");
+	slog("started %s (pid %d, uid %u, gid %u)", s->name, pid, s->uid, s->gid);
+}
+
+static void svc_stop(struct svc *s)
+{
+	if (s->pid > 0) kill(-s->pid, SIGTERM);
+	s->restart_at = 0;
+	s->held = 1;
+}
+
+// ---- control messages ----
+
+static struct svc *svc_by_iface(const char *iface)
+{
+	for (int i = 0; i < nsvc; i++)
+		for (int j = 0; j < svcs[i].nifaces; j++)
+			if (!strcmp(svcs[i].ifaces[j], iface)) return &svcs[i];
+	return NULL;
+}
+
+// Returns 0 when handled, else an error code for the client.
+static int control(const char *name, const char *value)
+{
+	struct svc *s = NULL;
+	const char *what = name + 4;
+	if (!strcmp(what, "start") || !strcmp(what, "stop") || !strcmp(what, "restart")) s = svc_by_name(value);
+	else if (!strcmp(what, "interface_start") || !strcmp(what, "interface_stop") || !strcmp(what, "interface_restart")) s = svc_by_iface(value);
+	if (!s || s->found != 1) { slog("refused: %s %s (not on the allow list)", name, value); return 0x14; }
+	if (strstr(what, "stop")) svc_stop(s);
+	else { s->held = 0; if (strstr(what, "restart") && s->pid > 0) kill(-s->pid, SIGTERM); else svc_start(s); }
+	slog("%s %s -> %s", name, value, s->name);
+	return 0;
+}
+
+// ---- property service socket ----
+
+static int read_full(int fd, void *buf, size_t len)
+{
+	uint8_t *p = buf;
+	while (len) {
+		struct pollfd pf = { fd, POLLIN, 0 };
+		if (poll(&pf, 1, 2000) <= 0) return -1;
+		ssize_t n = read(fd, p, len);
+		if (n <= 0) return -1;
+		p += n;
+		len -= (size_t)n;
+	}
+	return 0;
+}
+
+static void property_request(int fd)
+{
+	uint32_t cmd, result = 0;
+	char name[256], value[1024];
+	if (read_full(fd, &cmd, 4)) return;
+	if (cmd == 0x00020001) {                 // PROP_MSG_SETPROP2: length-prefixed name and value, then a reply
+		uint32_t nl, vl;
+		if (read_full(fd, &nl, 4) || nl >= sizeof(name) || read_full(fd, name, nl)) return;
+		name[nl] = 0;
+		if (read_full(fd, &vl, 4) || vl >= sizeof(value) || read_full(fd, value, vl)) return;
+		value[vl] = 0;
+	} else if (cmd == 1) {                   // PROP_MSG_SETPROP: name[32], value[92], no reply
+		char legacy[124];
+		if (read_full(fd, legacy, sizeof(legacy))) return;
+		memcpy(name, legacy, 32); name[31] = 0;
+		memcpy(value, legacy + 32, 92); value[91] = 0;
+	} else
+		return;
+	if (!strncmp(name, "ctl.", 4)) result = (uint32_t)control(name, value);
+	else {
+		int r = prop_set(name, value);
+		result = r == 0 ? 0 : r == -2 ? 0x0B : 0x18;
+		if (r) slog("setprop %s refused (%d)", name, r);
+	}
+	if (cmd == 0x00020001) (void)!write(fd, &result, 4);
+}
+
+static int unix_socket(const char *path, int type, mode_t mode)
+{
+	int fd = socket(AF_UNIX, type | SOCK_CLOEXEC, 0);
+	if (fd < 0) fatal("socket");
+	struct sockaddr_un a = { .sun_family = AF_UNIX };
+	snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
+	unlink(path);
+	if (bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0) fatal(path);
+	chmod(path, mode);
+	if (type == SOCK_STREAM && listen(fd, 16) < 0) fatal("listen");
+	return fd;
+}
+
+// ---- log socket: liblog's logd protocol ----
+
+static void log_packet(int fd)
+{
+	uint8_t buf[5 * 1024];
+	ssize_t n = recv(fd, buf, sizeof(buf) - 1, 0);
+	if (n < 12) return;
+	buf[n] = 0;
+	uint8_t id = buf[0];
+	uint16_t tid = (uint16_t)(buf[1] | buf[2] << 8);
+	if (id == 2 || id == 5 || id == 6) return;   // binary event, stats and security logs
+	uint8_t prio = buf[11];
+	const char *tag = (const char *)buf + 12;
+	size_t tl = strnlen(tag, (size_t)n - 12);
+	const char *msg = tag + tl + 1;
+	if ((const uint8_t *)msg > buf + n) msg = "";
+	static const char pc[] = "??VDIWEFS";
+	printf("[%u] %c/%s: %s\n", tid, prio < sizeof(pc) - 1 ? pc[prio] : '?', tag, msg);
+	fflush(stdout);
+}
+
+// ---- startup ----
+
+static void load_environment(void)
+{
+	FILE *f = fopen("/init.environ.rc", "re");
+	char line[1024];
+	while (f && fgets(line, sizeof(line), f) && nenv < 60) {
+		char *p = line;
+		while (*p == ' ' || *p == '\t') p++;
+		if (strncmp(p, "export ", 7)) continue;
+		p += 7;
+		char *sp = strpbrk(p, " \t");
+		if (!sp) continue;
+		*sp = 0;
+		char *v = sp + 1;
+		while (*v == ' ' || *v == '\t') v++;
+		v[strcspn(v, "\r\n")] = 0;
+		if (asprintf(&service_env[nenv], "%s=%s", p, v) > 0) nenv++;
+	}
+	if (f) fclose(f);
+	service_env[nenv] = NULL;
+	slog("environment: %d variables from /init.environ.rc", nenv);
+}
+
+static void run_and_wait(char *const argv[])
+{
+	pid_t pid = fork();
+	if (pid == 0) { execve(argv[0], argv, service_env); _exit(127); }
+	int st = 0;
+	if (pid > 0) waitpid(pid, &st, 0);
+	slog("%s exited with %d", argv[0], WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
+}
+
+static void load_config(const char *path)
+{
+	FILE *f = fopen(path, "re");
+	if (!f) fatal(path);
+	char line[512];
+	while (fgets(line, sizeof(line), f)) {
+		line[strcspn(line, "\r\n")] = 0;
+		char *a = strtok(line, " \t"), *b = strtok(NULL, " \t"), *c = strtok(NULL, "");
+		if (!a || *a == '#' || !b) continue;
+		if ((!strcmp(a, "service") || !strcmp(a, "allow")) && nsvc < MAX_SVC) {
+			struct svc *s = &svcs[nsvc++];
+			memset(s, 0, sizeof(*s));
+			snprintf(s->name, sizeof(s->name), "%s", b);
+			s->start_now = !strcmp(a, "service");
+		} else if (!strcmp(a, "prop") && c) {
+			if (prop_set(b, c)) slog("config property %s not set", b);
+		}
+	}
+	fclose(f);
+}
+
+int main(int argc, char **argv)
+{
+	if (argc != 2) { fprintf(stderr, "usage: q3s-supervisor <config file>\n"); return 2; }
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	umask(0);
+
+	int logfd = unix_socket("/dev/socket/logdw", SOCK_DGRAM, 0222);
+	prop_bind();
+	write_property_info();
+	if (prop_area_init() != 0) { slog("property area init failed"); return 1; }
+	static const char *propfiles[] = { "/system/build.prop", "/system_ext/etc/build.prop", "/vendor/build.prop", "/vendor/default.prop",
+		"/odm/etc/build.prop", "/product/etc/build.prop", "/vendor_dlkm/etc/build.prop", "/odm_dlkm/etc/build.prop" };
+	int nprops = 0;
+	for (size_t i = 0; i < sizeof(propfiles) / sizeof(propfiles[0]); i++) nprops += load_prop_file(propfiles[i]);
+	load_config(argv[1]);
+	prop_set("ro.property_service.version", "2");
+	slog("properties: %d from build.prop files", nprops);
+	umask(022);
+
+	int propfd = unix_socket("/dev/socket/property_service", SOCK_STREAM, 0666);
+	load_environment();
+	char *lc[] = { "/system/bin/linkerconfig", "--target", "/linkerconfig", NULL };
+	run_and_wait(lc);
+
+	parse_all_rc();
+	for (int i = 0; i < nsvc; i++) {
+		struct svc *s = &svcs[i];
+		if (s->found != 1) { slog("%s: no usable init script entry, not started", s->name); continue; }
+		slog("%s: %s, uid %u, gid %u, %d groups, caps 0x%llx%s%s", s->name, s->path, s->uid, s->gid, s->ngroups,
+		     (unsigned long long)s->caps, s->oneshot ? ", oneshot" : "", s->start_now ? "" : ", on request");
+		if (s->start_now) svc_start(s);
+	}
+
+	sigset_t set;
+	sigemptyset(&set);
+	sigaddset(&set, SIGCHLD);
+	sigaddset(&set, SIGTERM);
+	sigaddset(&set, SIGINT);
+	sigprocmask(SIG_BLOCK, &set, NULL);
+	int sfd = signalfd(-1, &set, SFD_CLOEXEC);
+	if (sfd < 0) fatal("signalfd");
+
+	for (;;) {
+		struct pollfd pf[3] = { { logfd, POLLIN, 0 }, { propfd, POLLIN, 0 }, { sfd, POLLIN, 0 } };
+		poll(pf, 3, 1000);
+		if (pf[0].revents & POLLIN) log_packet(logfd);
+		if (pf[1].revents & POLLIN) {
+			int c = accept4(propfd, NULL, NULL, SOCK_CLOEXEC);
+			if (c >= 0) { property_request(c); close(c); }
+		}
+		if (pf[2].revents & POLLIN) {
+			struct signalfd_siginfo si;
+			if (read(sfd, &si, sizeof(si)) == sizeof(si) && (si.ssi_signo == SIGTERM || si.ssi_signo == SIGINT)) {
+				slog("stopping all services");
+				for (int i = 0; i < nsvc; i++) if (svcs[i].pid > 0) kill(-svcs[i].pid, SIGTERM);
+				sleep(2);
+				for (int i = 0; i < nsvc; i++) if (svcs[i].pid > 0) kill(-svcs[i].pid, SIGKILL);
+				return 0;
+			}
+		}
+		int st;
+		pid_t pid;
+		while ((pid = waitpid(-1, &st, WNOHANG)) > 0) {
+			for (int i = 0; i < nsvc; i++) {
+				struct svc *s = &svcs[i];
+				if (s->pid != pid) continue;
+				s->pid = 0;
+				slog("%s (pid %d) exited with %d", s->name, pid, WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
+				if (s->oneshot || s->held) { svc_state(s, "stopped"); break; }
+				svc_state(s, "restarting");
+				s->restart_at = time(NULL) + 5;
+				s->restarts++;
+			}
+		}
+		time_t now = time(NULL);
+		for (int i = 0; i < nsvc; i++) {
+			struct svc *s = &svcs[i];
+			if (s->restart_at && now >= s->restart_at && s->pid == 0) {
+				s->restart_at = 0;
+				if (s->restarts > 20) { slog("%s restarted too often, left stopped", s->name); svc_state(s, "stopped"); continue; }
+				svc_start(s);
+			}
+		}
+	}
+}
