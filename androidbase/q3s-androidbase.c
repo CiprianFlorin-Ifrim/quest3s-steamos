@@ -648,6 +648,7 @@ int main(int argc, char **argv)
 	if (chroot(root) < 0) die("chroot");
 	if (chdir("/") < 0) die("chdir");
 	fflush(stdout);
+	setenv("Q3S_SLOT_SUFFIX", slot, 1);   // the supervisor sets ro.boot.slot_suffix from it
 	execv(argv[4], argv + 4);
 	die(argv[4]);
 }

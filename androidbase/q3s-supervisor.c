@@ -791,6 +791,8 @@ int main(int argc, char **argv)
 		"/odm/etc/build.prop", "/product/etc/build.prop", "/vendor_dlkm/etc/build.prop", "/odm_dlkm/etc/build.prop" };
 	int nprops = 0;
 	for (size_t i = 0; i < sizeof(propfiles) / sizeof(propfiles[0]); i++) nprops += load_prop_file(propfiles[i]);
+	const char *slot = getenv("Q3S_SLOT_SUFFIX");   // from q3s-androidbase, as Android's init has it from bootconfig
+	if (slot && prop_set("ro.boot.slot_suffix", slot)) slog("ro.boot.slot_suffix not set");
 	load_config(argv[1]);
 	prop_set("ro.property_service.version", "2");
 	slog("properties: %d from build.prop files", nprops);
