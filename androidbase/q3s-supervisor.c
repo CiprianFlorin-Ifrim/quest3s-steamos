@@ -17,6 +17,10 @@
 // Config lines:  service <name>      allow and start <name> at once
 //                allow <name>        allow <name>, start it only on request (ctl.start)
 //                prop <name> <value> set a property before the services start
+//                native <name> <user> <group> <path> [args]   allow and start a program of ours that has no
+//                                    init script entry (the stand-ins), with that user and group
+//                mkdir <path> <mode> <user> <group>   make a folder before the services start (what the
+//                                    "on post-fs-data" sections of their init scripts would make)
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <dlfcn.h>
@@ -318,7 +322,7 @@ static void svc_state(struct svc *s, const char *state)
 
 static void svc_start(struct svc *s)
 {
-	if (s->pid > 0 || s->found != 1) return;
+	if (s->pid > 0 || s->found < 1) return;
 	pid_t pid = fork();
 	if (pid < 0) { slog("fork for %s: %s", s->name, strerror(errno)); return; }
 	if (pid == 0) {
@@ -373,7 +377,7 @@ static int control(const char *name, const char *value)
 	const char *what = name + 4;
 	if (!strcmp(what, "start") || !strcmp(what, "stop") || !strcmp(what, "restart")) s = svc_by_name(value);
 	else if (!strcmp(what, "interface_start") || !strcmp(what, "interface_stop") || !strcmp(what, "interface_restart")) s = svc_by_iface(value);
-	if (!s || s->found != 1) { slog("refused: %s %s (not on the allow list)", name, value); return 0x14; }
+	if (!s || s->found < 1) { slog("refused: %s %s (not on the allow list)", name, value); return 0x14; }
 	if (strstr(what, "stop")) svc_stop(s);
 	else { s->held = 0; if (strstr(what, "restart") && s->pid > 0) kill(-s->pid, SIGTERM); else svc_start(s); }
 	slog("%s %s -> %s", name, value, s->name);
@@ -506,6 +510,32 @@ static void load_config(const char *path)
 			s->start_now = !strcmp(a, "service");
 		} else if (!strcmp(a, "prop") && c) {
 			if (prop_set(b, c)) slog("config property %s not set", b);
+		} else if (!strcmp(a, "native") && c && nsvc < MAX_SVC) {
+			struct svc *s = &svcs[nsvc++];
+			memset(s, 0, sizeof(*s));
+			snprintf(s->name, sizeof(s->name), "%s", b);
+			char user[64], group[64];
+			int used = 0;
+			unsigned uid, gid;
+			if (sscanf(c, "%63s %63s %n", user, group, &used) < 2 || aid(user, &uid) || aid(group, &gid)) { slog("bad native line for %s", b); nsvc--; continue; }
+			s->uid = uid;
+			s->gid = gid;
+			int na = 0;
+			for (char *t = strtok(c + used, " \t"); t && na < MAX_ARGS; t = strtok(NULL, " \t"), na++) {
+				snprintf(s->args[na], sizeof(s->args[na]), "%s", t);
+				s->argv[na] = s->args[na];
+			}
+			s->argv[na] = NULL;
+			if (na == 0) { slog("native %s has no program", b); nsvc--; continue; }
+			snprintf(s->path, sizeof(s->path), "%s", s->args[0]);
+			s->found = 2;   // defined here, not from an init script
+			s->start_now = 1;
+		} else if (!strcmp(a, "mkdir") && c) {
+			char mode[16], user[64], group[64];
+			unsigned uid, gid;
+			if (sscanf(c, "%15s %63s %63s", mode, user, group) != 3 || aid(user, &uid) || aid(group, &gid)) { slog("bad mkdir line for %s", b); continue; }
+			mkdir(b, (mode_t)strtoul(mode, NULL, 8));
+			if (chown(b, uid, gid) < 0 || chmod(b, (mode_t)strtoul(mode, NULL, 8)) < 0) slog("mkdir %s: %s", b, strerror(errno));
 		}
 	}
 	fclose(f);
@@ -538,7 +568,7 @@ int main(int argc, char **argv)
 	parse_all_rc();
 	for (int i = 0; i < nsvc; i++) {
 		struct svc *s = &svcs[i];
-		if (s->found != 1) { slog("%s: no usable init script entry, not started", s->name); continue; }
+		if (s->found < 1) { slog("%s: no usable init script entry, not started", s->name); continue; }
 		slog("%s: %s, uid %u, gid %u, %d groups, caps 0x%llx%s%s", s->name, s->path, s->uid, s->gid, s->ngroups,
 		     (unsigned long long)s->caps, s->oneshot ? ", oneshot" : "", s->start_now ? "" : ", on request");
 		if (s->start_now) svc_start(s);
