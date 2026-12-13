@@ -11,6 +11,7 @@
 //   /data /vision /linkerconfig /mnt /metadata   new tmpfs folders (nothing is kept)
 //   /persist /mnt/vendor/persist                 SteamOS's /persist, which is mounted read only
 //   /vendor/firmware /odm/firmware /system/etc/firmware   filtered: no SyncBoss, controller or update images
+//   /system /vendor /odm etc/vintf/manifest   filtered: HALs the base never runs are not declared
 //   SyncBoss swd/update_firmware                 /dev/null bound over it (no microcontroller flashing)
 //   /sys/power/state wakeup_count wake_lock wake_unlock   RAM copies (SteamOS keeps power control)
 // On the SteamOS side it gives the SyncBoss control files to system, as Meta's init.anorak.rc does.
@@ -275,20 +276,28 @@ static void make_rule_nodes(void)
 static const char *fw_blocked[] = { "syncboss", "jedi", "lcon", "ruby", "archive", "pacific", "starlet", "coulee",
 	"barista", "cobalt", "captouch", "nrf", "unwind", "downgrade", "elk", "fwupdate" };
 
-static int fw_is_blocked(const char *name)
+// VINTF manifest fragments of HALs that the base never runs: power, thermal and clocks (Meta's perf_service), the
+// display composers and the GPU control HAL, whose hardware SteamOS owns, and Android's stats service (statsd:
+// there is no telemetry collection here). Hidden, they are not declared, and a client's HIDL getService() returns
+// at once instead of waiting forever for a HAL that never starts.
+static const char *vintf_blocked[] = { "perfservice", "graphics.composer", "display.composer", "gpucontrol", "frameworks.stats" };
+
+#define LIST(a) a, sizeof(a) / sizeof(a[0])
+
+static int is_blocked(const char *name, const char *const *list, size_t n)
 {
-	for (size_t i = 0; i < sizeof(fw_blocked) / sizeof(fw_blocked[0]); i++)
-		if (strcasestr(name, fw_blocked[i])) return 1;
+	for (size_t i = 0; i < n; i++)
+		if (strcasestr(name, list[i])) return 1;
 	return 0;
 }
 
-// Replace a firmware folder by a read-only tmpfs that holds bind mounts of every entry except the blocked ones.
-static void filter_firmware(const char *dir)
+// Replace a folder by a read-only tmpfs that holds bind mounts of every entry except the blocked ones.
+static void filter_dir(const char *dir, const char *const *list, size_t nlist, const char *what)
 {
 	char orig[512], path[1024], src[1024];
 	if (access(at(dir), F_OK)) return;
 	static int count;
-	snprintf(orig, sizeof(orig), "%s/mnt/.fw%d", root, count++);
+	snprintf(orig, sizeof(orig), "%s/mnt/.filter%d", root, count++);
 	mkdir(orig, 0700);
 	do_mount(at(dir), orig, NULL, MS_BIND, NULL);
 	tmpfs(at(dir), "mode=0755");
@@ -298,7 +307,7 @@ static void filter_firmware(const char *dir)
 	int kept = 0, hidden = 0;
 	while ((e = readdir(d))) {
 		if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-		if (fw_is_blocked(e->d_name)) { hidden++; printf("firmware hidden: %s/%s\n", dir, e->d_name); continue; }
+		if (is_blocked(e->d_name, list, nlist)) { hidden++; printf("%s hidden: %s/%s\n", what, dir, e->d_name); continue; }
 		snprintf(src, sizeof(src), "%s/%s", orig, e->d_name);
 		snprintf(path, sizeof(path), "%s%s/%s", root, dir, e->d_name);
 		struct stat st;
@@ -308,7 +317,7 @@ static void filter_firmware(const char *dir)
 			ssize_t l = readlink(src, t, sizeof(t) - 1);
 			if (l < 0) continue;
 			t[l] = 0;
-			if (fw_is_blocked(t)) { hidden++; continue; }
+			if (is_blocked(t, list, nlist)) { hidden++; continue; }
 			if (symlink(t, path) < 0) die(path);
 		} else {
 			if (S_ISDIR(st.st_mode)) mkdir(path, 0755);
@@ -320,7 +329,7 @@ static void filter_firmware(const char *dir)
 	closedir(d);
 	do_mount(NULL, at(dir), NULL, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, "mode=0755");
 	umount2(orig, MNT_DETACH);
-	printf("firmware %s: %d entries kept, %d hidden\n", dir, kept, hidden);
+	printf("%s %s: %d entries kept, %d hidden\n", what, dir, kept, hidden);
 }
 
 // Bind /dev/null over a sysfs file, so that a write to it goes nowhere, and check that it took.
@@ -430,9 +439,12 @@ int main(int argc, char **argv)
 	for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++) make_node(nodes[i], 0666, 0, 0);
 	make_node("kmsg", 0620, 0, 1000);
 	make_rule_nodes();
-	filter_firmware("/vendor/firmware");
-	filter_firmware("/odm/firmware");
-	filter_firmware("/system/etc/firmware");
+	filter_dir("/vendor/firmware", LIST(fw_blocked), "firmware");
+	filter_dir("/odm/firmware", LIST(fw_blocked), "firmware");
+	filter_dir("/system/etc/firmware", LIST(fw_blocked), "firmware");
+	filter_dir("/vendor/etc/vintf/manifest", LIST(vintf_blocked), "vintf");
+	filter_dir("/odm/etc/vintf/manifest", LIST(vintf_blocked), "vintf");
+	filter_dir("/system/etc/vintf/manifest", LIST(vintf_blocked), "vintf");
 	cover_sysfs("/sys/devices/virtual/misc/syncboss0/swd/update_firmware");
 	// SteamOS owns power. Android's suspend service (system_suspend) suspends through /sys/power/state and
 	// wakeup_count and takes kernel wakelocks through wake_lock and wake_unlock; here it gets RAM copies.
