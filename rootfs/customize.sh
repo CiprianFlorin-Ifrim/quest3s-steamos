@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# Turn the Steam Frame's SteamOS root into the Quest 3S root (docs/design/prd-30-frame-session.md).
+#
+# Runs inside tools/build-rootfs.sh's container on our copy of the Frame's root image, mounted read-write at $1.
+# Frame-only parts are removed from the image (packages with the image's own pacman, so its database stays true);
+# where the Quest has the hardware, Meta's part or ours takes their place. Guards stay on the few generic SteamOS
+# tools that could change boot or partition state. Everything here is static; the init only does boot-time work.
+#
+# Environment: Q3SGPU_TAR (q3sgpu, our Mesa), Q3S_BASE (androidbase/build.sh output), Q3S_DRIVER
+# (steamvr/driver_q3s/build.sh output), Q3S_VERSION (the repository's version, written to /etc/q3s-release).
+set -euo pipefail
+R="${1:?usage: customize.sh <mounted root>}"
+SRC="$(cd "$(dirname "$0")/.." && pwd)"
+: "${Q3SGPU_TAR:?}" "${Q3S_BASE:?}" "${Q3S_DRIVER:?}" "${Q3S_VERSION:?}"
+log() { echo "customize: $*"; }
+remove_unit() {   # a system unit, its drop-in folder and every link to it
+  rm -rf "$R/usr/lib/systemd/system/$1" "$R/usr/lib/systemd/system/$1.d" "$R/etc/systemd/system/$1" "$R/etc/systemd/system/$1.d"
+  find "$R/usr/lib/systemd/system" "$R/etc/systemd/system" -type l -print 2>/dev/null | while read -r l; do
+    if [ "${l##*/}" = "$1" ]; then rm -f "$l"; fi
+  done
+  return 0
+}
+
+# --- 1. Frame hardware packages -------------------------------------------------------------------------------
+# The Frame's hardware services and tools (deckard-*: audio configuration, boot images, charger, EEPROM, fan, FPGA,
+# hardware support, LEDs, power monitor, Type-C logger), its U-Boot and slot tools, its 6.18 kernel with modules and
+# v4l2loopback, its SM8650 firmware, its EFI boot tools, its factory reset of the partition sets, its OS updater
+# client and its USB gadget stack. The Quest boots Meta's bootloader and our kernel; its firmware comes from vendor.
+FRAME_PKGS=(deckard-audio-config deckard-boot-images deckard-charger deckard-eeprom deckard-fan-control deckard-fpga
+  deckard-hw-support deckard-led-control deckard-power-monitor deckard-typec-logger deckard-uboot deckard-uboot-splctl
+  uboot-tools linux-618-deckard linux-618-v4l2loopback-deckard linux-firmware-deckard steamos-efi steamos-reset
+  steamos-atomupd-client usb-gadget-tools)
+# The Frame's partition updater, which generic tools (steamos-systemreport, discover) list as a dependency only to
+# call it: removed without the dependency check.
+FRAME_PKGS_NODEPS=(rauc atomupd-daemon)
+# The Frame kernel's mkinitcpio preset is a configuration file that pacman would keep; without it, the initcpio hook
+# has no image to rebuild for the removed kernel.
+rm -f "$R/etc/mkinitcpio.d/linux-618-deckard.preset"
+for m in proc sys dev; do mount --bind "/$m" "$R/$m"; done
+trap 'for m in dev sys proc; do umount "$R/$m" 2>/dev/null || true; done' EXIT
+chroot "$R" pacman -Rdd --noconfirm --noscriptlet "${FRAME_PKGS_NODEPS[@]}"
+chroot "$R" pacman -R --noconfirm --noscriptlet "${FRAME_PKGS[@]}"
+log "removed packages: ${FRAME_PKGS[*]} ${FRAME_PKGS_NODEPS[*]}"
+
+# --- 2. Frame parts inside packages that stay -----------------------------------------------------------------
+# SteamVR's Frame drivers (deckard-steamvr-rel): its tracking (cv, which stops at an SM8650 check), its headset, its
+# controllers and its system driver. driver_q3s is the headset here.
+for d in cv frame_hmd frame_controller deckard; do rm -rf "$R/opt/steamvr/drivers/$d"; done
+# The Frame's controller radio programmer, its kernel thread names (q3s-display-priorities.service below does that job
+# for the Quest's display threads) and its U-Boot environment, if their packages left the units behind.
+for u in steamvr-program-ble.service steamvr-set-kernel-thread-priorities.service setubootenv.service; do remove_unit "$u"; done
+for f in "$R"/usr/lib/systemd/system/deckard-*; do if [ -e "$f" ]; then remove_unit "${f##*/}"; fi; done
+# The Frame's partitions and offload layout (steamos-customizations-deckard): its fstab lines, its /home on the home
+# partition with the /var bind mounts, its /etc overlay and its EFI partitions. On the Quest /home is the init's.
+sed -i -E '/^[^#].*[[:space:]](\/persist|\/efi|\/esp|\/home)[[:space:]]/d' "$R/etc/fstab"
+for u in home.mount efi.mount esp.mount etc.mount var-cache-pacman.mount var-lib-containers.mount \
+         var-lib-docker.mount var-lib-flatpak.mount var-lib-machines.mount \
+         'var-lib-steamos\x2dlog\x2dsubmitter.mount' var-lib-systemd-coredump.mount var-log.mount var-tmp.mount; do
+  remove_unit "$u"
+done
+# The Frame's USB device personality: its adbd (android-platform-tools keeps adb and fastboot) and what its gadget
+# package left (the target and the drop-ins of steamos-customizations-deckard). The Quest's USB link is the init's.
+for u in adbd.service adbd-pre.service adbd-post.service adbd-init.service usb-gadget.target usb-gadget.service \
+         usb-gadget-init.service usb-ncm-gadget@.service usb-ncm-dnsmasq@.service; do
+  remove_unit "$u"
+done
+# Its USB-C plug handler (a udev rule that starts the gadget on every plug) and the gadget's network scripts.
+rm -f "$R/usr/lib/udev/rules.d/typec-plug-event.rules" "$R/usr/share/deckard/typec-plug-event.sh" \
+      "$R/usr/share/deckard/usb-ncm-gadget.sh" "$R/usr/share/deckard/usb-ncm-dnsmasq.sh"
+# The Frame's boot pieces outside packages: the U-Boot ramdisk made when its image was built, and the mount points
+# of its EFI partitions.
+rm -f "$R/boot/initrd.uImage" "$R/boot/efi"
+for d in efi esp; do rmdir "$R/$d" 2>/dev/null || true; done
+# The Frame's boot-time diagnostics (its EEPROM serials, its charger daemon's files, its A/B boot state through
+# steamos-bootconf); on the Quest it fails at the boot state, which does not exist.
+remove_unit steamos-dump-info.service
+rm -f "$R/usr/bin/steamos-dump-info"
+log "removed the Frame's SteamVR drivers, partition layout, USB device units and diagnostics"
+
+# --- 3. Guards on generic tools that could change boot or partition state ----------------------------------------
+# They stay installed for the Steam client and the session, but on the Quest they would act on partitions that do
+# not exist or that belong to Android: they log the call (tag q3s-guard) and fail.
+GUARDED=(usr/bin/steamos-update usr/bin/steamos-factory-reset-config
+  usr/bin/steamos-polkit-helpers/steamos-update usr/bin/steamos-polkit-helpers/steamos-factory-reset-config
+  usr/bin/steamos-polkit-helpers/steamos-reboot-other usr/bin/steamos-polkit-helpers/steamos-format-device
+  usr/bin/steamos-polkit-helpers/steamos-format-sdcard usr/bin/steamos-polkit-helpers/jupiter-biosupdate)
+for p in "${GUARDED[@]}"; do
+  [ -e "$R/$p" ] || [ -L "$R/$p" ] || continue
+  rm -f "$R/$p"
+  printf '#!/bin/sh\necho "q3s: /%s is disabled on the Quest 3S" >&2\nlogger -t q3s-guard -- "/%s $*" 2>/dev/null\nexit 1\n' "$p" "$p" > "$R/$p"
+  chmod 755 "$R/$p"
+done
+# systemd-repart would apply the Frame's partition layout (repart.d) to the Quest's disk; steamos-post-update belongs
+# to the Frame's OS update; the log submitter sends logs to Valve.
+for u in systemd-repart.service steamos-post-update.service steamos-log-submitter.service; do
+  ln -sf /dev/null "$R/etc/systemd/system/$u"
+done
+# udisks (Steam's library drives) leaves the headset's UFS partitions alone.
+mkdir -p "$R/etc/udev/rules.d"
+printf 'SUBSYSTEM=="block", KERNEL=="sd*", ENV{UDISKS_IGNORE}="1"\n' > "$R/etc/udev/rules.d/60-q3s-udisks-ignore.rules"
+log "guards in place"
+
+# --- 4. Our GPU userspace and tracking stack ---------------------------------------------------------------------
+# q3sgpu (Mesa with Turnip on KGSL and mesa/patches) replaces the Frame's Mesa at the same paths.
+tar -C "$R" --no-same-owner -xf "$Q3SGPU_TAR"
+# The Android base with Meta's tracking and driver_q3s, at the paths tools/deploy-tracking.sh uses.
+mkdir -p "$R/usr/lib/q3s/androidbase/tools" "$R/usr/lib/q3s/steamvr"
+cp "$Q3S_BASE/q3s-lpmap" "$Q3S_BASE/q3s-androidbase" "$R/usr/lib/q3s/androidbase/"
+cp "$Q3S_BASE/q3s-supervisor" "$Q3S_BASE/q3s-standins" "$Q3S_BASE/q3s-vrdevice" "$Q3S_BASE/q3s-trackbridge" "$R/usr/lib/q3s/androidbase/tools/"
+cp "$SRC/androidbase/q3s-tracking.conf" "$R/usr/lib/q3s/androidbase/tools/supervisor.conf"
+rm -rf "$R/usr/lib/q3s/steamvr/q3s" && cp -R "$Q3S_DRIVER/q3s" "$R/usr/lib/q3s/steamvr/"
+chown -R 0:0 "$R/usr/lib/q3s" && chmod -R go-w "$R/usr/lib/q3s"
+install -m 644 "$SRC/systemd/q3s-android.slice" "$SRC/systemd/q3s-android.service" "$R/etc/systemd/system/"
+mkdir -p "$R/etc/systemd/system/multi-user.target.wants"
+ln -sf /etc/systemd/system/q3s-android.service "$R/etc/systemd/system/multi-user.target.wants/q3s-android.service"
+# SteamVR finds driver_q3s through openvrpaths.vrpath, which the Frame's steamvr_first_init.sh copies into a new home.
+sed -i 's|"external_drivers" : null|"external_drivers" : [ "/usr/lib/q3s/steamvr/q3s" ]|' "$R/usr/share/deckard/openvrpaths.vrpath"
+grep -q '/usr/lib/q3s/steamvr/q3s' "$R/usr/share/deckard/openvrpaths.vrpath"
+# steamos's user manager also runs without the session (SSH work, a session restart).
+mkdir -p "$R/var/lib/systemd/linger" && touch "$R/var/lib/systemd/linger/steamos"
+log "q3sgpu and the tracking stack installed"
+
+# --- 5. The Quest's devices and display ------------------------------------------------------------------------
+# Device access for the VR stack (user steamos), with the modes of Meta's vendor/etc/ueventd.rc: /dev/kgsl-3d0 0666 and
+# every dma-buf heap 0444 (Turnip on KGSL allocates its exportable memory from /dev/dma_heap/system, read only). The
+# backlight rule follows the Frame's 99-backlight.rules (brightness writable by group video).
+cat > "$R/etc/udev/rules.d/70-q3s-vr-devices.rules" <<'EOF'
+KERNEL=="kgsl-3d0", MODE="0666"
+SUBSYSTEM=="dma_heap", MODE="0444"
+SUBSYSTEM=="backlight", KERNEL=="panel0-backlight", RUN+="/bin/chgrp video /sys%p/brightness", RUN+="/bin/chmod g+w /sys%p/brightness"
+EOF
+# Real-time priority for the display kernel threads, in place of the Frame's set_kernel_thread_priorities.sh (which
+# knows only the Frame's thread names): SDE's crtc_event and crtc_commit threads run the Quest's commits, and a commit
+# that waits behind ordinary threads misses its vblank.
+cat > "$R/etc/systemd/system/q3s-display-priorities.service" <<'EOF'
+[Unit]
+Description=Quest 3S display kernel thread priorities
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for p in $$(pgrep --parent 2 "^(card0-crtc|crtc_event:|crtc_commit:)"); do chrt -r -p 99 $$p; done'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+ln -sf /etc/systemd/system/q3s-display-priorities.service "$R/etc/systemd/system/multi-user.target.wants/q3s-display-priorities.service"
+
+# The Quest's vrdevice_path: the Frame's map from device names to paths (its version comes with its factory data,
+# not with the image), answering with the Quest's battery, charger, codec and display (rootfs/vrdevice_path).
+install -m 755 "$SRC/rootfs/vrdevice_path" "$R/usr/bin/vrdevice_path"
+
+# --- 6. The USB link (development) -----------------------------------------------------------------------------
+# The init brings usb0 up at 10.42.0.1; SteamOS keeps it, with a default route through the Mac (tools/usb-internet.sh;
+# metric 1024, so Wi-Fi at NetworkManager's 600 wins once it is up). NetworkManager leaves usb0 alone.
+mkdir -p "$R/etc/systemd/network" "$R/etc/NetworkManager/conf.d"
+printf '[Match]\nName=usb0\n[Link]\nRequiredForOnline=no\n[Network]\nAddress=10.42.0.1/24\nLinkLocalAddressing=no\nConfigureWithoutCarrier=yes\nKeepConfiguration=static\n[Route]\nGateway=10.42.0.2\nMetric=1024\n' > "$R/etc/systemd/network/10-q3s-usb0.network"
+ln -sf /usr/lib/systemd/system/systemd-networkd.service "$R/etc/systemd/system/multi-user.target.wants/systemd-networkd.service"
+printf '[keyfile]\nunmanaged-devices=interface-name:usb0\n' > "$R/etc/NetworkManager/conf.d/90-q3s-usb0.conf"
+# SSH as root on the USB link only, with the key the init copies from its ramdisk to /etc/ssh/q3s_authorized_keys
+# (SteamOS bind-mounts /root from the home, which would hide a key in /root/.ssh).
+mkdir -p "$R/etc/ssh/sshd_config.d"
+ln -sf /usr/lib/systemd/system/sshd.service "$R/etc/systemd/system/multi-user.target.wants/sshd.service"
+printf 'PermitRootLogin prohibit-password\nListenAddress 10.42.0.1\nAuthorizedKeysFile /etc/ssh/q3s_authorized_keys .ssh/authorized_keys\n' > "$R/etc/ssh/sshd_config.d/90-q3s.conf"
+# A root shell on the USB serial port from the first moments of systemd, even if the boot stalls later.
+mkdir -p "$R/etc/systemd/system/sysinit.target.wants" "$R/etc/systemd/system/debug-shell.service.d"
+ln -sf /usr/lib/systemd/system/debug-shell.service "$R/etc/systemd/system/sysinit.target.wants/debug-shell.service"
+printf '[Unit]\nConditionPathExists=\n[Service]\nEnvironment=TTY=/dev/ttyGS0\nTTYPath=/dev/ttyGS0\n' > "$R/etc/systemd/system/debug-shell.service.d/ttygs0.conf"
+log "devices, display priorities and the USB link configured"
+
+# --- 7. The session ----------------------------------------------------------------------------------------------
+# The Frame's own: graphical.target starts sddm, which logs steamos in to gamescope-session.target (gamescope on
+# SteamVR, SteamVR, the Steam client).
+ln -sf /usr/lib/systemd/system/graphical.target "$R/etc/systemd/system/default.target"
+# gamescope's session puts ENABLE_GAMESCOPE_WSI=1 into the user manager (gamescope-env-list), so SteamVR's compositor
+# would load gamescope's WSI layer, which does not hook its direct-mode swapchain and fails its presents ("Gamescope WSI
+# Layer Error: QueuePresentKHR: Attempting to present to a non-hooked swapchain"): the panel stays black although the
+# display engine scans out. The layer's own off switch (DISABLE_GAMESCOPE_WSI in its manifest) keeps it out of SteamVR
+# only; Steam and flat apps keep it through gamescope.
+mkdir -p "$R/etc/systemd/user/steamvr.service.d"
+printf '[Service]\nEnvironment=DISABLE_GAMESCOPE_WSI=1\n' > "$R/etc/systemd/user/steamvr.service.d/50-q3s.conf"
+printf 'QUEST3S_STEAMOS_VERSION=%s\nBASED_ON=%s\n' "$Q3S_VERSION" "$(. "$R/etc/os-release"; echo "$PRETTY_NAME $BUILD_ID")" > "$R/etc/q3s-release"
+log "session target set; $(tr '\n' ' ' < "$R/etc/q3s-release")"

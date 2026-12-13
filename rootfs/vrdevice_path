@@ -1,0 +1,66 @@
+#!/bin/bash
+# vrdevice_path for the Quest 3S: the Steam Frame's map from logical device names to device paths, with the same
+# interface (vrdevice_path <key> prints a path; an unknown key exits with -1) answering with the Quest's devices in
+# Meta's kernel. SteamOS's Frame userspace calls it (steamos-powerbuttond, the battery_* and usb_* scripts,
+# steam-video-codec-setup). Keys for Frame hardware that Linux cannot reach on the Quest (its FPGA, EEPROM, IR LED,
+# and the cameras and IMU, which Meta's tracking stack owns here) say so on stderr and exit 1.
+set -euo pipefail
+
+BATTERY=/sys/class/power_supply/battery
+USB=/sys/class/power_supply/usb
+
+keys() {
+	echo "Valid keys: model"
+	echo "            battery_current_now, battery_voltage_now, battery_power_now, battery_power_avg, battery_capacity"
+	echo "            usb_charger_online, usb_charger_type, usb_voltage, usb_current"
+	echo "            video_encode, video_decode, prox_sensor, pon_reason, display_dsi"
+	echo "Frame keys not available on the Quest 3S: board_revision, minor_revision, imu, imu_raw, imu_irq,"
+	echo "            imu_irq_affinity, imu_sync_clk, cdsp, adsp, camera_*, fpga_spidev, scene_illum_ir_led, eeprom,"
+	echo "            battery_power_avg_recent, battery_avg_start, battery_avg_running, battery_avg_stop"
+}
+
+# The video codec (Qualcomm msm_vidc): v4l2-ctl lists its decoder node first and its encoder node second.
+vidc_node() {
+	v4l2-ctl --list-devices 2>/dev/null | grep -A 2 "^msm_vidc_decoder" | sed -n "$((1 + $1))p" | xargs
+}
+
+if [ "$#" -lt 1 ]; then
+	echo "Usage: vrdevice_path <which>" >&2
+	keys >&2
+	exit -1
+fi
+
+case "$1" in
+	model)
+		# The board's build stage, as the Frame prints EV1 or MP: "Panther (PVT1.2)" gives PVT1.2.
+		model=$(tr -d '\0' < /proc/device-tree/model 2>/dev/null || true)
+		stage=$(sed -n 's/.*(\(.*\)).*/\1/p' <<< "$model")
+		echo "${stage:-Unknown}"
+		;;
+	battery_capacity)    echo "$BATTERY/capacity" ;;
+	battery_current_now) echo "$BATTERY/current_now" ;;
+	battery_voltage_now) echo "$BATTERY/voltage_now" ;;
+	battery_power_now)   echo "$BATTERY/power_now" ;;
+	battery_power_avg)   echo "$BATTERY/power_avg" ;;
+	usb_charger_online)  echo "$USB/online" ;;
+	usb_charger_type)    echo "$USB/usb_type" ;;
+	usb_voltage)         echo "$USB/voltage_now" ;;
+	usb_current)         echo "$USB/current_now" ;;
+	video_decode)        vidc_node 1 ;;
+	video_encode)        vidc_node 2 ;;
+	prox_sensor)
+		# As on the Frame: an IIO proximity channel, empty if there is none (the Quest's sensor is not on IIO yet).
+		find -L /sys/bus/iio/devices/ -name "in_proximity_raw" 2>/dev/null | head -n1 || true
+		;;
+	pon_reason)          find /sys/devices/platform/ -name "pon_reason" 2>/dev/null | head -n1 || true ;;
+	display_dsi)         echo "/sys/class/drm/card0-DSI-1" ;;
+	board_revision|minor_revision|imu|imu_raw|imu_irq|imu_irq_affinity|imu_sync_clk|cdsp|adsp|camera_*|fpga_spidev| \
+	scene_illum_ir_led|eeprom|battery_power_avg_recent|battery_avg_start|battery_avg_running|battery_avg_stop)
+		echo "vrdevice_path: $1 is not available on the Quest 3S" >&2
+		exit 1
+		;;
+	*)
+		echo "Unknown device $1" >&2
+		exit -1
+		;;
+esac
