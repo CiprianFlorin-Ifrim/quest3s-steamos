@@ -17,8 +17,9 @@
 // Config lines:  service <name>      allow and start <name> at once
 //                allow <name>        allow <name>, start it only on request (ctl.start)
 //                prop <name> <value> set a property before the services start
-//                native <name> <user> <group> <path> [args]   allow and start a program of ours that has no
-//                                    init script entry (the stand-ins), with that user and group
+//                native <name> <user> <group> [caps=<CAP>[,<CAP>]] <path> [args]   allow and start a program of
+//                                    ours that has no init script entry (the stand-ins), with that user, group
+//                                    and capabilities (names as in init scripts, such as SYS_NICE)
 //                mkdir <path> <mode> <user> <group>   make a folder before the services start (what the
 //                                    "on post-fs-data" sections of their init scripts would make)
 #define _GNU_SOURCE
@@ -521,7 +522,20 @@ static void load_config(const char *path)
 			s->uid = uid;
 			s->gid = gid;
 			int na = 0;
-			for (char *t = strtok(c + used, " \t"); t && na < MAX_ARGS; t = strtok(NULL, " \t"), na++) {
+			char *t = strtok(c + used, " \t");
+			if (t && !strncmp(t, "caps=", 5)) {
+				s->has_caps = 1;
+				for (char *n = t + 5, *e; *n; n = e + (*e != 0)) {
+					e = n + strcspn(n, ",");
+					size_t k;
+					for (k = 0; k < sizeof(cap_names) / sizeof(cap_names[0]); k++)
+						if (strlen(cap_names[k]) == (size_t)(e - n) && !strncmp(cap_names[k], n, (size_t)(e - n))) break;
+					if (k < sizeof(cap_names) / sizeof(cap_names[0])) s->caps |= 1ull << k;
+					else slog("%s: unknown capability %.*s, skipped", b, (int)(e - n), n);
+				}
+				t = strtok(NULL, " \t");
+			}
+			for (; t && na < MAX_ARGS; t = strtok(NULL, " \t"), na++) {
 				snprintf(s->args[na], sizeof(s->args[na]), "%s", t);
 				s->argv[na] = s->args[na];
 			}
