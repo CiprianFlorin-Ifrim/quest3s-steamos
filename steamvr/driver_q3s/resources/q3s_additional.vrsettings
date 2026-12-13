@@ -1,7 +1,6 @@
 {
 	"steamvr": {
 		"enableLinuxVulkanAsync": true,
-		"enableSimplifiedShaders": true,
 		"useFacetRenderer": true
 	}
 }
