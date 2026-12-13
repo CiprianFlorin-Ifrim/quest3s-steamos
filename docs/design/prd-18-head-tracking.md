@@ -78,8 +78,9 @@ All new code is ours and written for the 3S. It is in C, except the bridge, whic
 
 | Component | Language | Runs as | What it does |
 |---|---|---|---|
-| `q3s-android-base` | C | systemd unit | Prepares the base: device-mapper targets for the logical partitions in `super` (read only), mounts them in a private mount namespace, binderfs, RAM folders for `/data`, `/vision`, `/dev/socket`, covers for firmware (see Safety) |
-| `q3s-supervisor` | C (bionic, built with the NDK) | inside the base, as Android's `init` would be | Property service (the property areas and `/dev/socket/property_service`, filled from the partitions' `build.prop` files and `property_contexts`), the log socket (`/dev/socket/logdw`, lines to the journal), starts and watches the allow-listed services with the user, groups, capabilities, limits and task profile of their `.rc` entries; refuses every other start request |
+| `q3s-lpmap` | C (static) | SteamOS side, before the base | Reads the liblp metadata of `super` (read only) and maps the slot's logical partitions as read-only device-mapper devices (built, `androidbase/q3s-lpmap.c`) |
+| `q3s-androidbase` | C (static) | SteamOS side, root | Builds the root in a private mount namespace: `system_<slot>` as `/`, the other partitions over their mount points, the needed APEX payloads loop-mounted read only from the stored zip entry, `apex-info-list.xml`, a new `/dev` with ueventd's modes and a private binderfs, RAM folders, persist read only, selinuxfs (see SELinux below), our tools read only on `/postinstall`; then chroots and runs the supervisor (built, `androidbase/q3s-androidbase.c`); covers for firmware come with the sensors service (see Safety) |
+| `q3s-supervisor` | C (bionic: the NDK's sysroot with Ubuntu's clang) | inside the base, as Android's `init` would be | Writes the property context index (`property_info`, one context) and fills the properties through bionic's own writer (`__system_property_area_init`, `__system_property_add`) from the `build.prop` files; the property service socket (ro.* fixed; `ctl.start` only for the allow list); the log socket (`/dev/socket/logdw`, lines to the journal); the environment from `/init.environ.rc`; `linkerconfig`; starts and restarts the allow-listed services with the user, groups, capabilities, I/O priority and `oneshot` of their `.rc` entries and an open-file limit of 32768; refuses every other start request (built, `androidbase/q3s-supervisor.c`; task profiles come with the systemd slice) |
 | Native stand-ins | C (bionic) | in the supervisor | `permission` (packages for a UID: none for native clients; `checkPermission`: granted only to the allow-listed clients and permissions), `appops` (`checkOp` and `startOp`: allowed only for the bridge's UID and name, ignored for everything else), `IVrPowerManager` (reports RUNNING; follows SteamVR's standby later; gives the bridge VR focus if the tracker uses its focus monitor), `OVRRemoteService` (the paired controllers, from the sensors service; no pairing, firmware or OTA calls) |
 | Meta's services | Meta's binaries | inside the base | `servicemanager`, `hwservicemanager`, `vndservicemanager`, `cdsprpcd`, the graphics allocator (camera buffers only), the sensors service, `cameramuxmodeservice`, `mrsystemservice`, `trackingservice` |
 | `q3s-trackbridge` | C++ (bionic, Meta's client library) | inside the base, as its own allow-listed client | Uses Meta's own client code (`memorybroker::ClientConnection` in `libmemorybrokerclient.so`, which creates the client binder and asks `getSharedMemoryFileDescriptor` for each region), takes the descriptors of the `HEAD_TRACKER` region (later `CONTROLLER`, `HAND_TRACKER`), and hands them to SteamVR's side over a Unix socket (`SCM_RIGHTS`), again after a reallocation |
@@ -87,9 +88,13 @@ All new code is ours and written for the 3S. It is in C, except the bridge, whic
 
 The pose path is zero-copy: Meta's tracker writes the state into the region and the driver reads it from the same memory. No program copies poses, nothing polls, and no program reads another process's memory.
 
+### SELinux
+
+The kernel has SELinux built in with no policy loaded (contexts read `kernel`); in that state it allows every access. Android's libselinux needs selinuxfs mounted and writable (it treats a read-only selinuxfs as SELinux disabled, and `servicemanager` then stops at `selinux_status_open`), and with no policy every class is unknown, which `deny_unknown` (1) turns into a refusal before the kernel is asked. So the base mounts selinuxfs in its own namespace and binds a file reading 0 over `deny_unknown` there. SteamOS has no selinuxfs mounted, the kernel state is unchanged, and only root can change SELinux state through selinuxfs; Meta's services run as their own non-root users, and nothing in the base loads a policy.
+
 ### Isolation
 
-- The base runs in its own mount namespace and a user namespace. Android's `system` user is UID 1000, which is `steamos` on SteamOS, so the namespace maps Android's UIDs onto a dedicated range on SteamOS.
+- The base runs in its own mount namespace and a user namespace. Android's `system` user is UID 1000, which is `steamos` on SteamOS, so the namespace maps Android's UIDs onto a dedicated range on SteamOS. The running kernel has no `CONFIG_USER_NS`; with it added to the SteamOS kernel options, the CRC gate passes (0 mismatches over the 382 vendor modules, 0 unresolved). Until that kernel is booted, the services run as UID 1000 in the mount namespace only.
 - udev rules give that range access to the devices the services need, and nothing more: the SyncBoss nodes, the camera nodes (`media*`, `video*`, `v4l-subdev*`), `cvp`, the FastRPC and DSP nodes, `kgsl-3d0`, `dma_heap`, `powerstate_mgr0`, `vd6281`.
 - Meta's services never see the SteamOS root or the display; SteamVR keeps the panel.
 
@@ -136,7 +141,7 @@ Left for the headset: which access monitor `trackingservice` uses, and the AppOp
 
 | Id | Expectation | Test |
 |---|---|---|
-| T1 | The base mounts the 3S partitions read only from `super`, and the service managers run under the supervisor | `service list` answers; no write to any partition |
+| T1 | The base mounts the 3S partitions read only from `super`, and the service managers run under the supervisor | `service list` answers; no write to any partition. Passed 2026-12-13: `service list` shows `manager`, `lshal` lists the HIDL managers |
 | T2 | The sensors service opens SyncBoss and the cameras and streams IMU data, with no firmware update | its log; the SyncBoss state; the firmware sysfs files untouched |
 | T3 | `trackingservice` reaches RUNNING and the bridge gets the `HEAD_TRACKER` descriptor | the bridge prints a valid, changing `HeadTrackingStateV5` when the headset moves |
 | T4 | SteamVR follows the head | the view moves with the head, by the user's eyes |
@@ -144,7 +149,7 @@ Left for the headset: which access monitor `trackingservice` uses, and the AppOp
 ## Order of work
 
 1. Answer R1 to R4 from the 3S binaries (done 2026-12-13).
-2. `q3s-android-base` and `q3s-supervisor` with the service managers; check T1.
+2. `q3s-lpmap`, `q3s-androidbase` and `q3s-supervisor` with the service managers; check T1 (done 2026-12-13, without the user namespace).
 3. The stand-ins and the sensors service; check T2.
 4. `trackingservice` and `q3s-trackbridge`; check T3.
 5. The driver change and the systemd units; check T4.
