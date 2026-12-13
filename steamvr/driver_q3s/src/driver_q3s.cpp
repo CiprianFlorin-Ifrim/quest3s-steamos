@@ -2,8 +2,8 @@
 //
 // It describes the panel to SteamVR so that vrcompositor drives it in direct mode through Vulkan
 // (VK_KHR_display on Mesa's display code, Turnip on KGSL): one 1920x3664 display, both eyes stacked,
-// each eye's image rotated by 270 degrees on the panel. The lens model is a placeholder: no distortion,
-// a 90 degree field of view per eye (task 31).
+// each eye's image rotated by 270 degrees on the panel, with Meta's own lens model for the Quest 3S (see Lens below,
+// docs/design/prd-31-lens-model.md).
 //
 // Head pose: Meta's tracker (trackingservice, in the Android base) writes the head state into a shared memory
 // region; q3s-trackbridge hands its file descriptor over the abstract socket @q3s-trackbridge, and a pose thread
@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cmath>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdio>
@@ -44,9 +45,68 @@ namespace {
 constexpr uint32_t kPanelWidth = 1920;
 constexpr uint32_t kPanelHeight = 3664;
 constexpr uint32_t kEyePanelHeight = kPanelHeight / 2;
-constexpr uint32_t kEyeImageWidth = kEyePanelHeight;   // 1832, as seen by the user
-constexpr uint32_t kEyeImageHeight = kPanelWidth;      // 1920
 constexpr float kRefreshHz = 90.0f;
+
+// Lens: Meta's model for the Quest 3S (device code 0x112, "panther"), as firmware v71 builds it: the HMD
+// configuration in libvrapiimpl.so (VrDriver.apk, function 0x51ed54) and the runtime's mesh builder in
+// libvrruntimeservice.so (function 0x652420). Our evaluation equals the runtime's mesh in every vertex of both eyes
+// within 5e-6 tangent units (prd-31, check L1).
+//   For a point P on an eye's panel (metres from the eye panel's centre, x right and y up, as the user sees it):
+//   tan = (P + lensToScreen) / kMetersPerTan * CatmullRom10(r2), r2 = |(P + lensToScreen) / kMetersPerTan|^2
+//   lensToScreen = (-+(kLensX - iad/2), kLensY) for the left and right eye, iad the IPD stop (58, 63, 68 mm).
+//   Colour: the screen-space radial correction of Meta's display engine and runtime (vendor.display.cac_*, the
+//   runtime's POST_PROCESS_CAC): red is shown from c + (P - c) / 1.006, blue from c + (P - c) / 0.990, around the
+//   lens axis c.
+namespace lens {
+constexpr float kK[11] = { 1.0f, 1.0374f, 1.081f, 1.133f, 1.197f, 1.2754f, 1.3771f, 1.5133f, 1.7018f, 1.9732f, 2.3f };
+constexpr float kMetersPerTan = 0.0389f;              // MetersPerTanAngleAtCenter; MaxR 1
+constexpr float kEyeWidth = 0.06018085f, kEyeHeight = 0.063072f;   // one eye's panel area, 1832 x 1920 pixels
+constexpr float kLensX = 0.03170042f, kLensY = -0.0012483f;
+constexpr float kScaleRed = 1.006f, kScaleBlue = 0.990f;
+constexpr uint32_t kTextureWidth = 1680, kTextureHeight = 1760;   // Meta's recommended eye buffer
+constexpr int32_t kMeshResolution = 193;   // vrcompositor's sampling of ComputeDistortion: under 0.3 texture pixels
+// Field of view per IPD stop, degrees: up, down, outer (away from the nose), inner.
+struct Fov { float iad, up, down, outer, inner; };
+constexpr Fov kStops[3] = { { 0.058f, 48, 50, 52, 42 }, { 0.063f, 48, 50, 49, 45 }, { 0.068f, 48, 50, 43, 45 } };
+// Until task 32 reads the IPD slider, the middle stop.
+constexpr const Fov &kStop = kStops[1];
+
+float CatmullRom10(float r2)
+{
+	const float f = 10.0f * r2;
+	const int k = f < 0 ? 0 : f > 10 ? 10 : (int)f;
+	const float t = f - (float)k;
+	float p0, m0, p1, m1;
+	if (k == 0) { p0 = 1.0f; m0 = kK[1] - kK[0]; p1 = kK[1]; m1 = 0.5f * (kK[2] - kK[0]); }
+	else if (k <= 8) { p0 = kK[k]; m0 = 0.5f * (kK[k + 1] - kK[k - 1]); p1 = kK[k + 1]; m1 = 0.5f * (kK[k + 2] - kK[k]); }
+	else if (k == 9) { p0 = kK[9]; m0 = 0.5f * (kK[10] - kK[8]); p1 = kK[10]; m1 = kK[10] - kK[9]; }
+	else { p0 = kK[10]; m0 = kK[10] - kK[9]; p1 = p0 + m0; m1 = m0; }   // beyond the table: straight on
+	const float omt = 1.0f - t;
+	return (p0 * (1.0f + 2.0f * t) + m0 * t) * omt * omt + (p1 * (1.0f + 2.0f * omt) - m1 * omt) * t * t;
+}
+
+// The eye's projection: tangents of left, right, top (negative) and bottom.
+void Projection(EVREye eye, float *left, float *right, float *top, float *bottom)
+{
+	const float outer = std::tan(kStop.outer * (float)M_PI / 180.0f), inner = std::tan(kStop.inner * (float)M_PI / 180.0f);
+	*left = -(eye == Eye_Left ? outer : inner);
+	*right = eye == Eye_Left ? inner : outer;
+	*top = -std::tan(kStop.up * (float)M_PI / 180.0f);
+	*bottom = std::tan(kStop.down * (float)M_PI / 180.0f);
+}
+
+// Panel point (px, py) to the eye texture's coordinates (0..1, origin top left), through the lens.
+void ToTexture(EVREye eye, float px, float py, float out[2])
+{
+	const float lx = (eye == Eye_Left ? -1.0f : 1.0f) * (kLensX - 0.5f * kStop.iad);
+	const float x = (px + lx) / kMetersPerTan, y = (py + kLensY) / kMetersPerTan;
+	const float s = CatmullRom10(x * x + y * y);
+	float l, r, t, b;
+	Projection(eye, &l, &r, &t, &b);
+	out[0] = (x * s - l) / (r - l);
+	out[1] = (-y * s - t) / (b - t);
+}
+}  // namespace lens
 // Meta's tracking origin is where tracking started. Until the floor comes from Meta's map (later task), driver
 // space is raised by this height, so that a headset started on the head is at about standing height.
 constexpr double kOriginHeight = 1.6;
@@ -80,8 +140,8 @@ public:
 
 	void GetRecommendedRenderTargetSize(uint32_t *width, uint32_t *height) override
 	{
-		*width = kEyeImageWidth;
-		*height = kEyeImageHeight;
+		*width = lens::kTextureWidth;
+		*height = lens::kTextureHeight;
 	}
 
 	// Left eye in the upper half of the panel, right eye in the lower half (to be confirmed on the panel).
@@ -93,24 +153,23 @@ public:
 		*height = kEyePanelHeight;
 	}
 
-	// Placeholder: 90 degrees across and up and down for each eye (tangent 1). Task 31 replaces it.
-	void GetProjectionRaw(EVREye, float *left, float *right, float *top, float *bottom) override
+	void GetProjectionRaw(EVREye eye, float *left, float *right, float *top, float *bottom) override
 	{
-		*left = -1.0f;
-		*right = 1.0f;
-		*top = -1.0f;
-		*bottom = 1.0f;
+		lens::Projection(eye, left, right, top, bottom);
 	}
 
 	// (u, v) runs over the eye's viewport on the panel: u along its 1920-pixel width, v along its 1832-pixel
-	// height. The eye image is rotated by 270 degrees there, so its horizontal axis runs along v, reversed, and
-	// its vertical axis along u. No lens distortion yet: the same coordinates for the three colours.
-	DistortionCoordinates_t ComputeDistortion(EVREye, float u, float v) override
+	// height. The eye image is rotated by 270 degrees there, so the user's horizontal axis runs along v, reversed,
+	// and the vertical axis (downward) along u.
+	DistortionCoordinates_t ComputeDistortion(EVREye eye, float u, float v) override
 	{
+		const float px = (0.5f - v) * lens::kEyeWidth, py = (0.5f - u) * lens::kEyeHeight;
+		// The lens axis on the panel, the centre of the colour correction
+		const float cx = -(eye == Eye_Left ? -1.0f : 1.0f) * (lens::kLensX - 0.5f * lens::kStop.iad), cy = -lens::kLensY;
 		DistortionCoordinates_t c;
-		const float tu = 1.0f - v, tv = u;
-		c.rfRed[0] = c.rfGreen[0] = c.rfBlue[0] = tu;
-		c.rfRed[1] = c.rfGreen[1] = c.rfBlue[1] = tv;
+		lens::ToTexture(eye, px, py, c.rfGreen);
+		lens::ToTexture(eye, cx + (px - cx) / lens::kScaleRed, cy + (py - cy) / lens::kScaleRed, c.rfRed);
+		lens::ToTexture(eye, cx + (px - cx) / lens::kScaleBlue, cy + (py - cy) / lens::kScaleBlue, c.rfBlue);
 		return c;
 	}
 
@@ -128,7 +187,8 @@ public:
 		VRProperties()->SetStringProperty(c, Prop_TrackingSystemName_String, "q3s");
 		VRProperties()->SetStringProperty(c, Prop_SerialNumber_String, "q3s-hmd");
 		VRProperties()->SetFloatProperty(c, Prop_DisplayFrequency_Float, kRefreshHz);
-		VRProperties()->SetFloatProperty(c, Prop_UserIpdMeters_Float, 0.063f);
+		VRProperties()->SetFloatProperty(c, Prop_UserIpdMeters_Float, lens::kStop.iad);
+		VRProperties()->SetInt32Property(c, Prop_DistortionMeshResolution_Int32, lens::kMeshResolution);
 		VRProperties()->SetFloatProperty(c, Prop_UserHeadToEyeDepthMeters_Float, 0.0f);
 		// The backlight flashes after the frame has been scanned out: about one frame from vsync to photons
 		// (placeholder until it is measured from Meta's backlight timing, task 31).
