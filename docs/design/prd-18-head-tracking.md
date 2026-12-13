@@ -68,7 +68,7 @@ Read from the 3S `trackingservice` (disassembly and strings):
 - It uses AppOps (`AppOpsManager::startOpNoThrow`, `checkOp`) for some operations ("Access denied. Failed to start AppOp %d for package %s").
 - It also looks up `oculus.internal.power.IVrPowerManager/default` (the tracker waits for its RUNNING state) and `OVRRemoteService` (the controller list), the two framework services quest2-steamos had to stand in for on the Quest 2.
 
-So a native `permission` service is required, and the power manager and the remote service must answer. These are small native services in our supervisor, not a Java framework.
+So native `permission` and `appops` services are required (R2 below), and the power manager and the remote service must answer. These are small native services in our supervisor, not a Java framework.
 
 ## Design
 
@@ -80,9 +80,9 @@ All new code is ours and written for the 3S. It is in C, except the bridge, whic
 |---|---|---|---|
 | `q3s-android-base` | C | systemd unit | Prepares the base: device-mapper targets for the logical partitions in `super` (read only), mounts them in a private mount namespace, binderfs, RAM folders for `/data`, `/vision`, `/dev/socket`, covers for firmware (see Safety) |
 | `q3s-supervisor` | C (bionic, built with the NDK) | inside the base, as Android's `init` would be | Property service (the property areas and `/dev/socket/property_service`, filled from the partitions' `build.prop` files and `property_contexts`), the log socket (`/dev/socket/logdw`, lines to the journal), starts and watches the allow-listed services with the user, groups, capabilities, limits and task profile of their `.rc` entries; refuses every other start request |
-| Native stand-ins | C (bionic) | in the supervisor | `permission` (packages for a UID: none for native clients; `checkPermission`: granted only to the allow-listed clients and permissions), `IVrPowerManager` (reports RUNNING; follows SteamVR's standby later), `OVRRemoteService` (the paired controllers, from the sensors service; no pairing, firmware or OTA calls) and AppOps if the checks show that it is needed |
+| Native stand-ins | C (bionic) | in the supervisor | `permission` (packages for a UID: none for native clients; `checkPermission`: granted only to the allow-listed clients and permissions), `appops` (`checkOp` and `startOp`: allowed only for the bridge's UID and name, ignored for everything else), `IVrPowerManager` (reports RUNNING; follows SteamVR's standby later; gives the bridge VR focus if the tracker uses its focus monitor), `OVRRemoteService` (the paired controllers, from the sensors service; no pairing, firmware or OTA calls) |
 | Meta's services | Meta's binaries | inside the base | `servicemanager`, `hwservicemanager`, `vndservicemanager`, `cdsprpcd`, the graphics allocator (camera buffers only), the sensors service, `cameramuxmodeservice`, `mrsystemservice`, `trackingservice` |
-| `q3s-trackbridge` | C++ (bionic, Meta's client library) | inside the base, as its own allow-listed client | Connects as a tracking client, gets the `HEAD_TRACKER` (later `CONTROLLER`, `HAND_TRACKER`) file descriptors from `getSharedMemoryFileDescriptor`, and hands them to SteamVR's side over a Unix socket (`SCM_RIGHTS`), again after `onMemoryReallocation` |
+| `q3s-trackbridge` | C++ (bionic, Meta's client library) | inside the base, as its own allow-listed client | Uses Meta's own client code (`memorybroker::ClientConnection` in `libmemorybrokerclient.so`, which creates the client binder and asks `getSharedMemoryFileDescriptor` for each region), takes the descriptors of the `HEAD_TRACKER` region (later `CONTROLLER`, `HAND_TRACKER`), and hands them to SteamVR's side over a Unix socket (`SCM_RIGHTS`), again after a reallocation |
 | `driver_q3s` | C++ (OpenVR) | in vrserver | Receives the descriptors, maps them read only, reads the newest valid `HeadTrackingStateV5` on each frame (orientation, position, velocities, accelerations, timestamp), reports it with its velocities so that SteamVR predicts, and falls back to the fixed pose when no fresh state comes |
 
 The pose path is zero-copy: Meta's tracker writes the state into the region and the driver reads it from the same memory. No program copies poses, nothing polls, and no program reads another process's memory.
@@ -119,14 +119,18 @@ These are part of the design, not options:
 - **One step at a time,** with the checks below; each step can be stopped and leaves nothing behind.
 - **Nothing from Meta in the repository.** Meta's programs and libraries run from the headset's own partitions at run time; ours are built from source.
 
-## Open points, checked first
+## Open points
 
-| Id | Question | How |
+Answered from the 3S binaries on 2026-12-13 (task 18.1):
+
+| Id | Question | Answer |
 |---|---|---|
-| R1 | Does `getSharedMemoryFileDescriptor` serve a native client that holds no `ITrackingServiceClient` from Meta's runtime, or must the bridge register as a full client first? | Read the 3S `trackingservice` code around the memory broker; then try it on the headset |
-| R2 | Which operations use AppOps, and does head tracking need an AppOps service? | Read the `startOpNoThrow` callers; then check the service's log for "Failed to start AppOp" |
-| R3 | What does `cameramuxmodeservice` and `mrsystemservice` need from the framework? | Their strings and service lookups; their logs on the first start |
-| R4 | Does the 3S `HeadTrackingStateV5` have the Quest 2 layout (size 0xa0, time at +0x60)? | `libposeprediction.so` of the 3S |
+| R1 | Does `getSharedMemoryFileDescriptor` serve a native client? | Yes, through Meta's normal client path, with an access check. `libmemorybrokerclient.so` creates a `BnTrackingServiceClient` binder for the process, connects to `IMemoryBrokerService/default`, asks `getSharedMemoryFileDescriptor` per region and maps the result; `ITrackingService` itself has no methods. In `trackingservice` (function at 0x95d30) the broker looks the caller up by its client binder ("client %d not found" if it has none), and returns a duplicate of the region's descriptor when the client's access flag is set; otherwise it refuses: "client %s (%d) does not have access (app ops or VR focus)". A client is named by its package or, for a native client, its `/proc/<pid>/cmdline` (function around 0x93c50, which needs the `permission` service). |
+| R2 | Where is AppOps used, and does head tracking need it? | Yes: the client's access flag (record offset 0x58) is set by an access monitor. The AppOps monitor (around 0x94c48) grants access only if `AppOpsManager::checkOp(op, uid, name)` allows every op on its list, and `finishOp`s them when access goes; without an `appops` service, Android's `AppOpsManager` answers "ignored", which is a refusal. The other monitor is VR focus (around 0x958d8, by pid, from the power and focus services). `trackingservice` uses one of the two (`(!vrFocusMonitor_) == (!trackingAccessMonitor_)`, "VrFocusMonitor is used."). So the supervisor provides `appops`, and the `IVrPowerManager` stand-in can give the bridge focus. `mrsystemservice` uses AppOps for apps that read camera images (`com.oculus.permission.ACCESS_CAMERA_DATA`); not needed for poses. |
+| R3 | What do `cameramuxmodeservice` and `mrsystemservice` need from the framework? | `cameramuxmodeservice` links only Meta's sensors HAL (`vendor.oculus.hardware.sensors@1.0`, through `libvrsensors-hidlwrapper.so`) and Meta's OS SDK library; quest2-steamos saw it wait about 10 s for `permission`. `mrsystemservice` uses AppOps (above), checks `vendor.meta.parfait.ITrigger/default` (telemetry, `AServiceManager_checkService`, which does not wait), and wants its own `mrsystem` cpuset on CPUs 0 to 2 (`mrSystemPolicy`). |
+| R4 | Does the 3S `HeadTrackingStateV5` have the Quest 2 layout? | The fields that `checkHeadTrackingStateValidV5` reads are where they were on the Quest 2: valid flag (byte) at +0x00, orientation quaternion at +0x10, time (signed 64-bit, must not be negative) at +0x60, reference quaternion at +0x80 (both quaternions must have a squared length above about 1e-10). Position at +0x20, the velocities and the size 0xa0 are checked with live values in T3. |
+
+Left for the headset: which access monitor `trackingservice` uses, and the AppOps op numbers it checks (read from the stand-in's log on the first start).
 
 ## Checks
 
@@ -139,7 +143,7 @@ These are part of the design, not options:
 
 ## Order of work
 
-1. Answer R1 to R4 from the 3S binaries.
+1. Answer R1 to R4 from the 3S binaries (done 2026-12-13).
 2. `q3s-android-base` and `q3s-supervisor` with the service managers; check T1.
 3. The stand-ins and the sensors service; check T2.
 4. `trackingservice` and `q3s-trackbridge`; check T3.
