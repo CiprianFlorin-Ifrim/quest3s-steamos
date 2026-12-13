@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ciprian-Florin Ifrim
+ <94687473+CiprianFlorin-Ifrim@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 19:18:44 +0000
+Subject: [PATCH] sched/user: keep fanotify and mqueue counts in the KABI
+ padding
+
+The Steam client's sandbox and Wine use POSIX message queues, and the Steam Frame's kernel also has fanotify. Turning on CONFIG_POSIX_MQUEUE and CONFIG_FANOTIFY adds mq_bytes and fanotify_listeners to struct user_struct, which struct cred reaches, so the symbol CRCs of the prebuilt vendor modules change.
+
+Move the two fields into the user_struct's KABI reserved slots 1 and 2 with ANDROID_KABI_USE, which checks their size and alignment and shows genksyms the reserved slots. The layout and the CRCs stay those of the kernel without the two options.
+---
+ include/linux/sched/user.h | 23 ++++++++++++++++-------
+ 1 file changed, 16 insertions(+), 7 deletions(-)
+
+diff --git a/include/linux/sched/user.h b/include/linux/sched/user.h
+index 6d63a52601..3c593d8f90 100644
+--- a/include/linux/sched/user.h
++++ b/include/linux/sched/user.h
+@@ -15,15 +15,8 @@ struct user_struct {
+ 	refcount_t __count;	/* reference count */
+ 	atomic_t processes;	/* How many processes does this user have? */
+ 	atomic_t sigpending;	/* How many pending signals does this user have? */
+-#ifdef CONFIG_FANOTIFY
+-	atomic_t fanotify_listeners;
+-#endif
+ #ifdef CONFIG_EPOLL
+ 	atomic_long_t epoll_watches; /* The number of file descriptors currently watched */
+-#endif
+-#ifdef CONFIG_POSIX_MQUEUE
+-	/* protected by mq_lock	*/
+-	unsigned long mq_bytes;	/* How many bytes can be allocated to mqueue? */
+ #endif
+ 	unsigned long locked_shm; /* How many pages of mlocked shm ? */
+ 	unsigned long unix_inflight;	/* How many files in flight in unix sockets */
+@@ -44,8 +37,24 @@ struct user_struct {
+ 	/* Miscellaneous per-user rate limit */
+ 	struct ratelimit_state ratelimit;
+ 
++	/*
++	 * fanotify_listeners and mq_bytes live in the KABI padding instead of
++	 * their upstream places, so that turning on CONFIG_FANOTIFY and
++	 * CONFIG_POSIX_MQUEUE keeps the layout and the symbol CRCs that
++	 * prebuilt vendor modules were built against; genksyms still sees the
++	 * reserved slots. mq_bytes (bytes allocated to mqueue) is protected by
++	 * mq_lock.
++	 */
++#ifdef CONFIG_FANOTIFY
++	ANDROID_KABI_USE(1, atomic_t fanotify_listeners);
++#else
+ 	ANDROID_KABI_RESERVE(1);
++#endif
++#ifdef CONFIG_POSIX_MQUEUE
++	ANDROID_KABI_USE(2, unsigned long mq_bytes);
++#else
+ 	ANDROID_KABI_RESERVE(2);
++#endif
+ 	ANDROID_OEM_DATA_ARRAY(1, 2);
+ };
+ 
