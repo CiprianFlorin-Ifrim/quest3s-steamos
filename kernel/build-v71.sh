@@ -6,6 +6,7 @@
 #                (build 39310.8350.610), on a case-sensitive file system
 #   OUT_DIR      empty output folder
 #   BASE_CONFIG  the running kernel's config, read from /proc/config.gz on the headset
+#   EXTRA_CONFIG optional config fragment merged on top, such as kernel/steamos-1.config
 #
 # It runs inside the image from docker/kernel-build (clang 12, native arm64).
 set -euo pipefail
@@ -25,6 +26,9 @@ scripts/config --file "$OUT_DIR/.config" \
     -d DEBUG_INFO_BTF -d DEBUG_INFO -d LOCALVERSION_AUTO \
     --set-str LOCALVERSION "-01655-g5c5a360e9c21"
 
+if [ -n "${EXTRA_CONFIG:-}" ]; then
+    scripts/kconfig/merge_config.sh -m -O "$OUT_DIR" "$OUT_DIR/.config" "$EXTRA_CONFIG"
+fi
 make -s "${MAKE_ARGS[@]}" olddefconfig
 echo "kernelrelease: $(make -s "${MAKE_ARGS[@]}" kernelrelease)"
 make "${MAKE_ARGS[@]}" -j"$(nproc)" Image dtbs
