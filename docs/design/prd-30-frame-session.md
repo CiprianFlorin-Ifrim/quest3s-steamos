@@ -27,18 +27,17 @@ All set up by hand on the RAM overlay: the current q3sgpu Mesa (the v16 ramdisk 
 
 ## Design
 
-1. Boot ramdisk v17 from the current `initramfs/` (guards, USB route) carries:
-   - q3sgpu built from the current Mesa stage (`mesa/build-mesa.sh` with all five patches), the 58 paths the init installs;
-   - the Android base programs, `supervisor.conf` and driver_q3s, as `tools/deploy-tracking.sh` installs them, and the two system units and the slice;
-   - the SteamVR settings above as a file for `steamos`.
-2. `prepare_root` installs them at the same paths as the deploy script (`/usr/lib/q3s`, `/etc/systemd`), enables `q3s-android.service`, registers driver_q3s in `steamos`'s `openvrpaths.vrpath` (`external_drivers`), writes `steamvr.vrsettings`, and removes `opt/steamvr/drivers/cv` from the overlay (a whiteout: the directory is hidden, nothing on the image changes).
-3. The session is the Frame's own: `default.target` becomes `graphical.target` (sddm autologin into `gamescope-session.target`). Our `q3s-steamvr.service` retires; the Frame's `steamvr.service` runs SteamVR as on the Frame, health check included (guarded). Masked for `steamos` (`/etc/systemd/user`): `steamvr-v4l2cam` and `steamvr-proxmicmute` (Frame hardware). Linger stays on (harmless with a session).
-4. Where Steam's files live (needs the user's choice):
-   - S1: on the RAM overlay as now, with the overlay raised from 3 to 5 GiB (6.4 GB of 7.7 GB are free with everything running). Steam unpacks, updates and asks for the login again at every boot; downloads go to RAM.
-   - S2: a writable home for `steamos` on the Mac, a second NBD export of a sparse image file next to the root image, mounted at `/home/steamos` by the init. Steam's installation, its login and SteamVR's settings survive reboots; nothing is written to the headset. A cut USB link stops writes until the next boot (the file system is checked at mount).
-   - S3: on the headset's free space in `super` (task 23), before the session.
-   Recommendation: S2 for now. It is quick, reversible (delete the file), keeps the headset untouched, and lets Steam settle once instead of at every boot. Task 23 later moves root and home onto the headset.
-5. Boot image v19: kernel v18 (task 24) with ramdisk v17.
+The user approved the design with two decisions: Steam's files live on the Mac (S2), and Frame-only parts are removed, not masked; where the Quest has the hardware, Meta's part takes the place (as with `drivers/cv` and Meta's tracking stack). Removal happens on the RAM overlay (a whiteout or a rewritten file); the root image itself never changes.
+
+1. What is removed, kept or guarded:
+   - Removed (Frame hardware and its partition layout): the system units `deckard-*` (audio setup, boot images, charger, fan, FPGA, FPGA resume, LEDs, power monitor, Type-C logger), `steamvr-program-ble` (the Frame's controller radio), `steamvr-set-kernel-thread-priorities` (the Frame's kernel thread names; the init's `q3s-display-priorities.service` already gives the Quest's SDE threads real-time priority), `setubootenv`; the Frame's partition lines in `/etc/fstab` (`syspersist`, `efi`, `esp`, `home`) and its offload mounts (`home`, `efi`, `esp`, `etc`, `var-*` mount units); its USB gadget stack and `adbd` (the Quest's USB link is the init's); SteamVR's Frame drivers `cv`, `frame_hmd`, `frame_controller` and `deckard`.
+   - Kept, because they are generic SteamOS or SteamVR parts: `steamvr-proxmicmute` (it reads presence through `IVRSystem` and sets the capture volume through ALSA, so it works with driver_q3s's `/proximity`), `steamvr-v4l2cam` and `steamvr-v4l2loopback` (they forward cameras from SteamVR's passthrough interface; they wait for passthrough and the `v4l2loopback` module, which Meta's kernel lacks), `gpu-trace`, `steamvr-web-debug-portforward`, `steamos-manager` (no device file matches the Quest, so its hardware controls stay unconfigured).
+   - Guarded (masked or stubbed for safety, not because they are Frame hardware): `systemd-repart` (it would apply the Frame's partition layout), `rauc`, `atomupd`, `steamos-post-update`, `steamos-log-submitter` (it sends logs to Valve), and the stubs of commit `f296eb7`.
+2. With the Frame's drivers gone, driver_q3s is the only headset driver, so no `forcedDriver` or per-driver settings are needed. The headset's SteamVR settings (`motionSmoothing` off, `preferredRefreshRate` 90, `enableLinuxVulkanAsync`, `useFacetRenderer`) live in driver_q3s's `q3s_additional.vrsettings`, as the Frame keeps its headset's settings in `frame_hmd_additional.vrsettings`. No user settings file is written.
+3. Boot ramdisk v17 from the current `initramfs/` (guards, USB route) carries q3sgpu built from the current Mesa stage (all five patches; the 58 paths the init installs), the Android base programs, `supervisor.conf`, driver_q3s and the system units. `prepare_root` installs them at the paths `tools/deploy-tracking.sh` uses (`/usr/lib/q3s`, `/etc/systemd/system`) and enables `q3s-android.service`; the image's `/usr/share/deckard/openvrpaths.vrpath` (which the Frame's `steamvr_first_init.sh` copies into a new home) names driver_q3s under `external_drivers`, and an existing home's copy is updated the same way.
+4. The session is the Frame's own: `default.target` becomes `graphical.target` (sddm autologin into `gamescope-session.target`). `q3s-steamvr.service` retires; the Frame's `steamvr.service` runs SteamVR, health check included (guarded). `tools/deploy-tracking.sh` no longer installs a SteamVR unit and restarts the Frame's.
+5. Home on the Mac (S2): `tools/make-home-image.sh` makes a sparse ext4 image (label `q3s-home`) next to the other files on the Mac; `tools/serve-home.sh` serves it read-write with qemu-nbd on 10.42.0.2:10810 (export `home`), bound to the USB link only. With `q3s.home=nbd:10.42.0.2:10810:home` on the command line, the init attaches it on `/dev/nbd1` and mounts it at `/home` (ext4, `noatime`, `errors=remount-ro`); on first use it copies the image's `/home` skeleton into it with owners kept. Without the option, or if the attach fails, `/home` stays on the RAM overlay. The headset must be shut down cleanly or rebooted after `sync`, as now.
+6. Boot image v19: kernel v18 (task 24) with ramdisk v17 and `q3s.home=...` on the command line.
 
 ## Checks
 
@@ -55,7 +54,7 @@ Only `fastboot boot` from RAM. The guards must be in the ramdisk before the sess
 
 ## Order of work
 
-1. The user approves the design and chooses S1, S2 or S3.
-2. Ramdisk v17 and the init changes; S1 or S2 support.
+1. Approved, S2 chosen, removal instead of masks (2026-12-13).
+2. Ramdisk v17, the init changes, the Mac tools for the home.
 3. Boot image v19 from RAM: F1, F2.
 4. F3 and F4 with the user.
