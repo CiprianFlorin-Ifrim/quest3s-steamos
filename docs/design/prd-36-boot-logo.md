@@ -39,3 +39,12 @@ Out of scope: the low-battery and console logos (the Quest has no charging boot 
 - **B2, what the user sees.** On a fresh boot the user sees Meta's logo, then the Frame's logo: one logo (not doubled), straight, sharp, centred, on the purple glow, until the SteamVR home. Only the user's confirmation counts.
 - **B3, timing.** The init log gives the time the logo is on the panel. The session still starts at about 30 s, and SteamVR's compositor takes the display.
 - **B4, no regression.** The SteamVR home and tracking work, and the headset returns to Android.
+
+## Result (2026-12-13)
+
+- B1: the driver and the tool share `lens::Distort` (lens.h). Moving the code out of the driver changed no output: the same red, green and blue coordinates, bit for bit, over a 401 x 401 grid of both eyes.
+- B2: on a fresh boot the user saw Meta's logo, then the Frame's logo, then the SteamVR home. The user keeps the Frame's logo.
+- B3: the display driver was up 0.8 s after the logo job started waiting; the take-over and the power-on took 0.82 s; the logo was on the panel at 8.6 s after the kernel started, and SteamVR's compositor replaced it at 24.6 s (ready at 25.8 s). The ramdisk grew from 3.5 MB to 6.8 MB.
+- B4: the SteamVR home and head tracking work; the headset returns to Android.
+
+Steam's own startup movie is a separate matter: Steam's UI plays `steamframe_startup_450x450.webm` when the Steam client reports the device type Steam Frame (`eGamingDeviceType`), which also drives the Frame's first-run steps. How the client decides the type on ARM is not yet known.
