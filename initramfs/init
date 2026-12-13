@@ -308,6 +308,23 @@ KERNEL=="kgsl-3d0", MODE="0666"
 SUBSYSTEM=="dma_heap", MODE="0444"
 SUBSYSTEM=="backlight", KERNEL=="panel0-backlight", RUN+="/bin/chgrp video /sys%p/brightness", RUN+="/bin/chmod g+w /sys%p/brightness"
 EOF
+  # Real-time priority for the display kernel threads, as the Frame's set_kernel_thread_priorities.sh
+  # gives its crtc threads (RR 99). That script stays masked: on this kernel it stops at its
+  # atomic-worker lookup (set -e with pipefail) and it does not know SDE's crtc_commit threads, which
+  # run the commits. quest2-steamos missed flips until its display path ran at real-time priority.
+  cat > "$r/etc/systemd/system/q3s-display-priorities.service" <<'EOF'
+[Unit]
+Description=Quest 3S display kernel thread priorities
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for p in $$(pgrep --parent 2 "^(card0-crtc|crtc_event:|crtc_commit:)"); do chrt -r -p 99 $$p; done'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  ln -sf /etc/systemd/system/q3s-display-priorities.service "$r/etc/systemd/system/multi-user.target.wants/q3s-display-priorities.service"
   # A copy of the init log for later reading.
   mkdir -p "$r/var/log/q3s" && cp $LOGFILE "$r/var/log/q3s/init.log"
 }
