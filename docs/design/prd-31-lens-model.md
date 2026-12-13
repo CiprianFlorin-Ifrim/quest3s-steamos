@@ -91,3 +91,53 @@ Option A with A1, approved by the user. Meta's own code was run inside the Andro
 Checks: L1 passed: the driver's code against Meta's runtime mesh, every vertex of both eyes, largest difference 0.0038 eye-texture pixels (`tools/lenscheck/run.sh`, which takes Meta's library from the headset's own firmware each time). L2 and L3 passed with the user: "the smear is completely gone, and I see no issues with colours or otherwise". SteamVR: "HMD driver recommended: 1680x1760", "Creating/Updating distortion surfaces (mesh resolution 193)", warp mesh covers 86.33% of each eye's viewport.
 
 Open (step 6): the time from vsync to photons is still the placeholder (one frame); SteamVR predicts the head pose to that time, so a wrong value overshoots or lags in fast turns (quest2-steamos measured theirs for the same reason). The user notices some motion blur. The panel strobes its backlight (`backlight_timing` 285,4250,352; the kernel's panel entry is the bootloader's, as on Android, and the Quest 2 port found the strobe follows the panel entry), so the timing from Meta's backlight description is next, with the refresh rates.
+
+## Display timing (31.2)
+
+SteamVR predicts the head pose for the moment the frame's light reaches the eye: the vsync at which the frame starts to scan out, plus `Prop_SecondsFromVsyncToPhotons_Float`. The driver still gives one frame (11.11 ms at 90 Hz) as a placeholder. This section takes the real value from Meta's own description of the panel.
+
+### Sources
+
+- Meta's kernel source for the 3S display (`oculus-linux-kernel-quest3s/techpack/display`), checked against the running `msm_drm.ko` (v71 vendor_dlkm) where it matters:
+  - `sde_crtc.c`: `vsync_timing` is `<V sync pulse + VBP>,<V active>,<VFP>@<refresh rate>` of the current mode (now `8,3664,1243@90`); `backlight_timing` is `<BL pulse duration>,<slice 0 scanline>,<slice 1 scanline>` from the panel's backlight configuration (now `285,4243,345`). Both are world-readable.
+  - `dsi_panel.c`, `dsi_panel_stark_olivia_set_pwm` (the panel `sharp DVT 4k 90Hz video mode dsc dsi panel` has `qcom,mdss-dsi-bl-pmic-control-type = bl_ctrl_stark_olivia`): the panel has two backlight units, one per eye. Lines count from the start of the vsync pulse. The left unit flashes at `vsync + VBP + V active + settling time` (the settling time comes from a temperature table, so it drifts a few lines); the right eye's half is scanned first, and its unit flashes earlier by the device tree's `meta,max-blu-stereo-offset-us` (2300 us), but no earlier than half the active lines before the left one. Slice 0 is the right unit, slice 1 the left unit; a line past the frame end is written modulo vtotal. Pulse length = brightness x vtotal x `blu-default-duty-cycle` (58) / 10^6. The kernel recomputes this at every mode change (`dsi_display.c`, after the mode set) and from the temperature task.
+  - `sde_encoder.c`, `sde_encoder_calc_last_vsync_timestamp`, and `sde_hw_catalog.c` (SDE 9.3, "anorak": `has_precise_vsync_ts`, `SDE_INTF_MDP_VSYNC_TS`, `min_prefill_lines` 60, `delay_prg_fetch_start`): the vblank timestamp of the DRM events (the time vrcompositor gets from Mesa's display code) and of `vsync_event` is the display engine's hardware MDP vsync. With programmable fetch this is the fetch start, not the panel's vsync: `sde_encoder_phys_vid.c`, `programmable_fetch_get_num_lines`, starts the fetch `F = min(VFP, 60 x 120 / 60 - (VBP + vsync pulse)) - 1` lines before the vsync pulse (120 is the largest rate in the panel's `qcom,dsi-supported-dfps-list`; the last 1 is the delayed fetch start). At 90 Hz F = 111 lines.
+  - Cross-check of F on the headset: the line interrupt is programmed at `lineptr default - F` = `-16 - 111` = line -127 (the device tree's `qcom,sde-lineptr-scanline-advance` is 16, and `lineptr_event` reports `@-127/4915`), so it must come 16 lines (36 us) before the vsync timestamp. Measured over 8 frames: 37 to 41 us. The vsync timestamps are 11.1111 ms apart within 0.1 us, so they are hardware timestamps.
+- Meta's runtime, `libvrruntimeservice.so` in v71's VrDriver.apk (build ID 79b4c2adc97c746a762a62fe67aedefdbd97ac64): it opens both files (0x4a45e4), parses `%d,%d,%d@%d` into `a, b, c, hz` with vtotal `a+b+c` (0x4af890), and parses `%d,%d,%d` into the pulse length and the two slice lines, adding vtotal to slice 1 when it is smaller than slice 0 (0x4be038). For device 0x112 it then puts each eye's photon time at the middle of its unit's pulse: `slice + pulse / 2` lines, measured from its own frame reference (0x4bdca0). On the 3S its frame reference is the line interrupt (`lineptr_event`, 0x531d00; `debug.oculus.forceVsyncEventSource` switches it to `vsync_event`).
+- The Frame: `driver_cv` reads its panel's vsync-to-photons from the kernel at run time (`panel_vsync_to_photons_usec`), writes it to `Prop_SecondsFromVsyncToPhotons_Float`, and writes it again when the display changes. Its settings default (`driver_cv.vsyncToPhotonsMS`) is 12.85 ms for its own panel. It sets `Prop_SecondsFromPhotonsToVblank_Float` only from a per-unit factory file, which is not in the image; we leave that property unset, as driver_cv does without the value.
+
+### Model
+
+From the DRM vsync timestamp, in lines of `1 / (vtotal x hz)` seconds:
+- `vtotal = a + b + c`; `F = min(c, 120 - a) - 1` (the three cases of `programmable_fetch_get_num_lines`, with Meta's constants for this SoC and panel).
+- slice 1 += vtotal if slice 1 < slice 0 (Meta's rule).
+- eye photon time `t = F + slice + pulse / 2`; right eye from slice 0, left eye from slice 1.
+- SteamVR takes one value for both eyes: the driver gives the mean of the two eyes. Meta's timewarp corrects each eye separately; OpenVR has no per-eye time, so each eye is off by half the stereo offset (about 1.15 ms at 90 Hz). This is a limit of the interface.
+
+At 90 Hz now (`8,3664,1243@90`, `285,4243,345`): line 2.2606 us, F 111, right eye 4496.5 lines = 10.165 ms, left eye 5513.5 lines = 12.464 ms, mean 11.315 ms. The placeholder (11.111 ms) is only 0.2 ms short. That moves the image by less than 0.05 degrees at 200 degrees per second, so the placeholder is not the cause of the motion blur the user notices. The design still replaces it, because the value changes with the refresh rate and with the panel temperature.
+
+### Design
+
+1. The driver reads both files when the HMD is activated and once a second from `RunFrame` (two small sysfs reads), computes the model above, and writes `Prop_SecondsFromVsyncToPhotons_Float` whenever the result changes; it logs the inputs and the per-eye times. If the files cannot be read, it keeps one frame, as now, and logs the error.
+2. Refresh rates (needs the user's choice): vrcompositor already lists the panel's four modes (`1920x3664` at 90, 120, 80 and 72 Hz) and picks the one that matches `Prop_DisplayFrequency_Float` (90).
+   - R1: as the Frame: the driver sets `Prop_DisplaySupportsMultipleFramerates_Bool` (driver_cv's `display_multiframerate`), and `q3s_additional.vrsettings` takes the Frame's per-app rate settings (`enablePerAppFPS`, `unifiedPerAppRefreshRateAndThrottling`, `defaultPerAppRefreshRate` 72). Apps start at 72 Hz, and the user picks 72, 80, 90 or 120 Hz per app in SteamVR's settings; the photon time follows each mode through step 1.
+   - R2: the same, but with the default rate kept at 90 Hz.
+   - R3: one fixed rate (90 Hz), as now.
+   Recommendation: R1, because it is what the Frame does and it uses the panel's modes as Meta's kernel defines them. Each rate is checked on the panel with the user before it is relied on.
+
+### Checks
+
+| Id | Expectation | Test |
+|---|---|---|
+| P1 | F from the kernel's rule matches the hardware | lineptr to vsync gap = 127 - F lines (done above: 16 lines expected, 37 to 41 us measured) |
+| P2 | The driver computes Meta's value | driver log against a hand calculation from the two files; the property in vrserver's log |
+| P3 | The value follows the panel | the log shows a new value when the temperature moves the slices, and at each mode change |
+| P4 | Fast head turns look right at 90 Hz | the user turns the head fast: no overshoot or lag of the scene |
+| P5 | Each refresh rate works (R1 or R2) | per rate: the compositor log selects the mode, the panel shows a stable picture, the photon time is recomputed for that mode, the user checks the picture |
+
+### Order of work
+
+1. The user approves the timing model and chooses R1, R2 or R3.
+2. Step 1 in the driver; P2 and P3 (temperature part).
+3. P4 with the user.
+4. The refresh rates (if R1 or R2); P3 (mode part) and P5 with the user.
