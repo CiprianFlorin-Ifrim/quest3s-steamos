@@ -9,8 +9,10 @@
 //     and ctl.interface_start work only for the services on the allow list; every other control is refused.
 //   - Environment from /init.environ.rc, then linkerconfig, as init does before it starts services.
 //   - Services: the allow-listed names are looked up in the partitions' init scripts (etc/init/*.rc). Each one
-//     starts with the user, groups, capabilities, I/O priority and "oneshot" of its own entry, and an
-//     open-file limit of 32768. A service that stops is started again after 5 s, unless it is oneshot. No init
+//     starts with the user, groups, capabilities, I/O priority and "oneshot" of its own entry, and the
+//     resource limits Android's init gives every process: nice 40 (init.rc: a process may lower its own threads'
+//     nice value down to -20, never a real-time priority), open files 32768 (init.rc), locked memory 64 MiB
+//     (Meta's init.anorak.rc). A service that stops is started again after 5 s, unless it is oneshot. No init
 //     script command ("on" sections) is ever run.
 //
 // Usage: q3s-supervisor <config file>
@@ -344,8 +346,8 @@ static void svc_start(struct svc *s)
 		sigemptyset(&none);
 		sigprocmask(SIG_SETMASK, &none, NULL);
 		setsid();
-		struct rlimit rl = { 32768, 32768 };
-		setrlimit(RLIMIT_NOFILE, &rl);
+		struct rlimit nofile = { 32768, 32768 }, nice = { 40, 40 }, memlock = { 64 << 20, 64 << 20 };
+		if (setrlimit(RLIMIT_NOFILE, &nofile) < 0 || setrlimit(RLIMIT_NICE, &nice) < 0 || setrlimit(RLIMIT_MEMLOCK, &memlock) < 0) _exit(124);
 		if (s->ioprio_class) syscall(SYS_ioprio_set, 1, 0, (s->ioprio_class << 13) | s->ioprio_level);
 		if (s->cpuset[0]) {
 			char p[128], v[16];
