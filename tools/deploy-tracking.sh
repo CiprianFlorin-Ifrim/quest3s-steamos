@@ -42,6 +42,8 @@ tar -C "$STAGE" -cf - . | ssh_q3s 'set -e
   install -D -m 644 /tmp/q3s-deploy/units/user/q3s-steamvr.service /etc/systemd/user/q3s-steamvr.service
   rm -rf /tmp/q3s-deploy
   runuser -u steamos -- /opt/steamvr/bin/linuxarm64/vrpathreg adddriver /usr/lib/q3s/steamvr/q3s >/dev/null
+  # Without a login session, steamos'"'"'s user manager (and with it SteamVR) runs only while it lingers.
+  loginctl enable-linger steamos
   systemctl daemon-reload && $U daemon-reload
   systemctl enable --now q3s-android.service || echo "q3s-android.service did not start"
   $U enable --now q3s-steamvr.service || echo "q3s-steamvr.service did not start"
