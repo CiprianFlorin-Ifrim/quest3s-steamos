@@ -60,7 +60,7 @@
 #define U64(p) ((uint64_t)(uintptr_t)(p))
 
 static volatile sig_atomic_t stop;
-static int verbose, heap_mode;
+static int verbose, heap_mode, bringup_first;
 static const char *heap_name = "system";
 
 static void on_signal(int sig) { (void)sig; stop = 1; }
@@ -650,6 +650,34 @@ static int do_on(const struct layout *l, uint32_t fb)
 	return 0;
 }
 
+// Bring the CRTC up with the mode and no planes (black), as a display server can before its first frame,
+// so that the first commit with planes is a plain flip. Prints how long the blocking commit took.
+static int do_bringup(void)
+{
+	struct req r;
+	r.n = 0;
+	radd(&r, D.conn, pid(&D.kp, "CRTC_ID", "connector"), D.crtc);
+	radd(&r, D.crtc, pid(&D.cp, "MODE_ID", "crtc"), mode_blob);
+	radd(&r, D.crtc, pid(&D.cp, "ACTIVE", "crtc"), 1);
+	for (int i = 0; i < D.npl; i++) {
+		struct plane *p = &D.pl[i];
+		if (p->crtc == D.crtc) {
+			radd(&r, p->id, pid(&p->p, "FB_ID", "plane"), 0);
+			radd(&r, p->id, pid(&p->p, "CRTC_ID", "plane"), 0);
+		}
+	}
+	double t0 = now_ms();
+	int e = rcommit(D.fd, &r, DRM_MODE_ATOMIC_ALLOW_MODESET, 0);
+	if (e) {
+		printf("bring-up without planes: commit failed: %s\n", strerror(-e));
+		explain(D.fd, &r, DRM_MODE_ATOMIC_ALLOW_MODESET);
+		return e;
+	}
+	track_off();
+	printf("bring-up without planes: commit took %.0f ms\n", now_ms() - t0);
+	return 0;
+}
+
 static int do_off(void)
 {
 	struct req r;
@@ -1019,7 +1047,7 @@ static void cmd_flip(const struct layout *l, struct fb *fbs, const uint32_t *bas
 
 static void usage(void)
 {
-	fprintf(stderr, "usage: q3s-kms [-t secs] [-m hz] [-p plane[,plane]] [-v] report|props|grab <file> [step]|show|single|flip|vsync|mode <hz>|cycle <n>|backlight <n|ramp>\n");
+	fprintf(stderr, "usage: q3s-kms [-t secs] [-m hz] [-p plane[,plane]] [-v] [-B] report|props|grab <file> [step]|show|single|flip|vsync|mode <hz>|cycle <n>|backlight <n|ramp>\n");
 	exit(2);
 }
 
@@ -1028,12 +1056,13 @@ int main(int argc, char **argv)
 	double secs = -1;
 	int hz = 0, c;
 	const char *force = NULL;
-	while ((c = getopt(argc, argv, "t:m:p:vH:h")) != -1) {
+	while ((c = getopt(argc, argv, "t:m:p:vBH:h")) != -1) {
 		switch (c) {
 		case 't': secs = atof(optarg); break;
 		case 'm': hz = atoi(optarg); break;
 		case 'p': force = optarg; break;
 		case 'v': verbose = 1; break;
+		case 'B': bringup_first = 1; break;
 		case 'H': heap_mode = 1; heap_name = optarg; break;
 		default: usage();
 		}
@@ -1124,6 +1153,7 @@ int main(int argc, char **argv)
 		rc = ok == cycles ? 0 : 1;
 		goto out_kfd;
 	}
+	if (bringup_first && do_bringup()) goto out_kfd;
 	if (do_on(&l, fbs[0].id)) goto out_kfd;
 	if (!strcmp(cmd, "flip") || vsync_mode) cmd_flip(&l, fbs, base, secs, kfd);
 	else if (bl_target >= 0 || ramp) {
