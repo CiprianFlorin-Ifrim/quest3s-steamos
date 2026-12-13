@@ -141,3 +141,17 @@ At 90 Hz now (`8,3664,1243@90`, `285,4243,345`): line 2.2606 us, F 111, right ey
 2. Step 1 in the driver; P2 and P3 (temperature part).
 3. P4 with the user.
 4. The refresh rates (if R1 or R2); P3 (mode part) and P5 with the user.
+
+### Result of step 1 (2026-12-13)
+
+The user approved the timing model and chose R1, with one addition: the general refresh rate must also be selectable in SteamVR's settings (for example 120 Hz for everything), not only per app.
+
+Step 1 is in driver_q3s (commit 41ee7e1). Checks:
+- P1 passed (see Sources).
+- P2 passed: the driver's log "vsync to photons 11.240 ms (right eye 10.090, left eye 12.390); panel 8,3664,1243@90, backlight 285,4210,312, fetch 111 lines" equals the hand calculation; `timing::Compute` also equals it for a 120 Hz case (front porch 14, F 13).
+- P3, temperature part, passed: the flashes moved by 3 to 4 lines a second while the panel warmed up (slice 0 from 4243 to 4189), and the property followed each second.
+- P4 passed: the user turned the head fast and saw nothing worse; on reflection the user sees no real blur.
+
+Frame pacing (`tools/frametiming/run.sh`, SteamVR's own frame timing and the kernel's committed frame count): in the compositor's home environment, 2737 frames in 30 s, 1 dropped (the kernel's count shows the same second), 0 mispresented, 0 reprojected (only the async reprojection mode flag, 0x004), compositor GPU time 8.08 ms a frame of the 11.11 ms budget. So frame pacing is not a cause of blur either. The compositor's GPU time is high for the home scene alone; it is to be watched when apps run.
+
+Open: the refresh rates (R1 with the general rate setting), P3 mode part and P5.
