@@ -1,0 +1,581 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ciprian-Florin Ifrim
+ <94687473+CiprianFlorin-Ifrim@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 07:27:46 +0000
+Subject: [PATCH] turnip/kgsl: timeline semaphores on KGSL timelines
+
+Turnip on KGSL emulated timeline semaphores with Mesa's vk_sync_timeline on top of its binary syncobjs, so they could not be shared between processes. SteamVR shares OPAQUE_FD timeline semaphores between its compositor and the applications.
+
+KGSL has kernel timelines: 64-bit counters whose ID is global for the device, which any process that opened the KGSL device can wait on, signal, query and turn into a sync file. GPU submissions wait on them through KGSL_CMD_SYNCPOINT_TYPE_TIMELINE and signal them through an aux command (KGSL_GPU_AUX_COMMAND_TIMELINE), which KGSL runs after the last command queued on the context.
+
+Add a vk_sync type on KGSL timelines, used when the kernel has them. CPU signal, query and wait use the timeline ioctls. A submission waits on its timeline waits through one timeline syncpoint next to the binary one and signals its timeline signals with an aux command after the GPU command. A submission without commands signals timelines with an aux command that waits on all of its waits, or, with binary signals only, turns the timeline waits into one sync file. OPAQUE_FD export is a sealed memfd that carries the timeline ID; KGSL keeps no reference count across processes, so the creator does not destroy an exported timeline.
+---
+ src/freedreno/vulkan/tu_knl_kgsl.cc | 457 +++++++++++++++++++++++++---
+ 1 file changed, 421 insertions(+), 36 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
+index 2e01eb3c7..822205c39 100644
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -10,6 +10,7 @@
+ #include <stdint.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
++#include <limits.h>
+ #include <sys/stat.h>
+ #include <sys/sysmacros.h>
+ #ifdef HAVE_LIBDRM
+@@ -23,6 +24,7 @@
+ 
+ #include "util/libsync.h"
+ #include "util/os_file.h"
++#include "util/stack_array.h"
+ #include "util/timespec.h"
+ #include "util/u_debug.h"
+ #include "util/u_vector.h"
+@@ -1281,6 +1283,275 @@ const struct vk_sync_type vk_kgsl_sync_type = {
+    .export_sync_file = vk_kgsl_sync_export_sync_file,
+ };
+ 
++/* Timeline semaphores on KGSL timelines.
++ *
++ * KGSL has kernel timelines (IOCTL_KGSL_TIMELINE_*): 64-bit counters with an ID that is global for the
++ * device, so any process that opened the KGSL device can wait on, signal and query a timeline by its ID.
++ * GPU submissions wait on them through KGSL_CMD_SYNCPOINT_TYPE_TIMELINE and signal them through an aux
++ * command (KGSL_GPU_AUX_COMMAND_TIMELINE), which KGSL runs after the last command queued on the context.
++ * Unlike Mesa's emulated timelines, they can be shared between processes, which SteamVR needs (OPAQUE_FD
++ * timeline semaphores between its compositor and the applications).
++ *
++ * An exported timeline travels as a sealed memfd that carries the timeline ID. KGSL keeps no reference
++ * count across processes, so an exported timeline is never destroyed by its creator (another process may
++ * still use it); it lives until reboot. KGSL does not destroy the timelines of a process that exits either.
++ */
++struct vk_kgsl_timeline
++{
++   struct vk_sync vk;
++   uint32_t id;
++   bool owned;
++   bool exported;
++};
++
++#define KGSL_TIMELINE_FD_MAGIC 0x51544c4bu /* "KLTQ" */
++#define KGSL_TIMELINE_FD_VERSION 1u
++
++struct kgsl_timeline_fd_payload
++{
++   uint32_t magic;
++   uint32_t version;
++   uint32_t id;
++   uint32_t reserved;
++};
++
++static int
++kgsl_vk_device_fd(struct vk_device *device)
++{
++   return container_of(device, struct tu_device, vk)->physical_device->local_fd;
++}
++
++static struct vk_kgsl_timeline *
++to_kgsl_timeline(struct vk_sync *sync)
++{
++   return container_of(sync, struct vk_kgsl_timeline, vk);
++}
++
++static void
++kgsl_timeline_destroy_id(int fd, uint32_t id)
++{
++   safe_ioctl(fd, IOCTL_KGSL_TIMELINE_DESTROY, &id);
++}
++
++static VkResult
++vk_kgsl_timeline_init(struct vk_device *device, struct vk_sync *sync, uint64_t initial_value)
++{
++   struct vk_kgsl_timeline *t = to_kgsl_timeline(sync);
++   struct kgsl_timeline_create req = { .seqno = initial_value };
++
++   if (safe_ioctl(kgsl_vk_device_fd(device), IOCTL_KGSL_TIMELINE_CREATE, &req))
++      return vk_errorf(device, VK_ERROR_OUT_OF_HOST_MEMORY,
++                       "IOCTL_KGSL_TIMELINE_CREATE failed (%s)", strerror(errno));
++
++   t->id = req.id;
++   t->owned = true;
++   t->exported = false;
++   return VK_SUCCESS;
++}
++
++static void
++vk_kgsl_timeline_finish(struct vk_device *device, struct vk_sync *sync)
++{
++   struct vk_kgsl_timeline *t = to_kgsl_timeline(sync);
++   if (t->owned && !t->exported)
++      kgsl_timeline_destroy_id(kgsl_vk_device_fd(device), t->id);
++}
++
++static VkResult
++vk_kgsl_timeline_signal(struct vk_device *device, struct vk_sync *sync, uint64_t value)
++{
++   struct kgsl_timeline_val val = { .seqno = value, .timeline = to_kgsl_timeline(sync)->id };
++   struct kgsl_timeline_signal req = {
++      .timelines = (uintptr_t) &val,
++      .count = 1,
++      .timelines_size = sizeof(val),
++   };
++
++   if (safe_ioctl(kgsl_vk_device_fd(device), IOCTL_KGSL_TIMELINE_SIGNAL, &req))
++      return vk_device_set_lost(device, "IOCTL_KGSL_TIMELINE_SIGNAL failed (%s)", strerror(errno));
++   return VK_SUCCESS;
++}
++
++static VkResult
++vk_kgsl_timeline_get_value(struct vk_device *device, struct vk_sync *sync, uint64_t *value)
++{
++   struct kgsl_timeline_val val = { .timeline = to_kgsl_timeline(sync)->id };
++
++   if (safe_ioctl(kgsl_vk_device_fd(device), IOCTL_KGSL_TIMELINE_QUERY, &val))
++      return vk_device_set_lost(device, "IOCTL_KGSL_TIMELINE_QUERY failed (%s)", strerror(errno));
++   *value = val.seqno;
++   return VK_SUCCESS;
++}
++
++static VkResult
++vk_kgsl_timeline_wait_many(struct vk_device *device, uint32_t wait_count,
++                           const struct vk_sync_wait *waits, enum vk_sync_wait_flags wait_flags,
++                           uint64_t abs_timeout_ns)
++{
++   if (wait_count == 0)
++      return VK_SUCCESS;
++
++   STACK_ARRAY(struct kgsl_timeline_val, vals, wait_count);
++   for (uint32_t i = 0; i < wait_count; i++) {
++      vals[i] = (struct kgsl_timeline_val) {
++         .seqno = waits[i].wait_value,
++         .timeline = to_kgsl_timeline(waits[i].sync)->id,
++      };
++   }
++
++   VkResult result = VK_SUCCESS;
++   for (;;) {
++      struct kgsl_timeline_wait req = {
++         .timelines = (uintptr_t) vals,
++         .count = wait_count,
++         .timelines_size = sizeof(vals[0]),
++         .flags = (wait_flags & VK_SYNC_WAIT_ANY) ? KGSL_TIMELINE_WAIT_ANY : KGSL_TIMELINE_WAIT_ALL,
++      };
++
++      /* KGSL takes a relative timeout: 0 polls, a tv_sec of KTIME_SEC_MAX or more waits forever. */
++      if (abs_timeout_ns == OS_TIMEOUT_INFINITE) {
++         req.tv_sec = INT64_MAX;
++      } else {
++         uint64_t now = os_time_get_nano();
++         uint64_t rel = abs_timeout_ns > now ? abs_timeout_ns - now : 0;
++         req.tv_sec = rel / 1000000000ull;
++         req.tv_nsec = rel % 1000000000ull;
++      }
++
++      if (ioctl(kgsl_vk_device_fd(device), IOCTL_KGSL_TIMELINE_WAIT, &req) == 0)
++         break;
++      if (errno == EINTR || errno == EAGAIN)
++         continue;
++      if (errno == ETIMEDOUT || errno == EBUSY)
++         result = VK_TIMEOUT;
++      else
++         result = vk_device_set_lost(device, "IOCTL_KGSL_TIMELINE_WAIT failed (%s)", strerror(errno));
++      break;
++   }
++
++   STACK_ARRAY_FINISH(vals);
++   return result;
++}
++
++static VkResult
++vk_kgsl_timeline_export_opaque_fd(struct vk_device *device, struct vk_sync *sync, int *out_fd)
++{
++   struct vk_kgsl_timeline *t = to_kgsl_timeline(sync);
++   struct kgsl_timeline_fd_payload payload = {
++      .magic = KGSL_TIMELINE_FD_MAGIC,
++      .version = KGSL_TIMELINE_FD_VERSION,
++      .id = t->id,
++   };
++
++   int fd = memfd_create("kgsl-timeline", MFD_CLOEXEC | MFD_ALLOW_SEALING);
++   if (fd < 0)
++      return vk_errorf(device, VK_ERROR_TOO_MANY_OBJECTS, "memfd_create failed (%s)", strerror(errno));
++
++   if (write(fd, &payload, sizeof(payload)) != sizeof(payload) ||
++       fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL) != 0) {
++      close(fd);
++      return vk_errorf(device, VK_ERROR_TOO_MANY_OBJECTS, "writing the timeline fd failed (%s)", strerror(errno));
++   }
++
++   t->exported = true;
++   *out_fd = fd;
++   return VK_SUCCESS;
++}
++
++static VkResult
++vk_kgsl_timeline_import_opaque_fd(struct vk_device *device, struct vk_sync *sync, int fd)
++{
++   struct vk_kgsl_timeline *t = to_kgsl_timeline(sync);
++   struct kgsl_timeline_fd_payload payload;
++
++   if (pread(fd, &payload, sizeof(payload), 0) != sizeof(payload) ||
++       payload.magic != KGSL_TIMELINE_FD_MAGIC || payload.version != KGSL_TIMELINE_FD_VERSION)
++      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++   /* The timeline must exist on this device. */
++   struct kgsl_timeline_val val = { .timeline = payload.id };
++   if (safe_ioctl(kgsl_vk_device_fd(device), IOCTL_KGSL_TIMELINE_QUERY, &val))
++      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++   if (t->owned && !t->exported)
++      kgsl_timeline_destroy_id(kgsl_vk_device_fd(device), t->id);
++
++   t->id = payload.id;
++   t->owned = false;
++   t->exported = false;
++   return VK_SUCCESS;
++}
++
++const struct vk_sync_type vk_kgsl_timeline_type = {
++   .size = sizeof(struct vk_kgsl_timeline),
++   .features = (enum vk_sync_features)
++               (VK_SYNC_FEATURE_TIMELINE |
++                VK_SYNC_FEATURE_GPU_WAIT |
++                VK_SYNC_FEATURE_CPU_WAIT |
++                VK_SYNC_FEATURE_CPU_SIGNAL |
++                VK_SYNC_FEATURE_WAIT_ANY |
++                VK_SYNC_FEATURE_WAIT_BEFORE_SIGNAL),
++   .init = vk_kgsl_timeline_init,
++   .finish = vk_kgsl_timeline_finish,
++   .signal = vk_kgsl_timeline_signal,
++   .get_value = vk_kgsl_timeline_get_value,
++   .wait_many = vk_kgsl_timeline_wait_many,
++   .import_opaque_fd = vk_kgsl_timeline_import_opaque_fd,
++   .export_opaque_fd = vk_kgsl_timeline_export_opaque_fd,
++};
++
++static bool
++vk_sync_is_kgsl_timeline(const struct vk_sync *sync)
++{
++   return sync->type == &vk_kgsl_timeline_type;
++}
++
++/* True if this KGSL has timelines: create and destroy one. */
++static bool
++kgsl_has_timelines(int fd)
++{
++   struct kgsl_timeline_create req = { .seqno = 0 };
++   if (safe_ioctl(fd, IOCTL_KGSL_TIMELINE_CREATE, &req))
++      return false;
++   kgsl_timeline_destroy_id(fd, req.id);
++   return true;
++}
++
++/* Signal timelines once everything queued on the context so far is done (and any syncpoints are met):
++ * an aux command, which KGSL orders after the last queued command of the context.
++ */
++static int
++kgsl_submit_timeline_signals(struct tu_queue *queue, const struct kgsl_timeline_val *vals, uint32_t count,
++                             struct kgsl_command_syncpoint *syncs, uint32_t sync_count, uint32_t *timestamp)
++{
++   struct kgsl_gpu_aux_command_timeline timelines = {
++      .timelines = (uintptr_t) vals,
++      .count = count,
++      .timelines_size = sizeof(vals[0]),
++   };
++   struct kgsl_gpu_aux_command_generic aux = {
++      .priv = (uintptr_t) &timelines,
++      .size = sizeof(timelines),
++      .type = KGSL_GPU_AUX_COMMAND_TIMELINE,
++   };
++   struct kgsl_gpu_aux_command req = {
++      .flags = KGSL_GPU_AUX_COMMAND_TIMELINE | (sync_count ? KGSL_GPU_AUX_COMMAND_SYNC : 0),
++      .cmdlist = (uintptr_t) &aux,
++      .cmdsize = sizeof(aux),
++      .numcmds = 1,
++      .synclist = (uintptr_t) syncs,
++      .syncsize = sizeof(syncs[0]),
++      .numsyncs = sync_count,
++      .context_id = queue->msm_queue_id,
++   };
++
++   int ret = safe_ioctl(queue->device->physical_device->local_fd, IOCTL_KGSL_GPU_AUX_COMMAND, &req);
++   if (ret == 0)
++      *timestamp = req.timestamp;
++   return ret;
++}
++
++
+ struct tu_kgsl_queue_submit {
+    struct util_dynarray commands;
+    struct util_dynarray ranges;
+@@ -1407,6 +1678,38 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+    struct tu_kgsl_queue_submit *submit =
+       (struct tu_kgsl_queue_submit *)_submit;
+ 
++   /* Binary waits and signals are kgsl_syncobjs; timeline ones are KGSL timelines. */
++   uint32_t bin_wait_count = 0, tl_wait_count = 0, bin_signal_count = 0, tl_signal_count = 0;
++   const struct kgsl_syncobj *bin_waits[wait_count + 1];
++   struct kgsl_timeline_val tl_waits[wait_count + 1];
++   struct kgsl_syncobj *bin_signals[signal_count + 1];
++   struct kgsl_timeline_val tl_signals[signal_count + 1];
++   for (uint32_t i = 0; i < wait_count; i++) {
++      if (vk_sync_is_kgsl_timeline(waits[i].sync))
++         tl_waits[tl_wait_count++] = (struct kgsl_timeline_val) {
++            .seqno = waits[i].wait_value,
++            .timeline = to_kgsl_timeline(waits[i].sync)->id,
++         };
++      else
++         bin_waits[bin_wait_count++] =
++            &container_of(waits[i].sync, struct vk_kgsl_syncobj, vk)->syncobj;
++   }
++   for (uint32_t i = 0; i < signal_count; i++) {
++      if (vk_sync_is_kgsl_timeline(signals[i].sync))
++         tl_signals[tl_signal_count++] = (struct kgsl_timeline_val) {
++            .seqno = signals[i].signal_value,
++            .timeline = to_kgsl_timeline(signals[i].sync)->id,
++         };
++      else
++         bin_signals[bin_signal_count++] =
++            &container_of(signals[i].sync, struct vk_kgsl_syncobj, vk)->syncobj;
++   }
++   struct kgsl_cmd_syncpoint_timeline tl_wait_sync = {
++      .timelines = (uintptr_t) tl_waits,
++      .count = tl_wait_count,
++      .timelines_size = sizeof(tl_waits[0]),
++   };
++
+ #if HAVE_PERFETTO
+    uint64_t start_ts = tu_perfetto_begin_submit();
+ #endif
+@@ -1418,12 +1721,7 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+        * though it will return an incremented fence timestamp (which will
+        * never be signaled).
+        */
+-      const struct kgsl_syncobj *wait_semaphores[wait_count + 1];
+-      for (uint32_t i = 0; i < wait_count; i++) {
+-         wait_semaphores[i] = &container_of(waits[i].sync,
+-                                            struct vk_kgsl_syncobj, vk)
+-                                  ->syncobj;
+-      }
++      const struct kgsl_syncobj **wait_semaphores = bin_waits;
+ 
+       struct kgsl_syncobj last_submit_sync;
+       if (queue->fence >= 0)
+@@ -1437,28 +1735,100 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+             .state = KGSL_SYNCOBJ_STATE_SIGNALED,
+          };
+ 
+-      wait_semaphores[wait_count] = &last_submit_sync;
++      wait_semaphores[bin_wait_count] = &last_submit_sync;
+ 
+       struct kgsl_syncobj wait_sync =
+-         kgsl_syncobj_merge(wait_semaphores, wait_count + 1);
++         kgsl_syncobj_merge(wait_semaphores, bin_wait_count + 1);
+       assert(wait_sync.state !=
+              KGSL_SYNCOBJ_STATE_UNSIGNALED); // Would wait forever
+ 
+-      if (signal_count == 1) {
++      if (tl_signal_count) {
++         /* Timeline signals: an aux command that waits for the binary and timeline waits (and, by
++          * KGSL's ordering, for everything queued before on the context), then signals.
++          */
++         struct kgsl_cmd_syncpoint_timestamp ts;
++         struct kgsl_cmd_syncpoint_fence fn;
++         struct kgsl_command_syncpoint syncs[2];
++         uint32_t sync_count = 0;
++         if (wait_sync.state == KGSL_SYNCOBJ_STATE_TS) {
++            ts = (struct kgsl_cmd_syncpoint_timestamp) {
++               .context_id = wait_sync.queue->msm_queue_id,
++               .timestamp = wait_sync.timestamp,
++            };
++            syncs[sync_count++] = (struct kgsl_command_syncpoint) {
++               .priv = (uintptr_t) &ts, .size = sizeof(ts), .type = KGSL_CMD_SYNCPOINT_TYPE_TIMESTAMP,
++            };
++         } else if (wait_sync.state == KGSL_SYNCOBJ_STATE_FD) {
++            fn = (struct kgsl_cmd_syncpoint_fence) { .fd = wait_sync.fd };
++            syncs[sync_count++] = (struct kgsl_command_syncpoint) {
++               .priv = (uintptr_t) &fn, .size = sizeof(fn), .type = KGSL_CMD_SYNCPOINT_TYPE_FENCE,
++            };
++         }
++         if (tl_wait_count)
++            syncs[sync_count++] = (struct kgsl_command_syncpoint) {
++               .priv = (uintptr_t) &tl_wait_sync, .size = sizeof(tl_wait_sync),
++               .type = KGSL_CMD_SYNCPOINT_TYPE_TIMELINE,
++            };
++
++         uint32_t aux_ts;
++         int ret = kgsl_submit_timeline_signals(queue, tl_signals, tl_signal_count, syncs, sync_count, &aux_ts);
++         kgsl_syncobj_destroy(&wait_sync);
++         kgsl_syncobj_destroy(&last_submit_sync);
++         if (ret)
++            return vk_device_set_lost(&queue->device->vk, "timeline signal submit failed: %s\n",
++                                      strerror(errno));
++
++         p_atomic_set(&queue->fence, aux_ts);
++         for (uint32_t i = 0; i < bin_signal_count; i++) {
++            kgsl_syncobj_reset(bin_signals[i]);
++            bin_signals[i]->state = KGSL_SYNCOBJ_STATE_TS;
++            bin_signals[i]->queue = queue;
++            bin_signals[i]->timestamp = aux_ts;
++         }
++         return VK_SUCCESS;
++      }
++
++      if (tl_wait_count) {
++         /* Binary signals only: the timeline waits become one merged sync file, merged in turn with
++          * the binary waits.
++          */
++         int fd = -1;
++         for (uint32_t i = 0; i < tl_wait_count; i++) {
++            struct kgsl_timeline_fence_get get = {
++               .seqno = tl_waits[i].seqno,
++               .timeline = tl_waits[i].timeline,
++            };
++            if (safe_ioctl(queue->device->physical_device->local_fd, IOCTL_KGSL_TIMELINE_FENCE_GET, &get)) {
++               if (fd >= 0)
++                  close(fd);
++               kgsl_syncobj_destroy(&wait_sync);
++               kgsl_syncobj_destroy(&last_submit_sync);
++               return vk_device_set_lost(&queue->device->vk, "IOCTL_KGSL_TIMELINE_FENCE_GET failed: %s\n",
++                                         strerror(errno));
++            }
++            fd = fd < 0 ? get.handle : sync_merge_close("tu_sync", fd, get.handle, true);
++         }
++         if (wait_sync.state == KGSL_SYNCOBJ_STATE_TS) {
++            fd = sync_merge_close("tu_sync", fd, kgsl_syncobj_ts_to_fd(&wait_sync), true);
++         } else if (wait_sync.state == KGSL_SYNCOBJ_STATE_FD) {
++            fd = sync_merge_close("tu_sync", fd, wait_sync.fd, false);
++         }
++         kgsl_syncobj_destroy(&wait_sync);
++         assert(fd >= 0);
++         wait_sync = (struct kgsl_syncobj) { .state = KGSL_SYNCOBJ_STATE_FD, .fd = fd };
++      }
++
++      if (bin_signal_count == 1) {
+          /* Move instead of duplicating the syncobj, as we don't need to
+           * keep the original one around.
+           */
+-         struct kgsl_syncobj *signal_sync =
+-            &container_of(signals[0].sync, struct vk_kgsl_syncobj, vk)
+-                ->syncobj;
++         struct kgsl_syncobj *signal_sync = bin_signals[0];
+ 
+          kgsl_syncobj_reset(signal_sync);
+          *signal_sync = wait_sync;
+       } else {
+-         for (uint32_t i = 0; i < signal_count; i++) {
+-            struct kgsl_syncobj *signal_sync =
+-               &container_of(signals[i].sync, struct vk_kgsl_syncobj, vk)
+-                   ->syncobj;
++         for (uint32_t i = 0; i < bin_signal_count; i++) {
++            struct kgsl_syncobj *signal_sync = bin_signals[i];
+ 
+             kgsl_syncobj_reset(signal_sync);
+             *signal_sync = kgsl_syncobj_dup(&wait_sync);
+@@ -1511,15 +1881,8 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+       memset(profiling_buffer, 0, sizeof(*profiling_buffer));
+    }
+ 
+-   const struct kgsl_syncobj *wait_semaphores[wait_count];
+-   for (uint32_t i = 0; i < wait_count; i++) {
+-      wait_semaphores[i] =
+-         &container_of(waits[i].sync, struct vk_kgsl_syncobj, vk)
+-             ->syncobj;
+-   }
+-
+    struct kgsl_syncobj wait_sync =
+-      kgsl_syncobj_merge(wait_semaphores, wait_count);
++      kgsl_syncobj_merge(bin_waits, bin_wait_count);
+    assert(wait_sync.state !=
+           KGSL_SYNCOBJ_STATE_UNSIGNALED); // Would wait forever
+ 
+@@ -1554,6 +1917,17 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+       UNREACHABLE("invalid syncobj state");
+    }
+ 
++   /* One syncpoint for the binary waits, one for the timeline waits. */
++   struct kgsl_command_syncpoint syncs[2];
++   uint32_t sync_count = 0;
++   if (has_sync)
++      syncs[sync_count++] = sync;
++   if (tl_wait_count)
++      syncs[sync_count++] = (struct kgsl_command_syncpoint) {
++         .priv = (uintptr_t) &tl_wait_sync, .size = sizeof(tl_wait_sync),
++         .type = KGSL_CMD_SYNCPOINT_TYPE_TIMELINE,
++      };
++
+    int ret;
+    uint32_t timestamp = 0;
+    uint64_t gpu_offset = 0;
+@@ -1565,9 +1939,9 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+          .cmdsize = sizeof(struct kgsl_command_object),
+          .numcmds = util_dynarray_num_elements(&submit->commands,
+                                                struct kgsl_command_object),
+-         .synclist = (uintptr_t) &sync,
+-         .syncsize = sizeof(sync),
+-         .numsyncs = has_sync != 0 ? 1 : 0,
++         .synclist = (uintptr_t) syncs,
++         .syncsize = sizeof(syncs[0]),
++         .numsyncs = sync_count,
+          .context_id = queue->msm_queue_id,
+       };
+ 
+@@ -1587,7 +1961,7 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+       uint32_t i = 0;
+       util_dynarray_foreach(&submit->bind_cmds,
+                             struct kgsl_gpu_aux_command_bind, bind) {
+-         bool do_sync = has_sync && i == 0;
++         bool do_sync = sync_count > 0 && i == 0;
+ 
+          struct kgsl_gpu_aux_command_generic aux = {
+             .priv = (uintptr_t) bind,
+@@ -1604,9 +1978,9 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+             .cmdlist = (uintptr_t) &aux,
+             .cmdsize = sizeof(aux),
+             .numcmds = 1,
+-            .synclist = (uintptr_t) &sync,
+-            .syncsize = sizeof(sync),
+-            .numsyncs = do_sync ? 1 : 0,
++            .synclist = (uintptr_t) syncs,
++            .syncsize = sizeof(syncs[0]),
++            .numsyncs = do_sync ? sync_count : 0,
+             .context_id = queue->msm_queue_id,
+          };
+          ret = safe_ioctl(queue->device->physical_device->local_fd,
+@@ -1673,10 +2047,18 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+ 
+    p_atomic_set(&queue->fence, timestamp);
+ 
+-   for (uint32_t i = 0; i < signal_count; i++) {
+-      struct kgsl_syncobj *signal_sync =
+-         &container_of(signals[i].sync, struct vk_kgsl_syncobj, vk)
+-             ->syncobj;
++   if (tl_signal_count) {
++      uint32_t aux_ts;
++      if (kgsl_submit_timeline_signals(queue, tl_signals, tl_signal_count, NULL, 0, &aux_ts)) {
++         result = vk_device_set_lost(&queue->device->vk, "timeline signal submit failed: %s\n",
++                                     strerror(errno));
++         goto fail_submit;
++      }
++      p_atomic_set(&queue->fence, aux_ts);
++   }
++
++   for (uint32_t i = 0; i < bin_signal_count; i++) {
++      struct kgsl_syncobj *signal_sync = bin_signals[i];
+ 
+       kgsl_syncobj_reset(signal_sync);
+       signal_sync->state = KGSL_SYNCOBJ_STATE_TS;
+@@ -1954,8 +2336,11 @@ tu_knl_kgsl_load(struct tu_instance *instance, int fd)
+    
+    device->timeline_type = vk_sync_timeline_get_type(&vk_kgsl_sync_type);
+ 
++   /* Timeline semaphores on KGSL timelines when the kernel has them (shareable between processes),
++    * else Mesa's emulation on top of the binary syncobjs.
++    */
+    device->sync_types[0] = &vk_kgsl_sync_type;
+-   device->sync_types[1] = &device->timeline_type.sync;
++   device->sync_types[1] = kgsl_has_timelines(fd) ? &vk_kgsl_timeline_type : &device->timeline_type.sync;
+    device->sync_types[2] = NULL;
+ 
+    device->heap.size = tu_get_system_heap_size(device);
