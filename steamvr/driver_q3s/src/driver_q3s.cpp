@@ -116,6 +116,14 @@ public:
 		// Global settings this headset needs, applied below the user's settings (as the Frame's
 		// {frame_hmd}/frame_hmd_additional.vrsettings). The path is relative to the driver's resources folder.
 		VRProperties()->SetStringProperty(c, Prop_AdditionalDeviceSettingsPath_String, "{q3s}/q3s_additional.vrsettings");
+		// SteamVR puts the headset in standby (black panel) when it sees no motion for turnOffScreensTimeout,
+		// unless a proximity sensor says that the headset is worn. The pose is fixed, so report the sensor,
+		// held at "worn" until the Quest's own proximity sensor is read (as driver_cv does for the Frame).
+		VRProperties()->SetBoolProperty(c, Prop_ContainsProximitySensor_Bool, true);
+		if (VRDriverInput()->CreateBooleanComponent(c, "/proximity", &proximity_) == VRInputError_None)
+			VRDriverInput()->UpdateBooleanComponent(proximity_, true, 0.0);
+		else
+			Log("q3s: could not create the /proximity input\n");
 		Log("q3s: HMD activated as device %u, display %ux%u at %.0f Hz\n", id_, kPanelWidth, kPanelHeight, kRefreshHz);
 		return VRInitError_None;
 	}
@@ -159,6 +167,7 @@ public:
 
 private:
 	uint32_t id_ = k_unTrackedDeviceIndexInvalid;
+	VRInputComponentHandle_t proximity_ = k_ulInvalidInputComponentHandle;
 	Display display_;
 };
 
