@@ -10,8 +10,8 @@
 // region; q3s-trackbridge hands its file descriptor over the abstract socket @q3s-trackbridge, and a pose thread
 // here maps it read only and reports every new state as soon as it is written (Meta's 800 Hz IMU rate), with its
 // velocities and accelerations and its age, so that SteamVR predicts from it (include/q3s_headregion.h). Before
-// the first state the pose is fixed (head 1.6 m above the floor, looking ahead); when states stop, the last pose
-// stays, marked out of range, until the bridge is back.
+// the first state there is no pose (not valid, tracking uninitialized), as for a headset whose tracking is still
+// starting; when states stop, the last pose stays, marked out of range, until the bridge is back.
 //
 // vrcompositor 2.17.10 selects its direct-mode display by the size from GetWindowBounds (or a display named
 // "Valve Corporation"), so the window bounds must be the panel's mode size.
@@ -202,8 +202,8 @@ public:
 		// {frame_hmd}/frame_hmd_additional.vrsettings). The path is relative to the driver's resources folder.
 		VRProperties()->SetStringProperty(c, Prop_AdditionalDeviceSettingsPath_String, "{q3s}/q3s_additional.vrsettings");
 		// SteamVR puts the headset in standby (black panel) when it sees no motion for turnOffScreensTimeout,
-		// unless a proximity sensor says that the headset is worn. The pose is fixed, so report the sensor,
-		// held at "worn" until the Quest's own proximity sensor is read (as driver_cv does for the Frame).
+		// unless a proximity sensor says that the headset is worn. Report the sensor, held at "worn" until the
+		// Quest's own proximity sensor is read (as driver_cv does for the Frame).
 		VRProperties()->SetBoolProperty(c, Prop_ContainsProximitySensor_Bool, true);
 		if (VRDriverInput()->CreateBooleanComponent(c, "/proximity", &proximity_) == VRInputError_None)
 			VRDriverInput()->UpdateBooleanComponent(proximity_, true, 0.0);
@@ -236,21 +236,22 @@ public:
 			response[0] = 0;
 	}
 
-	// The fixed pose before the first tracked state.
+	// Before the first tracked state: connected, no pose yet. A fixed pose here would lock the world to the
+	// user's head while Meta's tracking starts.
 	DriverPose_t GetPose() override
 	{
 		DriverPose_t p = {};
-		p.poseIsValid = true;
-		p.result = TrackingResult_Running_OK;
+		p.poseIsValid = false;
+		p.result = TrackingResult_Uninitialized;
 		p.deviceIsConnected = true;
 		p.qWorldFromDriverRotation.w = 1.0;
+		p.vecWorldFromDriverTranslation[1] = kOriginHeight;
 		p.qDriverFromHeadRotation.w = 1.0;
 		p.qRotation.w = 1.0;
-		p.vecPosition[1] = 1.6;
 		return p;
 	}
 
-	// Called on each vrserver frame: only the fixed pose, until the tracking thread has a state.
+	// Called on each vrserver frame: the untracked state, until the tracking thread has a state.
 	void UpdatePose()
 	{
 		if (id_ != k_unTrackedDeviceIndexInvalid && !tracked_.load(std::memory_order_relaxed)) {
