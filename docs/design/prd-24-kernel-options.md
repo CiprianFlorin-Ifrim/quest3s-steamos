@@ -68,3 +68,12 @@ Only `fastboot boot` from RAM; nothing is flashed. The patches change only where
 - A1 (`out/s24-a`: the v17 options plus USER_NS, PID_NS, CHECKPOINT_RESTORE): K1 passed, 0 CRC mismatches and 0 unresolved symbols over 382 modules (21319 references, 14055 kernel exports).
 - A2 (`out/s24-b`: A1 plus POSIX_MQUEUE, FANOTIFY, FANOTIFY_ACCESS_PERMISSIONS, with `kernel/patches/0003`): K1 passed, 0 mismatches, 0 unresolved; `asm-offsets.h` identical to v17's. The `fsnotify_group` union change did not reach any vendor module's CRCs, so `fanotify_data` needs no genksyms guard; `user_struct` was the only obstacle. The fragments `kernel/steamos-1.config` plus `kernel/steamos-2a.config` equal A2's.
 - Boot image v18 (`images/boot_steamos-12a-task24-kernel_initramfs-v16_nbd-root.img`): v17 with only the kernel replaced (A2's Image, SHA-256 f01afd2c...), ramdisk v16 and command line unchanged, checked by a second unpack. Not booted yet (K2 to K4 wait for the user).
+
+## Result (2026-12-13)
+
+The user approved option A. Boot image v18 from RAM (commit 50513d6):
+- K2 passed: SteamOS "running" with no failed units; modules 78, 182 (the 2 known lzo failures) and 20, as on v17; display bound; the Android base, head tracking (803 states a second), SteamVR at 89 to 90 frames a second, the USB link and its internet. The user checked the panel: the scene shows and stays fixed in the room.
+- K3 passed: as user steamos, `unshare -Urpf --mount-proc` (uid 0, pid 1, only its own processes visible) and `bwrap --unshare-all --uid 0` run; `mq_open` works and systemd mounts `/dev/mqueue`; `kcmp(KCMP_FILE)` works; `fanotify_init` works as root and is refused to a user, as upstream 5.10 does (unprivileged fanotify came in 5.13).
+- K4 passed: `echo b > /proc/sysrq-trigger`, Android booted (`sys.boot_completed` 1, slot a).
+
+Found on the way, not caused by the kernel: after a reboot the RAM overlay loses what was set up by hand. SteamVR needs the current q3sgpu Mesa (the v16 ramdisk carries a copy from before mesa patches 0003 to 0005; the compositor then fails with "WaitForPendingPresent"), its user settings with `drivers/cv` hidden (else the compositor stops at the Frame's SM8650 check), and linger for steamos (else SteamVR stops when the last session ends; now done by `tools/deploy-tracking.sh`). The Mesa and the settings go into the boot image with task 30.
