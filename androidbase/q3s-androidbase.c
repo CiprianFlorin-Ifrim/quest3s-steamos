@@ -10,6 +10,10 @@
 //                     binderfs (its own binder contexts, nodes 0666 as ueventd makes them)
 //   /data /vision /linkerconfig /mnt /metadata   new tmpfs folders (nothing is kept)
 //   /persist /mnt/vendor/persist                 SteamOS's /persist, which is mounted read only
+//   /vendor/firmware /odm/firmware /system/etc/firmware   filtered: no SyncBoss, controller or update images
+//   SyncBoss swd/update_firmware                 /dev/null bound over it (no microcontroller flashing)
+//   /sys/power/state wakeup_count wake_lock wake_unlock   RAM copies (SteamOS keeps power control)
+// On the SteamOS side it gives the SyncBoss control files to system, as Meta's init.anorak.rc does.
 //   /proc /sys        proc, and SteamOS's /sys, with selinuxfs (SELinux has no policy loaded)
 // Everything it mounts belongs to its own mount namespace and goes away with the last process in it.
 //
@@ -17,7 +21,9 @@
 //
 // Usage: q3s-androidbase <slot suffix> <root dir> <tools dir> <program> [args...]
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
+#include <fnmatch.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <linux/loop.h>
@@ -211,12 +217,167 @@ static void make_node(const char *name, mode_t mode, uid_t uid, gid_t gid)
 	if (chown(dst, uid, gid) < 0 || chmod(dst, mode) < 0) die(dst);
 }
 
+// Device nodes Meta's services open, with the owner and mode of Meta's ueventd.rc (vendor and system). The first
+// matching rule wins. SteamOS's /dev is the source of the device numbers.
+static const struct { const char *pattern; mode_t mode; uid_t uid; gid_t gid; } dev_rules[] = {
+	{ "syncboss*", 0664, 1000, 1000 },        // SyncBoss: IMU, controllers, camera timing
+	{ "powerstate_mgr0", 0664, 1000, 1000 },
+	{ "vd6281*", 0664, 1000, 1000 },
+	{ "video32", 0666, 1000, 1006 },
+	{ "video33", 0666, 1000, 1006 },
+	{ "video*", 0660, 1000, 1006 },           // camera (group camera)
+	{ "media*", 0660, 1000, 1006 },
+	{ "v4l-subdev*", 0660, 1000, 1006 },
+	{ "cvp*", 0666, 1000, 1006 },             // EVA computer vision engine
+	{ "kgsl-3d0", 0666, 1000, 1000 },
+	{ "adsprpc-smd", 0664, 1000, 1000 },      // FastRPC to the DSPs
+	{ "adsprpc-smd-secure", 0644, 1000, 1000 },
+	{ "iio:device*", 0664, 1000, 1000 },
+	{ "uhid", 0660, 3011, 3011 },
+	{ "ion", 0664, 1000, 1000 },
+};
+
+static void make_rule_nodes(void)
+{
+	DIR *d = opendir("/dev");
+	if (!d) die("/dev");
+	struct dirent *e;
+	int n = 0;
+	while ((e = readdir(d))) {
+		for (size_t i = 0; i < sizeof(dev_rules) / sizeof(dev_rules[0]); i++) {
+			if (fnmatch(dev_rules[i].pattern, e->d_name, 0)) continue;
+			char src[300];
+			struct stat st;
+			snprintf(src, sizeof(src), "/dev/%s", e->d_name);
+			if (stat(src, &st) == 0 && S_ISCHR(st.st_mode)) { make_node(e->d_name, dev_rules[i].mode, dev_rules[i].uid, dev_rules[i].gid); n++; }
+			break;
+		}
+	}
+	closedir(d);
+	// DMA-BUF heaps: every heap 0444 system system, as ueventd.rc.
+	d = opendir("/dev/dma_heap");
+	if (d) {
+		mkdir(at("/dev/dma_heap"), 0755);
+		while ((e = readdir(d))) {
+			if (e->d_name[0] == '.') continue;
+			char rel[300];
+			snprintf(rel, sizeof(rel), "dma_heap/%s", e->d_name);
+			make_node(rel, 0444, 1000, 1000);
+			n++;
+		}
+		closedir(d);
+	}
+	printf("device nodes: %d from the ueventd rules\n", n);
+}
+
+// Firmware images that must never be visible to Meta's services: SyncBoss (nRF) and controller images and
+// firmware-update tools. With them hidden, nothing in the root can flash the microcontroller or the controllers.
+static const char *fw_blocked[] = { "syncboss", "jedi", "lcon", "ruby", "archive", "pacific", "starlet", "coulee",
+	"barista", "cobalt", "captouch", "nrf", "unwind", "downgrade", "elk", "fwupdate" };
+
+static int fw_is_blocked(const char *name)
+{
+	for (size_t i = 0; i < sizeof(fw_blocked) / sizeof(fw_blocked[0]); i++)
+		if (strcasestr(name, fw_blocked[i])) return 1;
+	return 0;
+}
+
+// Replace a firmware folder by a read-only tmpfs that holds bind mounts of every entry except the blocked ones.
+static void filter_firmware(const char *dir)
+{
+	char orig[512], path[1024], src[1024];
+	if (access(at(dir), F_OK)) return;
+	static int count;
+	snprintf(orig, sizeof(orig), "%s/mnt/.fw%d", root, count++);
+	mkdir(orig, 0700);
+	do_mount(at(dir), orig, NULL, MS_BIND, NULL);
+	tmpfs(at(dir), "mode=0755");
+	DIR *d = opendir(orig);
+	if (!d) die(orig);
+	struct dirent *e;
+	int kept = 0, hidden = 0;
+	while ((e = readdir(d))) {
+		if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+		if (fw_is_blocked(e->d_name)) { hidden++; printf("firmware hidden: %s/%s\n", dir, e->d_name); continue; }
+		snprintf(src, sizeof(src), "%s/%s", orig, e->d_name);
+		snprintf(path, sizeof(path), "%s%s/%s", root, dir, e->d_name);
+		struct stat st;
+		if (lstat(src, &st) < 0) continue;
+		if (S_ISLNK(st.st_mode)) {
+			char t[512];
+			ssize_t l = readlink(src, t, sizeof(t) - 1);
+			if (l < 0) continue;
+			t[l] = 0;
+			if (fw_is_blocked(t)) { hidden++; continue; }
+			if (symlink(t, path) < 0) die(path);
+		} else {
+			if (S_ISDIR(st.st_mode)) mkdir(path, 0755);
+			else { int fd = open(path, O_CREAT | O_WRONLY | O_CLOEXEC, 0644); if (fd < 0) die(path); close(fd); }
+			do_mount(src, path, NULL, MS_BIND | MS_REC, NULL);
+		}
+		kept++;
+	}
+	closedir(d);
+	do_mount(NULL, at(dir), NULL, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, "mode=0755");
+	umount2(orig, MNT_DETACH);
+	printf("firmware %s: %d entries kept, %d hidden\n", dir, kept, hidden);
+}
+
+// Bind /dev/null over a sysfs file, so that a write to it goes nowhere, and check that it took.
+static void cover_sysfs(const char *path)
+{
+	if (access(at(path), F_OK)) return;
+	do_mount(at("/dev/null"), at(path), NULL, MS_BIND, NULL);
+	struct stat st;
+	if (stat(at(path), &st) < 0 || !S_ISCHR(st.st_mode) || st.st_rdev != makedev(1, 3)) fail("sysfs cover did not take");
+	printf("covered with /dev/null: %s\n", path);
+}
+
+// Bind a RAM file with the given content over a sysfs file, so that Android's code reads and writes the copy.
+static void shadow_sysfs(const char *path, const char *content)
+{
+	if (access(at(path), F_OK)) return;
+	char file[512];
+	static int count;
+	mkdir(at("/mnt/.shadow"), 0755);
+	snprintf(file, sizeof(file), "%s/mnt/.shadow/%d", root, count++);
+	int fd = open(file, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0664);
+	if (fd < 0 || write(fd, content, strlen(content)) < 0) die(file);
+	if (fchown(fd, 1000, 1000) < 0) die(file);   // Android's init gives these files to system
+	close(fd);
+	do_mount(file, at(path), NULL, MS_BIND, NULL);
+	printf("shadowed in RAM: %s\n", path);
+}
+
+// The SyncBoss control files that Meta's init.anorak.rc gives to system (chown system system, chmod 664) once the
+// modules are loaded ("Change permissions for Syncboss nodes"). swd/update_firmware is deliberately not in this
+// list: it stays root's on SteamOS and is /dev/null inside the root.
+static const char *syncboss_control[] = { "cpu_affinity", "enable_data_headers", "minimum_time_between_transactions_us",
+	"next_avail_seq_num", "num_rejected_transactions", "poll_prio", "power", "reset", "spi_max_clk_rate", "stats",
+	"streaming", "transaction_length", "transaction_period_us" };
+
+static void syncboss_sysfs(void)
+{
+	int n = 0;
+	for (size_t i = 0; i < sizeof(syncboss_control) / sizeof(syncboss_control[0]); i++) {
+		char p[256];
+		snprintf(p, sizeof(p), "/sys/devices/virtual/misc/syncboss0/spi/control/%s", syncboss_control[i]);
+		if (chown(p, 1000, 1000) == 0 && chmod(p, 0664) == 0) n++;
+		else fprintf(stderr, "q3s-androidbase: %s: %s\n", p, strerror(errno));
+	}
+	// Meta's init: "Set cpu affinity for kthreads contributing to tracking (eg syncboss, spi)".
+	FILE *f = fopen("/sys/devices/virtual/misc/syncboss0/spi/control/cpu_affinity", "w");
+	if (f) { fputs("07", f); fclose(f); }
+	printf("SyncBoss control files given to system: %d\n", n);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 5) { fprintf(stderr, "usage: q3s-androidbase <slot suffix> <root dir> <tools dir> <program> [args...]\n"); return 2; }
 	const char *slot = argv[1];
 	snprintf(root, sizeof(root), "%s", argv[2]);
 
+	syncboss_sysfs();
 	if (unshare(CLONE_NEWNS) < 0) die("unshare(CLONE_NEWNS)");
 	do_mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
 	mkdir(root, 0755);
@@ -268,6 +429,23 @@ int main(int argc, char **argv)
 	static const char *nodes[] = { "null", "zero", "full", "random", "urandom", "ashmem" };
 	for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++) make_node(nodes[i], 0666, 0, 0);
 	make_node("kmsg", 0620, 0, 1000);
+	make_rule_nodes();
+	filter_firmware("/vendor/firmware");
+	filter_firmware("/odm/firmware");
+	filter_firmware("/system/etc/firmware");
+	cover_sysfs("/sys/devices/virtual/misc/syncboss0/swd/update_firmware");
+	// SteamOS owns power. Android's suspend service (system_suspend) suspends through /sys/power/state and
+	// wakeup_count and takes kernel wakelocks through wake_lock and wake_unlock; here it gets RAM copies.
+	shadow_sysfs("/sys/power/state", "freeze mem\n");
+	shadow_sysfs("/sys/power/wakeup_count", "0\n");
+	shadow_sysfs("/sys/power/wake_lock", "\n");
+	shadow_sysfs("/sys/power/wake_unlock", "\n");
+	{
+		// The same file through the SPI device path, if the swd device is also listed there.
+		char p[256];
+		snprintf(p, sizeof(p), "/sys/devices/platform/soc/a88000.spi/spi_master/spi0/spi0.0/a88000.spi:syncboss_nrf@0:swd@0/update_firmware");
+		cover_sysfs(p);
+	}
 	mkdir(at("/dev/socket"), 0755);
 	mkdir(at("/dev/__properties__"), 0711);
 	mkdir(at("/dev/binderfs"), 0755);
