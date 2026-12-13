@@ -1,4 +1,4 @@
-// driver_q3s: SteamVR HMD driver for the Quest 3S, first stage.
+// driver_q3s: SteamVR HMD driver for the Quest 3S.
 //
 // It describes the panel to SteamVR so that vrcompositor drives it in direct mode through Vulkan
 // (VK_KHR_display on Mesa's display code, Turnip on KGSL): one 1920x3664 display, both eyes stacked,
@@ -7,9 +7,10 @@
 //
 // Head pose: Meta's tracker (trackingservice, in the Android base) writes the head state into a shared memory
 // region; q3s-trackbridge hands its file descriptor over the abstract socket @q3s-trackbridge, and a pose thread
-// here maps it read only and reports each new state, with its velocities and accelerations and its age, so that
-// SteamVR predicts from it (include/q3s_headregion.h). Before the first state the pose is fixed (head 1.6 m above
-// the floor, looking ahead); when states stop, the last pose stays, marked out of range, until the bridge is back.
+// here maps it read only and reports every new state as soon as it is written (Meta's 800 Hz IMU rate), with its
+// velocities and accelerations and its age, so that SteamVR predicts from it (include/q3s_headregion.h). Before
+// the first state the pose is fixed (head 1.6 m above the floor, looking ahead); when states stop, the last pose
+// stays, marked out of range, until the bridge is back.
 //
 // vrcompositor 2.17.10 selects its direct-mode display by the size from GetWindowBounds (or a display named
 // "Valve Corporation"), so the window bounds must be the panel's mode size.
@@ -19,7 +20,6 @@
 
 #include <atomic>
 #include <cerrno>
-#include <cmath>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdio>
@@ -300,17 +300,37 @@ private:
 		return p;
 	}
 
+	void Push(const DriverPose_t &p)
+	{
+		if (id_ != k_unTrackedDeviceIndexInvalid)
+			VRServerDriverHost()->TrackedDevicePoseUpdated(id_, p, sizeof(p));
+	}
+
+	static timespec Timespec(double seconds)
+	{
+		timespec t;
+		t.tv_sec = (time_t)seconds;
+		t.tv_nsec = (long)((seconds - (double)t.tv_sec) * 1e9);
+		return t;
+	}
+
+	// Reads each state as soon as Meta's tracker has written it: the thread sleeps until the next state is due
+	// (the last state's time plus the measured period, 1.25 ms at Meta's 800 Hz IMU rate) and a small margin, so
+	// every state reaches SteamVR about kWakeMargin after it is written, and none is skipped.
 	void TrackingThread()
 	{
+		constexpr double kWakeMargin = 0.0002, kRetry = 0.00025, kIdle = 0.01;
 		const uint8_t *map = nullptr, *data = nullptr;
 		q3s_region_msg msg = {};
 		int sock = -1;
 		uint32_t last_seq = 0;
-		double last_new = 0;
+		int64_t last_time = 0;
+		double period = 1.0 / 800, last_new = 0;
 		uint8_t st[Q3S_HTS_SIZE] = {}, last[Q3S_HTS_SIZE] = {};
 		bool have_last = false, stale_reported = false;
-		timespec next;
-		clock_gettime(CLOCK_MONOTONIC, &next);
+		// Statistics, logged after 10 s and then once a minute: states reported, states skipped, mean age.
+		uint64_t pushed = 0, skipped = 0;
+		double age_sum = 0, report_at = 0, report_start = 0;
 		while (running_) {
 			if (sock < 0) {
 				sock = Connect(&map, &data, &msg);
@@ -321,7 +341,11 @@ private:
 				}
 				Log("q3s: head region from the bridge: %u bytes, data at %u, clock %d\n", msg.map_size, msg.data_offset, msg.clock_id);
 				last_seq = 0;
-				last_new = Now(CLOCK_MONOTONIC);
+				last_time = 0;
+				last_new = report_start = Now(msg.clock_id);
+				report_at = report_start + 10;
+				pushed = skipped = 0;
+				age_sum = 0;
 			}
 			// The bridge never writes after the first message: input or a hang-up means it is gone.
 			pollfd pf = { sock, POLLIN, 0 };
@@ -331,44 +355,56 @@ private:
 				close(sock);
 				sock = -1;
 				if (have_last && !stale_reported) {
-					DriverPose_t p = TrackedPose(last, Now(CLOCK_MONOTONIC) - last_new, false);
-					if (id_ != k_unTrackedDeviceIndexInvalid)
-						VRServerDriverHost()->TrackedDevicePoseUpdated(id_, p, sizeof(p));
+					Push(TrackedPose(last, Now(msg.clock_id) - last_new, false));
 					stale_reported = true;
 				}
 				continue;
 			}
-			uint32_t seq = q3s_read_latest(data, Q3S_HEAD_STATE_OFFSET, Q3S_HTS_SIZE, st);
-			double now = Now(CLOCK_MONOTONIC);
+			const uint32_t seq = q3s_read_latest(data, Q3S_HEAD_STATE_OFFSET, Q3S_HTS_SIZE, st);
+			const double now = Now(msg.clock_id);
+			double wake = now + kRetry;
 			if (seq != last_seq && st[Q3S_HTS_VALID]) {
 				int64_t t;
 				memcpy(&t, st + Q3S_HTS_TIME, sizeof(t));
-				double age = Now(msg.clock_id) - t * 1e-9;
-				DriverPose_t p = TrackedPose(st, age < 0 ? 0 : age, true);
-				if (id_ != k_unTrackedDeviceIndexInvalid)
-					VRServerDriverHost()->TrackedDevicePoseUpdated(id_, p, sizeof(p));
+				const double age = now - t * 1e-9;
+				Push(TrackedPose(st, age < 0 ? 0 : age, true));
+				if (last_seq)
+					skipped += seq - last_seq - 1;
+				pushed++;
+				age_sum += age;
 				if (!tracked_.exchange(true))
 					Log("q3s: head tracking live\n");
+				// Measured period, smoothed; a gap (a missed state or a pause) does not count.
+				const double dt = (t - last_time) * 1e-9;
+				if (last_time && dt > 0.0005 && dt < 0.005)
+					period += (dt - period) * 0.05;
 				memcpy(last, st, sizeof(last));
 				have_last = true;
 				stale_reported = false;
 				last_seq = seq;
+				last_time = t;
 				last_new = now;
-			} else if (have_last && now - last_new > kStaleSeconds && !stale_reported) {
-				DriverPose_t p = TrackedPose(last, now - last_new, false);
-				if (id_ != k_unTrackedDeviceIndexInvalid)
-					VRServerDriverHost()->TrackedDevicePoseUpdated(id_, p, sizeof(p));
-				Log("q3s: no new head state for %.0f ms; pose held, out of range\n", (now - last_new) * 1e3);
-				stale_reported = true;
+				wake = t * 1e-9 + period + kWakeMargin;
+			} else if (have_last && now - last_new > kStaleSeconds) {
+				if (!stale_reported) {
+					Push(TrackedPose(last, now - last_new, false));
+					Log("q3s: no new head state for %.0f ms; pose held, out of range\n", (now - last_new) * 1e3);
+					stale_reported = true;
+				}
+				wake = now + kIdle;
 			}
-			// 500 Hz: the tracker writes about 800 states a second; SteamVR predicts between them.
-			next.tv_nsec += 2000000;
-			if (next.tv_nsec >= 1000000000) {
-				next.tv_nsec -= 1000000000;
-				next.tv_sec++;
+			if (now >= report_at && pushed) {
+				Log("q3s: head states: %.0f a second reported, %llu skipped, mean age %.2f ms\n", pushed / (now - report_start),
+				    (unsigned long long)skipped, age_sum / pushed * 1e3);
+				pushed = skipped = 0;
+				age_sum = 0;
+				report_start = now;
+				report_at = now + 60;
 			}
-			if (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr) != 0 || now - (next.tv_sec + next.tv_nsec * 1e-9) > 0.1)
-				clock_gettime(CLOCK_MONOTONIC, &next);
+			if (wake < now || wake > now + kIdle)
+				wake = now + kRetry;
+			const timespec ts = Timespec(wake);
+			clock_nanosleep(msg.clock_id, TIMER_ABSTIME, &ts, nullptr);
 		}
 		if (sock >= 0) {
 			munmap((void *)map, msg.map_size);
