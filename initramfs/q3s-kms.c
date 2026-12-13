@@ -3,6 +3,12 @@
 //
 // Usage: q3s-kms [-t secs] [-m hz] [-p plane[,plane]] [-v] <command> [arg]
 //   report          Show connectors, modes, CRTCs, planes, driver limits and the backlight. Changes nothing.
+//   grab <file.ppm> [step]
+//                   Read the framebuffers that the planes of the panel's CRTC scan out, whichever program owns
+//                   them, and write the composed picture as a PPM image, taking every step-th pixel (default 4).
+//                   Needs root (DRM_IOCTL_MODE_GETFB2 returns buffer handles to CAP_SYS_ADMIN). Changes nothing.
+//                   It reads the buffer the planes point at; when a program redraws every frame, a grab can catch
+//                   a buffer that the GPU is already rewriting, so take two.
 //   props           Print every property value of every connector, CRTC and plane, one per line, for diffs.
 //                   Blob properties print their length and a checksum. Changes nothing.
 //   show            Light the panel with a test pattern on two half-width planes (left and right half).
@@ -769,6 +775,89 @@ static void cmd_props(void)
 	for (uint32_t i = 0; i < pr.count_planes && i < MAXPLANES; i++) dump_obj("plane", planes[i], DRM_MODE_OBJECT_PLANE);
 }
 
+static uint64_t prop_value(const struct props *p, const char *name)
+{
+	int i = pidx(p, name);
+	return i < 0 ? 0 : p->val[i];
+}
+
+static int cmd_grab(const char *path, int step)
+{
+	discover(&D, 0);
+	if (step < 1) step = 1;
+	const uint32_t W = PANEL_W, H = PANEL_H;
+	uint32_t *img = calloc((size_t)W * H, 4);
+	int used = 0;
+	for (int i = 0; i < D.npl; i++) {
+		struct plane *pl = &D.pl[i];
+		if (pl->crtc != D.crtc || !pl->fb) continue;
+		struct drm_mode_fb_cmd2 fb = { .fb_id = pl->fb };
+		int e = xioctl(D.fd, DRM_IOCTL_MODE_GETFB2, &fb);
+		if (e || !fb.handles[0]) { printf("plane %u: fb %u not readable (%s)\n", pl->id, pl->fb, e ? strerror(-e) : "no handle"); continue; }
+		uint64_t mod = (fb.flags & DRM_MODE_FB_MODIFIERS) ? fb.modifier[0] : DRM_FORMAT_MOD_LINEAR;
+		int bgr = fb.pixel_format == DRM_FORMAT_XRGB8888 || fb.pixel_format == DRM_FORMAT_ARGB8888;
+		int rgb = fb.pixel_format == DRM_FORMAT_XBGR8888 || fb.pixel_format == DRM_FORMAT_ABGR8888;
+		struct drm_gem_close gc = { .handle = fb.handles[0] };
+		if ((!bgr && !rgb) || mod != DRM_FORMAT_MOD_LINEAR) {
+			printf("plane %u: format %.4s modifier 0x%llx not supported\n", pl->id, (char *)&fb.pixel_format, (unsigned long long)mod);
+			xioctl(D.fd, DRM_IOCTL_GEM_CLOSE, &gc);
+			continue;
+		}
+		struct drm_prime_handle ph = { .handle = fb.handles[0], .flags = DRM_CLOEXEC };
+		e = xioctl(D.fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ph);
+		xioctl(D.fd, DRM_IOCTL_GEM_CLOSE, &gc);
+		if (e) { printf("plane %u: export failed (%s)\n", pl->id, strerror(-e)); continue; }
+		off_t size = lseek(ph.fd, 0, SEEK_END);
+		uint8_t *map = size > 0 ? mmap(NULL, (size_t)size, PROT_READ, MAP_SHARED, ph.fd, 0) : MAP_FAILED;
+		if (map == MAP_FAILED) { printf("plane %u: mmap failed\n", pl->id); close(ph.fd); continue; }
+		struct dma_buf_sync sync = { DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
+		xioctl(ph.fd, DMA_BUF_IOCTL_SYNC, &sync);
+		struct props pp;
+		get_props(D.fd, pl->id, DRM_MODE_OBJECT_PLANE, &pp);
+		uint32_t sx = prop_value(&pp, "SRC_X") >> 16, sy = prop_value(&pp, "SRC_Y") >> 16;
+		uint32_t sw = prop_value(&pp, "SRC_W") >> 16, sh = prop_value(&pp, "SRC_H") >> 16;
+		int32_t cx = (int32_t)prop_value(&pp, "CRTC_X"), cy = (int32_t)prop_value(&pp, "CRTC_Y");
+		uint32_t cw = prop_value(&pp, "CRTC_W"), ch = prop_value(&pp, "CRTC_H");
+		printf("plane %u: fb %u %ux%u %.4s pitch %u, src %ux%u+%u+%u -> crtc %ux%u+%d+%d\n", pl->id, pl->fb, fb.width, fb.height,
+		       (char *)&fb.pixel_format, fb.pitches[0], sw, sh, sx, sy, cw, ch, cx, cy);
+		for (uint32_t y = 0; cw && ch && y < ch; y++) {
+			int32_t dy = cy + (int32_t)y;
+			if (dy < 0 || dy >= (int32_t)H) continue;
+			uint32_t fy = sy + (uint32_t)((uint64_t)y * sh / ch);
+			if (fy >= fb.height) continue;
+			const uint8_t *row = map + fb.offsets[0] + (size_t)fy * fb.pitches[0];
+			for (uint32_t x = 0; x < cw; x++) {
+				int32_t dx = cx + (int32_t)x;
+				if (dx < 0 || dx >= (int32_t)W) continue;
+				uint32_t fx = sx + (uint32_t)((uint64_t)x * sw / cw);
+				if (fx >= fb.width || (size_t)fb.offsets[0] + (size_t)fy * fb.pitches[0] + fx * 4 + 4 > (size_t)size) continue;
+				const uint8_t *px = row + fx * 4;
+				img[(size_t)dy * W + dx] = bgr ? (px[2] << 16 | px[1] << 8 | px[0]) : (px[0] << 16 | px[1] << 8 | px[2]);
+			}
+		}
+		sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+		xioctl(ph.fd, DMA_BUF_IOCTL_SYNC, &sync);
+		munmap(map, (size_t)size);
+		close(ph.fd);
+		used++;
+	}
+	if (!used) { printf("no readable plane on crtc %u\n", D.crtc); free(img); return 1; }
+	FILE *f = fopen(path, "wb");
+	if (!f) { perror(path); free(img); return 1; }
+	uint32_t ow = W / step, oh = H / step;
+	fprintf(f, "P6\n%u %u\n255\n", ow, oh);
+	for (uint32_t y = 0; y < oh; y++)
+		for (uint32_t x = 0; x < ow; x++) {
+			uint32_t v = img[(size_t)y * step * W + (size_t)x * step];
+			uint8_t rgb3[3] = { (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v };
+			fwrite(rgb3, 1, 3, f);
+		}
+	fclose(f);
+	free(img);
+	printf("wrote %s: %ux%u from %d plane(s)\n", path, ow, oh, used);
+	return 0;
+}
+
 static void cmd_report(void)
 {
 	char name[64] = "", date[64] = "", desc[128] = "";
@@ -930,7 +1019,7 @@ static void cmd_flip(const struct layout *l, struct fb *fbs, const uint32_t *bas
 
 static void usage(void)
 {
-	fprintf(stderr, "usage: q3s-kms [-t secs] [-m hz] [-p plane[,plane]] [-v] report|props|show|single|flip|vsync|mode <hz>|cycle <n>|backlight <n|ramp>\n");
+	fprintf(stderr, "usage: q3s-kms [-t secs] [-m hz] [-p plane[,plane]] [-v] report|props|grab <file> [step]|show|single|flip|vsync|mode <hz>|cycle <n>|backlight <n|ramp>\n");
 	exit(2);
 }
 
@@ -963,6 +1052,7 @@ int main(int argc, char **argv)
 
 	if (!strcmp(cmd, "report")) { cmd_report(); return 0; }
 	if (!strcmp(cmd, "props")) { cmd_props(); return 0; }
+	if (!strcmp(cmd, "grab")) { if (!arg) usage(); return cmd_grab(arg, optind + 2 < argc ? atoi(argv[optind + 2]) : 4); }
 
 	int n_planes = 2;
 	long bl_target = -1;
