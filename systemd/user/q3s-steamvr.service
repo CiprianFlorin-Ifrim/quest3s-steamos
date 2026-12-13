@@ -1,0 +1,20 @@
+# SteamVR for user steamos, with the steps and helpers of the Frame's own steamvr.service (Valve's
+# select_steamvr.sh and mesavars.sh), until that unit runs: it requires the Frame's gamescope session, its health
+# check and its LED controller, which do not run on the Quest 3S yet. driver_q3s connects to the head tracking
+# bridge by itself, so this unit needs no ordering with q3s-android.service.
+[Unit]
+Description=SteamVR (without the Frame session)
+
+[Service]
+Type=simple
+Slice=session.slice
+EnvironmentFile=/usr/share/deckard/mesavars.sh
+ExecStartPre=/usr/share/deckard/select_steamvr.sh bin/linuxarm64/vrstartup
+# vrcmd tracks vrserver's lifetime
+ExecStart=/usr/share/deckard/select_steamvr.sh bin/linuxarm64/vrcmd --background --waitforquit
+ExecStop=/usr/share/deckard/select_steamvr.sh bin/linuxarm64/vrstartup -shutdown
+TimeoutStopSec=20
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

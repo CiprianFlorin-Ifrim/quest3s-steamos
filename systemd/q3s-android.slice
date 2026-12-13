@@ -1,0 +1,7 @@
+# The Android base and Meta's tracking stack (task 18, docs/design/prd-18-head-tracking.md), in one slice: one
+# place for its CPU, memory and IO accounting and limits. Meta gives its tracking groups the default CPU share
+# (init.anorak.cgroup.rc sets cpu.shares only for idle), so the slice keeps systemd's defaults. Inside, the
+# services' own priorities apply: thread policies (q3s-vrdevice), I/O priorities and cpusets from their init
+# scripts.
+[Unit]
+Description=Android base for Meta's tracking stack

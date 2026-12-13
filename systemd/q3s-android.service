@@ -1,0 +1,30 @@
+# The Android base with Meta's tracking stack (task 18, docs/design/prd-18-head-tracking.md).
+# Before the start, q3s-lpmap maps the slot's logical partitions of super read only; q3s-androidbase builds the
+# Android root in a private mount namespace and runs q3s-supervisor in it, which starts the services listed in
+# supervisor.conf. On stop the supervisor stops them, removes its cpusets and restores the files it saved; then
+# the mount namespace goes with the last process, and the partitions are unmapped. SteamVR's driver connects to
+# q3s-trackbridge by itself and survives restarts of this service, so no ordering with SteamVR is needed.
+[Unit]
+Description=Android base with Meta's tracking stack
+Requires=dev-disk-by\x2dpartlabel-super.device
+After=dev-disk-by\x2dpartlabel-super.device
+
+[Service]
+Type=simple
+Slice=q3s-android.slice
+Environment=SLOT=_a
+RuntimeDirectory=q3s-android
+# A mapping left by a crash goes first, so that the map always starts clean
+ExecStartPre=-/usr/lib/q3s/androidbase/q3s-lpmap unmap ${SLOT}
+ExecStartPre=/usr/lib/q3s/androidbase/q3s-lpmap map /dev/disk/by-partlabel/super ${SLOT}
+ExecStart=/usr/lib/q3s/androidbase/q3s-androidbase ${SLOT} /run/q3s-android/root /usr/lib/q3s/androidbase/tools /postinstall/q3s-supervisor /postinstall/supervisor.conf
+ExecStopPost=-/usr/lib/q3s/androidbase/q3s-lpmap unmap ${SLOT}
+# SIGTERM to the supervisor only: it stops the services itself, then the rest is killed
+KillMode=mixed
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=5
+SyslogIdentifier=q3s-android
+
+[Install]
+WantedBy=multi-user.target
