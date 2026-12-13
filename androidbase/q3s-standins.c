@@ -17,6 +17,16 @@
 //   vrfocus (oculus.internal.IVrFocusService)
 //       Meta's VR focus service (system server). trackingservice gives its shared memory only to the client that
 //       has VR focus. Focus is reported for one process only: our bridge (/postinstall/q3s-trackbridge).
+//   settingsproxy (oculus.internal.ISettingsProxy)
+//       Meta's settings proxy (system server). trackingservice asks for it at start and waits 5 s for it when it is
+//       missing (libbinder's getService) before it acts on the power state. The current user is 0 (Android's first
+//       user; our bridge, uid 1000, is in it); user switch listeners are accepted and never called; the screen
+//       brightness reads 0 and a new one is ignored (SteamOS owns the backlight).
+//   TelemetryService (oculus.internal.telemetry.ITelemetryService)
+//       Meta's telemetry service (its telemetry daemon, which must not run here). trackingservice's power steps ask
+//       libinsights whether an event is "in verification", and libinsights looks the service up each time it has
+//       no list, which cost 5 s per step when it was missing. The verification list is empty, no event is allowed,
+//       and every event, exposure and session call is accepted and dropped.
 //   OVRRemoteService (oculus.internal.remote.IRemoteService)
 //       Meta's controller service (system server). No supported or paired devices yet, callbacks accepted,
 //       an event descriptor that never fires. Pairing, unpairing and update checks are refused; OTA, Wi-Fi
@@ -466,6 +476,62 @@ static binder_status_t focus_tx(AIBinder *b, transaction_code_t code, const APar
 	}
 }
 
+// ---- oculus.internal.ISettingsProxy (codes from BpSettingsProxy in Meta's libfaceeyetrackingservice.so) ----
+
+enum { SP_GET_CURRENT_USER_ID = 1, SP_REGISTER_USER_SWITCH_LISTENER, SP_UNREGISTER_USER_SWITCH_LISTENER,
+	SP_GET_SCREEN_BRIGHTNESS, SP_SET_SCREEN_BRIGHTNESS };
+
+static binder_status_t settings_tx(AIBinder *b, transaction_code_t code, const AParcel *in, AParcel *out)
+{
+	(void)b;
+	(void)in;
+	switch (code) {
+	case SP_GET_CURRENT_USER_ID:
+		return reply_int(out, 0);
+	case SP_GET_SCREEN_BRIGHTNESS:
+		return reply_int(out, 0);
+	case SP_REGISTER_USER_SWITCH_LISTENER:
+	case SP_UNREGISTER_USER_SWITCH_LISTENER:
+		return reply_ok(out);
+	case SP_SET_SCREEN_BRIGHTNESS:
+		fprintf(stderr, "q3s-standins: ISettingsProxy.setScreenBrightness ignored\n");
+		return reply_ok(out);
+	default:
+		return STATUS_UNKNOWN_TRANSACTION;
+	}
+}
+
+// ---- oculus.internal.telemetry.ITelemetryService (codes from BpTelemetryService in telemetryservice-aidl-cpp.so) ----
+
+enum { TS_REPORT_EVENTS = 1, TS_LOG_EXPOSURE, TS_START_SESSION, TS_STOP_SESSION, TS_SET_DESTINATION, TS_SET_SUBSESSION,
+	TS_CLEAR_SUBSESSION, TS_IS_EVENT_ALLOWED, TS_SET_APP_OVERRIDE_STRING, TS_SET_APP_OVERRIDE_INT,
+	TS_GET_VERIFICATION_LIST };
+
+static binder_status_t telemetry_tx(AIBinder *b, transaction_code_t code, const AParcel *in, AParcel *out)
+{
+	(void)b;
+	(void)in;
+	switch (code) {
+	case TS_REPORT_EVENTS:   // one way: dropped
+	case TS_LOG_EXPOSURE:
+	case TS_START_SESSION:
+	case TS_STOP_SESSION:
+	case TS_SET_DESTINATION:
+	case TS_SET_SUBSESSION:
+	case TS_CLEAR_SUBSESSION:
+		return STATUS_OK;
+	case TS_IS_EVENT_ALLOWED:
+		return reply_bool(out, false);
+	case TS_SET_APP_OVERRIDE_STRING:
+	case TS_SET_APP_OVERRIDE_INT:
+		return reply_ok(out);
+	case TS_GET_VERIFICATION_LIST:
+		return reply_int(out, 0);   // an empty vector<String16>
+	default:
+		return STATUS_UNKNOWN_TRANSACTION;
+	}
+}
+
 static void add_service(const char *descriptor, AIBinder_Class_onTransact tx, const char *instance, bool vintf)
 {
 	AIBinder_Class *cls = AIBinder_Class_define(descriptor, on_create, on_destroy, tx);
@@ -488,6 +554,8 @@ int main(void)
 	add_service("oculus.internal.power.IVrPowerManager", power_tx, "oculus.internal.power.IVrPowerManager/default", false);
 	add_service("oculus.internal.remote.IRemoteService", remote_tx, "OVRRemoteService", false);
 	add_service("oculus.internal.IVrFocusService", focus_tx, "vrfocus", false);
+	add_service("oculus.internal.ISettingsProxy", settings_tx, "settingsproxy", false);
+	add_service("oculus.internal.telemetry.ITelemetryService", telemetry_tx, "TelemetryService", false);
 	pool_start();
 	pool_join();
 	return 0;
