@@ -28,3 +28,8 @@ if [ -n "$NDK" ]; then
     -fuse-ld=lld -O2 -Wall -Wextra -o "$OUT/q3s-standins" "$HERE/q3s-standins.c" -lbinder_ndk -ldl
   echo "built $OUT/q3s-standins"
 fi
+if [ -n "$NDK" ]; then
+  clang --target=aarch64-linux-android31 --sysroot="$T/sysroot" -resource-dir="$T/lib/clang/18" --rtlib=compiler-rt --unwindlib=none \
+    -fuse-ld=lld -O2 -Wall -Wextra -o "$OUT/q3s-vrdevice" "$HERE/q3s-vrdevice.c" -lbinder_ndk -ldl
+  echo "built $OUT/q3s-vrdevice"
+fi
