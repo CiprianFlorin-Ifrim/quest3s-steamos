@@ -275,6 +275,37 @@ mount_headset_parts() {
   fi
 }
 
+# Writable home on the Mac, with q3s.home=nbd:<host>:<port>:<export> on the kernel command line
+# (tools/make-home-image.sh, tools/serve-home.sh): an ext4 image served read-write over the USB link, on
+# /dev/nbd1, mounted at /home of the new root, so that Steam's installation, its login and SteamVR's
+# settings survive a reboot. On first use the image's /home (the steamos skeleton and /home/.steamos) is
+# copied in with its owners. Without the option, or if the server does not answer, /home stays in RAM.
+mount_home() {
+  r=$1
+  spec=$(sed -n 's/.*q3s\.home=nbd:\([^ ]*\).*/\1/p' /proc/cmdline)
+  [ -n "$spec" ] || return 0
+  h=${spec%%:*}; rest=${spec#*:}; p=${rest%%:*}; e=${rest#*:}
+  i=0
+  while [ $i -lt 15 ]; do
+    /bin/q3s-nbd "$h" "$p" "$e" /dev/nbd1 >> $LOGFILE 2>&1 && break
+    i=$((i + 1)); sleep 2
+  done
+  if [ $i -ge 15 ]; then log "home: no NBD server at $h:$p, /home stays in RAM"; return 0; fi
+  if ! mount -t ext4 -o noatime,errors=remount-ro /dev/nbd1 "$r/home"; then
+    log "home: mount of /dev/nbd1 failed, /home stays in RAM"; return 0
+  fi
+  if [ ! -d "$r/home/steamos" ]; then
+    if cp -a /mnt/lower/home/. "$r/home/"; then log "home: first use, the image's /home copied in"
+    else log "home: copy of the image's /home failed"; fi
+  fi
+  log "home: $h:$p export $e mounted at /home ($(df -h "$r/home" | awk 'NR==2 {print $3 " used of " $2}'))"
+  # The system journal goes to the home too, so that a shutdown or a hang leaves its record (journald stores it
+  # persistently when /var/log/journal exists; the root's /var is in RAM).
+  mkdir -p "$r/home/.q3s/journal" "$r/var/log/journal"
+  if mount --bind "$r/home/.q3s/journal" "$r/var/log/journal"; then log "home: journal kept in /home/.q3s/journal"
+  else log "home: journal bind failed, the journal stays in RAM"; fi
+}
+
 ROOT_SPEC=$(sed -n 's/.*q3s\.root=nbd:\([^ ]*\).*/\1/p' /proc/cmdline)
 if [ -n "$ROOT_SPEC" ] && [ "$usb_ok" = "1" ]; then
   nbd_host=${ROOT_SPEC%%:*}; rest=${ROOT_SPEC#*:}; nbd_port=${rest%%:*}; nbd_export=${rest#*:}
@@ -292,6 +323,7 @@ if [ -n "$ROOT_SPEC" ] && [ "$usb_ok" = "1" ]; then
     mkdir -p /mnt/rw/upper /mnt/rw/work
     if mount -t overlay overlay -o lowerdir=/mnt/lower,upperdir=/mnt/rw/upper,workdir=/mnt/rw/work /newroot \
        && [ -x /newroot/usr/lib/systemd/systemd ]; then
+      mount_home /newroot
       prepare_root /newroot
       mount_headset_parts /newroot
       log "stage 2: switching to systemd"

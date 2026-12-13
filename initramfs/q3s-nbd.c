@@ -18,6 +18,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -70,6 +71,11 @@ int main(int argc, char **argv) {
   if (sock < 0 || connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) { perror("q3s-nbd: connect"); return 1; }
   int one = 1;
   setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  // A server that accepts but never answers (one that still holds a client from before a reset) must not hang the
+  // boot: the handshake gives up after 10 s. The timeouts are cleared before the kernel takes the socket.
+  struct timeval handshake_timeout = {.tv_sec = 10};
+  setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &handshake_timeout, sizeof(handshake_timeout));
+  setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &handshake_timeout, sizeof(handshake_timeout));
 
   // Server greeting: "NBDMAGIC" "IHAVEOPT" and 16-bit handshake flags.
   uint8_t greet[18];
@@ -105,6 +111,9 @@ int main(int argc, char **argv) {
   fprintf(stderr, "q3s-nbd: export '%s' size %llu flags 0x%x%s\n", export_name, (unsigned long long)size,
           tflags, (tflags & NBD_FLAG_READ_ONLY_TX) ? " read-only" : "");
 
+  struct timeval no_timeout = {0};
+  setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &no_timeout, sizeof(no_timeout));
+  setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &no_timeout, sizeof(no_timeout));
   int nbd = open(device, O_RDWR);
   if (nbd < 0) { perror("q3s-nbd: open device"); return 1; }
   ioctl(nbd, NBD_CLEAR_SOCK);
@@ -121,6 +130,9 @@ int main(int argc, char **argv) {
   pid_t pid = fork();
   if (pid < 0) { perror("q3s-nbd: fork"); return 1; }
   if (pid == 0) {
+    // A storage daemon started from the initramfs: systemd's shutdown spares processes whose argv[0] starts with
+    // '@' (systemd.io/ROOT_STORAGE_DAEMONS), so the root and a writable home keep their server until the end.
+    argv[0][0] = '@';
     // The kernel serves the device from this call until the connection or the device goes away.
     if (ioctl(nbd, NBD_DO_IT) < 0) fprintf(stderr, "q3s-nbd: NBD_DO_IT ended: %s\n", strerror(errno));
     ioctl(nbd, NBD_CLEAR_QUE);
