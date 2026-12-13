@@ -239,125 +239,19 @@ SHELL_LOOP=$!
 log "serial shell on ttyGS0, usb_ok=$usb_ok"
 
 # Stage 2, only with q3s.root=nbd:<host>:<port>:<export> on the kernel command line:
-# the SteamOS root comes from an NBD server on the USB Ethernet link, read only, under a RAM overlay.
-# Every change to it lives in RAM. On any failure the init stays here with the USB shell.
+# the SteamOS root (our image, tools/build-rootfs.sh) comes from an NBD server on the USB Ethernet link, read only,
+# under a RAM overlay; /home can come from a writable server (mount_home). Run-time changes outside /home live in
+# RAM. On any failure the init stays here with the USB shell.
 prepare_root() {
   r=$1
-  # The Steam Frame's offload mounts (/home and the /var bind mounts) and its boot partitions do
-  # not exist here. /home and /var stay on the overlay.
-  for u in home.mount efi.mount esp.mount persist.mount var-cache-pacman.mount var-lib-containers.mount \
-           var-lib-docker.mount var-lib-flatpak.mount var-lib-machines.mount \
-           'var-lib-steamos\x2dlog\x2dsubmitter.mount' var-lib-systemd-coredump.mount var-log.mount var-tmp.mount \
-           steamos-post-update.service usb-gadget.target usb-gadget-init.service usb-gadget.service \
-           usb-ncm-gadget@.service usb-ncm-dnsmasq@.service adbd.service adbd-pre.service adbd-post.service \
-           systemd-repart.service steamos-log-submitter.service etc.mount; do
-    ln -sf /dev/null "$r/etc/systemd/system/$u"
-  done
-  # The Frame's USB gadget stack (udev starts usb-gadget.target when a UDC appears) put its own address
-  # on our usb0, failed to bind its gadget g1 to the busy UDC, and took usb0 down when it stopped,
-  # which cut the network root. Services of Frame hardware are masked too, by name and by description
-  # (the list of quest2-steamos, image/src/init/init, desk-179).
-  for f in "$r"/usr/lib/systemd/system/*.service; do
-    [ -f "$f" ] || continue
-    u=${f##*/}
-    case "$u" in
-      deckard-*|steamvr-*|gpu-trace.service|setubootenv.service) ln -sf /dev/null "$r/etc/systemd/system/$u" ;;
-      *) grep -qE '^Description=.*(Deckard|SteamVR|Predistort|FPGA|Type-C tcpm|Uboot)' "$f" && ln -sf /dev/null "$r/etc/systemd/system/$u" ;;
-    esac
-  done
-  # Nothing in the Frame's userspace may change boot or partition state on the Quest. Its slot switch
-  # (steamos-bootconf, splctl, fw_setenv; the SteamVR health check calls it after four failed starts),
-  # its OS updater (rauc, atomupd, steamos-update) and its format and factory-reset helpers become
-  # stubs that log the call and fail. A symlink is removed first, so the stub never writes through it.
-  for p in usr/bin/steamos-bootconf usr/lib/steamos-efi/steamos-bootconf usr/bin/splctl usr/bin/fw_setenv \
-           usr/lib/deckard-hw-support/setubootenv usr/bin/rauc usr/bin/steamos-update usr/bin/steamos-atomupd-client \
-           usr/bin/steamos-polkit-helpers/steamos-update usr/bin/steamos-factory-reset-config \
-           usr/bin/steamos-polkit-helpers/steamos-factory-reset-config usr/bin/steamos-polkit-helpers/steamos-reboot-other \
-           usr/bin/steamos-polkit-helpers/steamos-format-device usr/bin/steamos-polkit-helpers/steamos-format-sdcard \
-           usr/lib/hwsupport/format-device.sh usr/lib/hwsupport/format-sdcard.sh; do
-    [ -e "$r/$p" ] || [ -L "$r/$p" ] || continue
-    rm -f "$r/$p"
-    printf '#!/bin/sh\necho "q3s: /%s is disabled on the Quest 3S" >&2\nlogger -t q3s-guard -- "/%s $*" 2>/dev/null\nexit 1\n' \
-      "$p" "$p" > "$r/$p"
-    chmod 755 "$r/$p"
-  done
-  for u in rauc.service atomupd.service; do
-    ln -sf /dev/null "$r/etc/systemd/system/$u"
-  done
-  # udisks (Steam's library drives) leaves the headset's UFS partitions alone.
-  mkdir -p "$r/etc/udev/rules.d"
-  printf 'SUBSYSTEM=="block", KERNEL=="sd*", ENV{UDISKS_IGNORE}="1"\n' > "$r/etc/udev/rules.d/60-q3s-udisks-ignore.rules"
-  # No display yet: boot to the text target.
-  ln -sf /usr/lib/systemd/system/multi-user.target "$r/etc/systemd/system/default.target"
-  # Root shell on the USB serial port.
-  mkdir -p "$r/etc/systemd/system/getty.target.wants" "$r/etc/systemd/system/serial-getty@ttyGS0.service.d"
-  ln -sf /usr/lib/systemd/system/serial-getty@.service "$r/etc/systemd/system/getty.target.wants/serial-getty@ttyGS0.service"
-  printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin root --keep-baud 115200 %%I vt220\n' \
-    > "$r/etc/systemd/system/serial-getty@ttyGS0.service.d/autologin.conf"
-  # The USB link keeps the address that the init gave it.
-  mkdir -p "$r/etc/NetworkManager/conf.d"
-  printf '[keyfile]\nunmanaged-devices=interface-name:usb0\n' > "$r/etc/NetworkManager/conf.d/90-q3s-usb0.conf"
-  # A root shell on the USB serial port from the first moments of systemd, even if the boot
-  # stalls later. debug-shell.service reads its terminal from $TTY.
-  mkdir -p "$r/etc/systemd/system/sysinit.target.wants" "$r/etc/systemd/system/debug-shell.service.d"
-  ln -sf /usr/lib/systemd/system/debug-shell.service "$r/etc/systemd/system/sysinit.target.wants/debug-shell.service"
-  printf '[Unit]\nConditionPathExists=\n[Service]\nEnvironment=TTY=/dev/ttyGS0\nTTYPath=/dev/ttyGS0\n' \
-    > "$r/etc/systemd/system/debug-shell.service.d/ttygs0.conf"
-  # The serial getty would compete with the debug shell for the same port.
-  rm -f "$r/etc/systemd/system/getty.target.wants/serial-getty@ttyGS0.service"
-  # SSH over the USB link, with the key that the init was built with (public key, in RAM only).
-  # The key lives under /etc/ssh: SteamOS bind-mounts /root from /home/.steamos/offload/root, which
-  # hides a key written to /root/.ssh before systemd starts. etc.mount (SteamOS's own /etc overlay)
-  # fails on an overlay root and is masked above.
+  # Everything static (Frame parts removed, guards, q3sgpu, the tracking stack, devices, the USB link, the session)
+  # is in our root image (tools/build-rootfs.sh, rootfs/customize.sh). Here only what comes with this boot:
+  # SSH with the key the ramdisk was built with (public key, in RAM only; sshd_config.d/90-q3s.conf names the file).
   if [ -f /etc/q3s-authorized_keys ]; then
-    mkdir -p "$r/etc/ssh/sshd_config.d" "$r/etc/systemd/system/multi-user.target.wants"
+    mkdir -p "$r/etc/ssh"
     cp /etc/q3s-authorized_keys "$r/etc/ssh/q3s_authorized_keys" && chmod 600 "$r/etc/ssh/q3s_authorized_keys"
-    ln -sf /usr/lib/systemd/system/sshd.service "$r/etc/systemd/system/multi-user.target.wants/sshd.service"
-    printf 'PermitRootLogin prohibit-password\nListenAddress 10.42.0.1\nAuthorizedKeysFile /etc/ssh/q3s_authorized_keys .ssh/authorized_keys\n' \
-      > "$r/etc/ssh/sshd_config.d/90-q3s.conf"
   fi
-  # The USB link keeps its address in SteamOS too, whatever starts or stops. Its default route goes through
-  # the Mac, which shares its internet when tools/usb-internet.sh is on; metric 1024, so Wi-Fi
-  # (NetworkManager, 600) wins once it is up.
-  mkdir -p "$r/etc/systemd/network" "$r/etc/systemd/system/multi-user.target.wants"
-  printf '[Match]\nName=usb0\n[Link]\nRequiredForOnline=no\n[Network]\nAddress=10.42.0.1/24\nLinkLocalAddressing=no\nConfigureWithoutCarrier=yes\nKeepConfiguration=static\n[Route]\nGateway=10.42.0.2\nMetric=1024\n' > "$r/etc/systemd/network/10-q3s-usb0.network"
-  ln -sf /usr/lib/systemd/system/systemd-networkd.service "$r/etc/systemd/system/multi-user.target.wants/systemd-networkd.service"
-  # Device access for the VR stack, which runs as user steamos. The modes are those of Meta's own
-  # vendor/etc/ueventd.rc: /dev/kgsl-3d0 0666, and every dma-buf heap 0444 (Turnip on KGSL allocates
-  # its exportable memory from /dev/dma_heap/system, opened read only). The kernel creates both as root
-  # 0600. The backlight rule follows the Frame's 99-backlight.rules (brightness writable by group video).
-  mkdir -p "$r/etc/udev/rules.d"
-  cat > "$r/etc/udev/rules.d/70-q3s-vr-devices.rules" <<'EOF'
-KERNEL=="kgsl-3d0", MODE="0666"
-SUBSYSTEM=="dma_heap", MODE="0444"
-SUBSYSTEM=="backlight", KERNEL=="panel0-backlight", RUN+="/bin/chgrp video /sys%p/brightness", RUN+="/bin/chmod g+w /sys%p/brightness"
-EOF
-  # Real-time priority for the display kernel threads, as the Frame's set_kernel_thread_priorities.sh
-  # gives its crtc threads (RR 99). That script stays masked: on this kernel it stops at its
-  # atomic-worker lookup (set -e with pipefail) and it does not know SDE's crtc_commit threads, which
-  # run the commits. quest2-steamos missed flips until its display path ran at real-time priority.
-  cat > "$r/etc/systemd/system/q3s-display-priorities.service" <<'EOF'
-[Unit]
-Description=Quest 3S display kernel thread priorities
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/bin/sh -c 'for p in $$(pgrep --parent 2 "^(card0-crtc|crtc_event:|crtc_commit:)"); do chrt -r -p 99 $$p; done'
-
-[Install]
-WantedBy=multi-user.target
-EOF
-  ln -sf /etc/systemd/system/q3s-display-priorities.service "$r/etc/systemd/system/multi-user.target.wants/q3s-display-priorities.service"
-  # q3sgpu, our GPU userspace (Mesa with Turnip on KGSL and the patches in mesa/patches), is carried in
-  # the boot ramdisk when the image was built with Q3SGPU_TAR. It replaces the Frame's Mesa at the same
-  # system paths, so every program finds it without VK_ICD_FILENAMES or LD_LIBRARY_PATH. The copy lands
-  # in the RAM overlay. -f replaces the Frame's own symlinks (libgbm.so.1 and others), which busybox cp -a
-  # alone refuses with "File exists".
-  if [ -d /q3sgpu ]; then
-    if cp -af /q3sgpu/. "$r/"; then log "q3sgpu installed ($(du -sk /q3sgpu | cut -f1) KiB)"
-    else log "q3sgpu: copy failed"; fi
-  fi
+  [ -f "$r/etc/q3s-release" ] || log "warning: the root has no /etc/q3s-release; it is not an image from tools/build-rootfs.sh"
   # A copy of the init log for later reading.
   mkdir -p "$r/var/log/q3s" && cp $LOGFILE "$r/var/log/q3s/init.log"
 }
@@ -367,7 +261,7 @@ EOF
 # loads on first open through the firmware path /vendor/firmware. persist carries the per-unit display
 # calibration (calibration/display/screen_offset.json, uniformity.json). persist is set read only at
 # the block layer first, and mounted with noload so that ext4 does not replay its journal, which would
-# write to it (quest2-steamos, image/src/init/init, mounts persist the same way).
+# write to it.
 mount_headset_parts() {
   r=$1
   mkdir -p "$r/vendor"
@@ -407,7 +301,7 @@ if [ -n "$ROOT_SPEC" ] && [ "$usb_ok" = "1" ]; then
       kill $SHELL_LOOP 2>/dev/null; killall telnetd udhcpd 2>/dev/null
       mount -t devtmpfs devtmpfs /newroot/dev
       # Rescue path in /run (tmpfs): busybox udhcpd and telnetd, chrooted into the new root, keep the
-      # USB link and a shell even when the network root stalls (after Quest1-SteamOS, initrd/init).
+      # USB link and a shell even when the network root stalls.
       mount -t tmpfs -o mode=0755,size=64M tmpfs /newroot/run
       H=/newroot/run/q3s-rescue; mkdir -p $H
       cp /bin/busybox $H/ && ln -sf busybox $H/sh

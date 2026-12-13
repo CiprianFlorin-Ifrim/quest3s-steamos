@@ -11,9 +11,6 @@ cp "$(command -v busybox)" "$ROOT/bin/busybox"
 cp "$HERE/init" "$ROOT/init"
 gcc -O2 -Wall -Wextra -static -o "$ROOT/bin/q3s-nbd" "$HERE/q3s-nbd.c"
 gcc -O2 -Wall -Wextra -static -o "$ROOT/bin/q3s-kms" "$HERE/q3s-kms.c"
-# Optional: Q3SGPU_TAR=<tar of mesa/build-mesa.sh's stage> carries q3sgpu, our GPU userspace (Mesa with
-# Turnip on KGSL). The init copies it over the Frame's Mesa in SteamOS, at the same system paths.
-if [ -n "${Q3SGPU_TAR:-}" ]; then mkdir -p "$ROOT/q3sgpu" && tar -C "$ROOT/q3sgpu" -xf "$Q3SGPU_TAR"; fi
 # Optional: AUTHORIZED_KEYS=<public key file> enables SSH as root on the USB link in SteamOS.
 if [ -n "${AUTHORIZED_KEYS:-}" ]; then cp "$AUTHORIZED_KEYS" "$ROOT/etc/q3s-authorized_keys"; fi
 chmod 755 "$ROOT/init" "$ROOT/bin/busybox"
