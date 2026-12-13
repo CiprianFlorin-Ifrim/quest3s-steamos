@@ -1,0 +1,7 @@
+{
+	"alwaysActivate": true,
+	"name": "q3s",
+	"directory": "",
+	"resourceOnly": false,
+	"hmd_presence": [ "*.*" ]
+}
