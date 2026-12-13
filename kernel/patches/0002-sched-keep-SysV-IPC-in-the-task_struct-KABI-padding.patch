@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ciprian-Florin Ifrim
+ <94687473+CiprianFlorin-Ifrim@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 08:01:41 +0000
+Subject: [PATCH] sched: keep SysV IPC in the task_struct KABI padding
+
+SteamVR's vrserver, vrcompositor and vrclient.so use SysV semaphores (semget, semop, semctl); without CONFIG_SYSVIPC, vrserver's first semget() fails with ENOSYS and it exits. Turning the option on adds sysvsem and sysvshm to struct task_struct, which changed 1655 symbol CRCs of the prebuilt vendor modules.
+
+Move the two fields into the task_struct's KABI reserved slots 2, 3 and 4 when CONFIG_SYSVIPC is set (8 and 16 bytes, three 64-bit slots), keeping the reserved fields for genksyms. The layout and the CRCs stay those of the kernel without SysV IPC. Static assertions in ipc/sem.c pin the sizes.
+---
+ include/linux/sched.h | 16 ++++++++++++----
+ ipc/sem.c             |  4 ++++
+ 2 files changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index 62249de915..9389084418 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -976,10 +976,6 @@ struct task_struct {
+ 
+ 	struct nameidata		*nameidata;
+ 
+-#ifdef CONFIG_SYSVIPC
+-	struct sysv_sem			sysvsem;
+-	struct sysv_shm			sysvshm;
+-#endif
+ #ifdef CONFIG_DETECT_HUNG_TASK
+ 	unsigned long			last_switch_count;
+ 	unsigned long			last_switch_time;
+@@ -1394,9 +1390,21 @@ struct task_struct {
+ 	/* PF_IO_WORKER */
+ 	ANDROID_KABI_USE(1, void *pf_io_worker);
+ 
++#if defined(CONFIG_SYSVIPC) && !defined(__GENKSYMS__)
++	/*
++	 * SysV IPC lives in the KABI padding instead of its upstream place after
++	 * nameidata, so that turning on CONFIG_SYSVIPC keeps the layout and the
++	 * symbol CRCs that prebuilt vendor modules were built against. sysvsem
++	 * takes reserved slot 2 and sysvshm slots 3 and 4; genksyms still sees
++	 * the reserved slots.
++	 */
++	struct sysv_sem			sysvsem;
++	struct sysv_shm			sysvshm;
++#else
+ 	ANDROID_KABI_RESERVE(2);
+ 	ANDROID_KABI_RESERVE(3);
+ 	ANDROID_KABI_RESERVE(4);
++#endif
+ 	ANDROID_KABI_RESERVE(5);
+ 	ANDROID_KABI_RESERVE(6);
+ 	ANDROID_KABI_RESERVE(7);
+diff --git a/ipc/sem.c b/ipc/sem.c
+index 916f7a90be..f611dae8a3 100644
+--- a/ipc/sem.c
++++ b/ipc/sem.c
+@@ -71,6 +71,10 @@
+  */
+ 
+ #include <linux/compat.h>
++
++/* struct task_struct keeps sysvsem and sysvshm in its three 64-bit KABI reserved slots (sched.h). */
++static_assert(sizeof(struct sysv_sem) == sizeof(u64), "sysv_sem must fill one KABI slot");
++static_assert(sizeof(struct sysv_shm) == 2 * sizeof(u64), "sysv_shm must fill two KABI slots");
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+ #include <linux/init.h>
