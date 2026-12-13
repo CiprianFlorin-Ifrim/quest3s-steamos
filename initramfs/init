@@ -265,6 +265,28 @@ prepare_root() {
       *) grep -qE '^Description=.*(Deckard|SteamVR|Predistort|FPGA|Type-C tcpm|Uboot)' "$f" && ln -sf /dev/null "$r/etc/systemd/system/$u" ;;
     esac
   done
+  # Nothing in the Frame's userspace may change boot or partition state on the Quest. Its slot switch
+  # (steamos-bootconf, splctl, fw_setenv; the SteamVR health check calls it after four failed starts),
+  # its OS updater (rauc, atomupd, steamos-update) and its format and factory-reset helpers become
+  # stubs that log the call and fail. A symlink is removed first, so the stub never writes through it.
+  for p in usr/bin/steamos-bootconf usr/lib/steamos-efi/steamos-bootconf usr/bin/splctl usr/bin/fw_setenv \
+           usr/lib/deckard-hw-support/setubootenv usr/bin/rauc usr/bin/steamos-update usr/bin/steamos-atomupd-client \
+           usr/bin/steamos-polkit-helpers/steamos-update usr/bin/steamos-factory-reset-config \
+           usr/bin/steamos-polkit-helpers/steamos-factory-reset-config usr/bin/steamos-polkit-helpers/steamos-reboot-other \
+           usr/bin/steamos-polkit-helpers/steamos-format-device usr/bin/steamos-polkit-helpers/steamos-format-sdcard \
+           usr/lib/hwsupport/format-device.sh usr/lib/hwsupport/format-sdcard.sh; do
+    [ -e "$r/$p" ] || [ -L "$r/$p" ] || continue
+    rm -f "$r/$p"
+    printf '#!/bin/sh\necho "q3s: /%s is disabled on the Quest 3S" >&2\nlogger -t q3s-guard -- "/%s $*" 2>/dev/null\nexit 1\n' \
+      "$p" "$p" > "$r/$p"
+    chmod 755 "$r/$p"
+  done
+  for u in rauc.service atomupd.service; do
+    ln -sf /dev/null "$r/etc/systemd/system/$u"
+  done
+  # udisks (Steam's library drives) leaves the headset's UFS partitions alone.
+  mkdir -p "$r/etc/udev/rules.d"
+  printf 'SUBSYSTEM=="block", KERNEL=="sd*", ENV{UDISKS_IGNORE}="1"\n' > "$r/etc/udev/rules.d/60-q3s-udisks-ignore.rules"
   # No display yet: boot to the text target.
   ln -sf /usr/lib/systemd/system/multi-user.target "$r/etc/systemd/system/default.target"
   # Root shell on the USB serial port.
