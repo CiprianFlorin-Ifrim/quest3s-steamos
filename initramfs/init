@@ -302,6 +302,25 @@ prepare_root() {
   mkdir -p "$r/var/log/q3s" && cp $LOGFILE "$r/var/log/q3s/init.log"
 }
 
+# Read-only partitions of the headset that SteamOS uses, mounted into the new root before switch_root:
+# vendor_a carries the GPU firmware (a740v3_sqe.fw, gmu_gen70200.bin, a740v3_zap.*), which KGSL
+# loads on first open through the firmware path /vendor/firmware. persist carries the per-unit display
+# calibration (calibration/display/screen_offset.json, uniformity.json). persist is set read only at
+# the block layer first, and mounted with noload so that ext4 does not replay its journal, which would
+# write to it (quest2-steamos, image/src/init/init, mounts persist the same way).
+mount_headset_parts() {
+  r=$1
+  mkdir -p "$r/vendor"
+  if mount --move /vendor "$r/vendor"; then log "vendor_a moved to the new root"; else log "vendor_a move failed"; fi
+  pdev=$(part_dev persist) || { log "persist not found"; return 0; }
+  mkdir -p "$r/persist"
+  if blockdev --setro "/dev/$pdev" && mount -t ext4 -o ro,noload "/dev/$pdev" "$r/persist"; then
+    log "persist (/dev/$pdev) mounted read only"
+  else
+    log "persist (/dev/$pdev) mount failed"
+  fi
+}
+
 ROOT_SPEC=$(sed -n 's/.*q3s\.root=nbd:\([^ ]*\).*/\1/p' /proc/cmdline)
 if [ -n "$ROOT_SPEC" ] && [ "$usb_ok" = "1" ]; then
   nbd_host=${ROOT_SPEC%%:*}; rest=${ROOT_SPEC#*:}; nbd_port=${rest%%:*}; nbd_export=${rest#*:}
@@ -320,6 +339,7 @@ if [ -n "$ROOT_SPEC" ] && [ "$usb_ok" = "1" ]; then
     if mount -t overlay overlay -o lowerdir=/mnt/lower,upperdir=/mnt/rw/upper,workdir=/mnt/rw/work /newroot \
        && [ -x /newroot/usr/lib/systemd/systemd ]; then
       prepare_root /newroot
+      mount_headset_parts /newroot
       log "stage 2: switching to systemd"
       led green blue
       # Stop the initramfs services by PID. A "kill -9 -1" would also kill the NBD client, which
