@@ -1,0 +1,81 @@
+# Lens Model Design
+
+Task 31: give driver_q3s the real description of the Quest 3S optics, so that SteamVR's picture matches the lenses: the distortion (geometric and per colour), the field of view, the lens centres, and the display timing.
+
+## Goal
+
+When the user turns the head, the scene must stay put across the whole view, and straight lines must stay straight to the edges. Today the driver has a placeholder: no distortion correction and a 90 degree field of view per eye. The user sees a stretched, fisheye-like smear at the sides while moving (not motion blur, confirmed): the rendered angles do not match the lens, worst at the edges, so the scene slides across the view at the wrong speed when the head turns (pupil swim).
+
+## What SteamVR needs
+
+The OpenVR display component (`IVRDisplayComponent`) is the whole interface, and the driver already implements it:
+- `GetProjectionRaw(eye)`: the tangents of the eye's field of view (left, right, top, bottom).
+- `ComputeDistortion(eye, u, v)`: for a point (u, v) of the eye's area on the panel, the point of the rendered eye image to show there, separately for red, green and blue. vrcompositor samples it on a grid and builds its distortion mesh from it (`Prop_DistortionMeshResolution_Int32`, default 49 x 49).
+- `GetRecommendedRenderTargetSize`, and the properties for the IPD, the eye to head transform and the time from vsync to photons.
+
+## What the Steam Frame does
+
+Valve's Frame HMD driver (`drivers/cv/bin/linuxarm64/driver_cv.so`, read from the Frame image) loads a per-unit device JSON, lighthouse style: `distortion`, `distortion_red`, `distortion_blue` with a model type and coefficients (`DISTORT_DPOLY3`, `DISTORT_EXTENDED_FTHETA`, `DISTORT_BSPLINE`, ...), `intrinsics` and `eye_to_head`, and evaluates it in its own library (`vortexlib/distortion.cpp`) behind `ComputeDistortion`. So SteamVR on the Frame takes the lens model from the driver through the same interface; only the model differs.
+
+## What the Quest 3S firmware has
+
+Corrects task 31.1 and prd-14 (V6), which said that Meta's runtime is not in the firmware partitions:
+- Meta's VR runtime is in the system partition, inside `system/priv-app/VrDriver/VrDriver.apk`: `lib/arm64-v8a/libvrruntimeservice.so` (9.6 MB, the compositor and timewarp) and `libvrapiimpl.so` (7.4 MB, the client VrApi). The earlier search looked for loose `.so` files only.
+- The lens model is built in code, per device. `libvrruntimeservice.so` has `BuildDistortionBuffer` (it logs the device model, the display size in metres and pixels, the lens separation, the lens to screen offsets, the per-eye field of view, and a distortion type with 13 coefficients), a prebuilt distortion buffer per device, a binary distortion definition format ("DDEF"), and the classes `RTechRadialDistortion`, `RTechMeshDistortion` and `RTechMeshSmall`. `libvrapiimpl.so` has the HMD configuration function with a branch per device (`panther` is the Quest 3S; `hollywood` the Quest 2, `eureka` the Quest 3) and two radial curves, `CatmullRom10` and `RTech16` (the debug property `debug.oculus.distCurve` overrides the curve; the value is stored at offset 0x18 of the lens configuration: 2 CatmullRom10, 4 RTech16).
+- Meta's timewarp works in tangent-angle space with a radial lookup table indexed by the squared radius (`inTan * texture(DistortionLUTTexture, normalizedRsq)`).
+- Per unit, in persist (read only): `calibration/display/screen_offset.json` holds the eye decenter at the three IPD stops (about 58, 63 and 68 mm) and per-eye offsets; `uniformity.json` is the panel uniformity. No lens curve is stored per unit.
+- The display engine's own chromatic correction constants are in `vendor/build.prop` (`vendor.display.cac_*`: red scale 1.006, blue 0.990, pixel pitch 0.03285 mm, ...). Meta's composer can use them in the SDE hardware; we do not use that path.
+- `system/etc/display.conf` holds only scan-out timing (global shutter, swap timings) and night display settings.
+- Panel: 1920 x 3664, eyes stacked, each eye 1832 x 1920 as the user sees it (rotated by 270 degrees), the same eye panel as the Quest 2.
+
+## What the Quest ports did
+
+- Quest 1 (`sources/Quest1-SteamOS/docs/quest1-lens.md`): read Meta's model from the same `libvrruntimeservice.so`: the Oculus SDK `LensConfig` with the CatmullRom10 curve (11 K values), MaxR, MetersPerTanAngleAtCenter 0.0389 m, radial chromatic terms for red and blue, the panel size in metres, the lens to screen offsets and the per-eye field of view. They regenerated Meta's shipped `distortion-mesh.bin` from these numbers and matched every vertex (maximum error 4e-5 tan units). Lesson: Meta's model can be read from the runtime exactly and checked against Meta's own output.
+- Quest 2 (`sources/quest2-steamos/image/src/hmd/driver_q2hmd.cpp`): the same model from `libvrapiimpl.so`'s Quest 2 branch (the same K table), the eye panel 1832 x 1920 px = 0.06018 x 0.06307 m, the lens 1.25 mm above the eye panel centre and, per IPD slider stop, 2.6, 1.1 and -2.0 mm toward the nose (fitted to the runtime's per-IPD field of view table), implemented in `ComputeDistortion` and `GetProjectionRaw`. A finer mesh (193 x 193) kept every sample under half a pixel.
+
+## Options
+
+| Option | What | For | Against |
+|---|---|---|---|
+| A | Meta's own model for `panther`, read from the firmware's runtime (curve, coefficients, chromatic terms, panel geometry, lens offsets and field of view per IPD stop), evaluated in the driver, and checked against Meta's own code | The real lens model, exactly as Meta renders for this headset; both ports proved the method; verifiable | Reverse engineering of the panther branch (a known function, a known structure) |
+| B | Measure through the lens with a camera and a chart | Independent of Meta's code | Weeks of work, needs a calibrated camera rig, less exact than Meta's design data |
+| C | Take the Quest 2 port's numbers (the same eye panel) | Fast | The 3S lens may differ (the 3S runtime has a panther branch); a guess, not the correct model |
+
+Recommendation: A.
+
+## Design (option A)
+
+1. Read the panther branch of the HMD configuration function in v71's `libvrapiimpl.so` (and the matching code in `libvrruntimeservice.so` if the panther case takes the prebuilt or RTech path): the curve type and coefficients, MaxR, MetersPerTanAngleAtCenter, the red and blue chromatic terms, the panel size in metres and pixels, the lens separation and lens to screen offsets, and the field of view per eye and IPD stop.
+2. Check the numbers with Meta's own code before using them: a scratch program in the Android base calls the runtime's distortion builder for `panther` (as the head tracking work called Meta's extrapolation function, with the library's build ID checked), and its mesh is compared with ours vertex by vertex. No Android boot is needed.
+3. driver_q3s evaluates the model in `ComputeDistortion` for the three colours (screen point to tangent, then tangent to the rendered image's coordinates), with the panel rotation it already handles. `GetProjectionRaw` gives the runtime's field of view. The render target size follows the field of view and Meta's pixel density at the centre. The mesh resolution is raised as far as needed for half-pixel accuracy (measured, as the Quest 2 port did).
+4. Per unit: the eye decenter from `/persist/calibration/display/screen_offset.json` (read only), for the current IPD stop.
+5. The IPD stop (task 32) changes the lens centres and the field of view. Until task 32 reads the slider (the IAD HAL already runs in the base and reads the ak09973 Hall sensor), the middle stop (63 mm) is used; the design leaves one input for it.
+6. Display timing: the time from vsync to photons from `/sys/class/drm/card0-sde-crtc-0/backlight_timing` (the panel's backlight flash), and the refresh rates the panel offers (72, 80, 90, 120 Hz) as prd-14 lists.
+
+### Where the numbers live (needs the user's choice)
+
+- A1: the numbers (a few dozen floats: the curve table, scale, chromatic terms, panel geometry, lens offsets, field of view) are written into the driver source with their provenance (firmware version, library, function address), as both Quest ports did. They are physical facts about the lens design, not Meta code and not a binary. Simple and robust; tied to what v71 says.
+- A2: a tool reads them from the device's own `VrDriver.apk` when the driver is installed and writes a lens file that the driver loads; the repository holds the reading code, not the numbers. Follows Meta's updates only if the code layout stays the same (it reads constants out of machine code), so it is fragile.
+
+Recommendation: A1, with the check of step 2 kept as a tool, so that a new firmware can be compared.
+
+## Checks
+
+| Id | Expectation | Test |
+|---|---|---|
+| L1 | Our mesh equals Meta's for panther | step 2: every vertex, every colour, within 1e-4 tan units |
+| L2 | The model lands on the panel correctly | SteamVR's own test views; the eye images fill the lens without black edges or cut corners |
+| L3 | No smear or swim | the user turns the head: the scene stays put to the edges, straight lines stay straight, no colour fringes at the edges |
+
+## Safety
+
+Read only: the firmware partitions and persist are read, nothing is written; the scratch check runs in the Android base like the other base programs. Nothing from Meta goes into the repository as a binary.
+
+## Order of work
+
+1. The user chooses A1 or A2 (and approves A).
+2. Read the panther lens configuration from v71 (step 1).
+3. The check program; L1.
+4. The driver change; L2.
+5. L3 with the user.
+6. Display timing; then task 32 (IPD) feeds the IPD stop.
