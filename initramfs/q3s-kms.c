@@ -21,6 +21,11 @@
 //   mode <hz>       The same as show, in the 1920x3664 mode with this refresh rate (120, 90, 80 or 72).
 //   cycle <n>       Turn the panel on and off n times (on for -t seconds, default 2).
 //   backlight <n>   Show the pattern and set the backlight to n (or "ramp": max to 0 and back), then restore it.
+//   splash <file>   The boot logo: show a whole-panel XRGB8888 image (1920x3664, from tools/bootlogo; "-" reads it
+//                   from stdin) and leave it on for the next program. It takes over from the bootloader's splash as
+//                   mesa/patches/0006 does, drops DRM master and keeps the device open (closing it would turn the
+//                   screen off), and exits when another program has replaced its picture, or after -t seconds
+//                   (default 120).
 // Options:
 //   -t secs   How long to hold the picture (default 30; 0 = until Ctrl+C).
 //   -m hz     The refresh rate for show, single, flip, cycle and backlight (default: the panel's preferred mode).
@@ -695,6 +700,102 @@ static int do_off(void)
 	return 0;
 }
 
+// ---- splash ----
+
+// Qualcomm's SDE driver, as Meta ships it, keeps the bootloader's splash setup (timing engine, panel, compression)
+// through the first commit on the CRTC and reports the CRTC and the splash planes as off; a display brought up in that
+// commit stays dark, and a commit that turns the CRTC off changes nothing. So, when the CRTC is on: a commit in its
+// current mode with every plane on it off (this ends the splash state), then the CRTC off. The next commit then goes
+// through the driver's full power-on (prd-30, mesa/patches/0006).
+static int splash_take_over(void)
+{
+	struct drm_mode_crtc c = { .crtc_id = D.crtc };
+	int e = xioctl(D.fd, DRM_IOCTL_MODE_GETCRTC, &c);
+	if (e) { printf("splash: GETCRTC: %s\n", strerror(-e)); return e; }
+	if (!c.mode_valid) { printf("splash: the CRTC is off, no take-over needed\n"); return 0; }
+	struct drm_mode_create_blob b = { .data = U64(&c.mode), .length = sizeof(c.mode) };
+	if ((e = xioctl(D.fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &b))) { printf("splash: CREATEPROPBLOB: %s\n", strerror(-e)); return e; }
+	struct req r;
+	r.n = 0;
+	radd(&r, D.conn, pid(&D.kp, "CRTC_ID", "connector"), D.crtc);
+	radd(&r, D.crtc, pid(&D.cp, "MODE_ID", "crtc"), b.blob_id);
+	radd(&r, D.crtc, pid(&D.cp, "ACTIVE", "crtc"), 1);
+	for (int i = 0; i < D.npl; i++) {
+		struct plane *p = &D.pl[i];
+		if (p->crtc == D.crtc) {
+			radd(&r, p->id, pid(&p->p, "FB_ID", "plane"), 0);
+			radd(&r, p->id, pid(&p->p, "CRTC_ID", "plane"), 0);
+		}
+	}
+	double t0 = now_ms();
+	e = rcommit(D.fd, &r, DRM_MODE_ATOMIC_ALLOW_MODESET, 0);
+	if (e) {
+		printf("splash: take-over commit in %s failed: %s\n", c.mode.name, strerror(-e));
+		explain(D.fd, &r, DRM_MODE_ATOMIC_ALLOW_MODESET);
+	} else {
+		track_off();
+		printf("splash: took over the CRTC in %s (%.0f ms)\n", c.mode.name, now_ms() - t0);
+		r.n = 0;
+		radd(&r, D.crtc, pid(&D.cp, "ACTIVE", "crtc"), 0);
+		t0 = now_ms();
+		if ((e = rcommit(D.fd, &r, DRM_MODE_ATOMIC_ALLOW_MODESET, 0))) printf("splash: CRTC off failed: %s\n", strerror(-e));
+		else printf("splash: CRTC off (%.0f ms)\n", now_ms() - t0);
+	}
+	xioctl(D.fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, &(struct drm_mode_destroy_blob){ b.blob_id });
+	return e;
+}
+
+// The framebuffer that plane id scans out now, or 0.
+static uint32_t plane_fb(uint32_t id)
+{
+	struct drm_mode_get_plane g = { .plane_id = id };
+	return xioctl(D.fd, DRM_IOCTL_MODE_GETPLANE, &g) ? 0 : g.fb_id;
+}
+
+static int cmd_splash(const char *path, int hz, const char *force, double secs)
+{
+	int in = strcmp(path, "-") ? open(path, O_RDONLY | O_CLOEXEC) : 0;
+	if (in < 0) { printf("splash: %s: %s\n", path, strerror(errno)); return 1; }
+	struct fb f = { 0 };
+	int e = fb_create(D.fd, &f, PANEL_W, PANEL_H);
+	if (e) { printf("splash: framebuffer: %s\n", strerror(-e)); return 1; }
+	double t0 = now_ms();
+	for (uint32_t y = 0; y < PANEL_H; y++) {
+		uint8_t *row = (uint8_t *)f.px + (size_t)y * f.pitch;
+		size_t got = 0;
+		while (got < PANEL_W * 4) {
+			ssize_t n = read(in, row + got, PANEL_W * 4 - got);
+			if (n <= 0) { printf("splash: %s ends at row %u\n", path, y); fb_destroy(D.fd, &f); return 1; }
+			got += (size_t)n;
+		}
+	}
+	if (in) close(in);
+	printf("splash: image read in %.0f ms\n", now_ms() - t0);
+
+	t0 = now_ms();
+	splash_take_over();
+	discover(&D, 0);   // the planes' state after the take-over
+	set_mode_blob(hz);
+	struct layout l;
+	if (find_layout(2, force, mode_blob, f.id, &l) < 0 || do_on(&l, f.id)) { fb_destroy(D.fd, &f); return 1; }
+	print_layout(&l);
+	printf("splash: logo on the panel %.0f ms after the start of the take-over\n", now_ms() - t0);
+
+	// Let the next program (SteamVR's compositor) become master; keep the device open meanwhile.
+	if ((e = xioctl(D.fd, DRM_IOCTL_DROP_MASTER, NULL))) printf("splash: DROP_MASTER: %s\n", strerror(-e));
+	panel_on = 0;   // never turn the panel off on the way out
+	double end = secs > 0 ? now_ms() + secs * 1000 : 0;
+	while (!stop) {
+		int ours = 0;
+		for (int i = 0; i < l.n; i++) ours |= plane_fb(l.p[i]->id) == f.id;
+		if (!ours) { printf("splash: another program has taken the panel\n"); break; }
+		if (end && now_ms() > end) { printf("splash: timeout after %.0f s\n", secs); break; }
+		struct timespec ts = { 0, 200 * 1000 * 1000 };
+		nanosleep(&ts, NULL);
+	}
+	return 0;
+}
+
 // Wait for secs seconds (0 = until a signal), then print the kernel warnings logged since kfd was opened.
 static void hold(double secs, int kfd)
 {
@@ -1082,6 +1183,18 @@ int main(int argc, char **argv)
 	if (!strcmp(cmd, "report")) { cmd_report(); return 0; }
 	if (!strcmp(cmd, "props")) { cmd_props(); return 0; }
 	if (!strcmp(cmd, "grab")) { if (!arg) usage(); return cmd_grab(arg, optind + 2 < argc ? atoi(argv[optind + 2]) : 4); }
+	if (!strcmp(cmd, "splash")) {
+		if (!arg) usage();
+		if ((e = xioctl(D.fd, DRM_IOCTL_SET_MASTER, NULL))) { printf("SET_MASTER: %s\n", strerror(-e)); print_holders(); return 1; }
+		struct sigaction sa = { .sa_handler = on_signal };
+		sigaction(SIGINT, &sa, NULL);
+		sigaction(SIGTERM, &sa, NULL);
+		discover(&D, 0);
+		printf("panel: connector %u, crtc %u\n", D.conn, D.crtc);
+		int rc = cmd_splash(arg, hz, force, secs < 0 ? 120 : secs);
+		close(D.fd);
+		return rc;
+	}
 
 	int n_planes = 2;
 	long bl_target = -1;

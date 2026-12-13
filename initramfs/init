@@ -165,6 +165,27 @@ if grep -q "393100085900611" /vendor/build.prop 2>/dev/null; then
   # display stays deferred (tps65132 and mp3314 then fail with -107).
   load_modules /odm_dlkm/lib/modules ""
   mkdevs
+  # The boot logo (task 36, docs/design/prd-36-boot-logo.md): the Steam Frame's logo, pre-distorted for the lenses
+  # by tools/bootlogo, from the moment the display driver is up until SteamVR's compositor takes the panel.
+  # q3s-kms takes over from the bootloader's splash, keeps the device open through the switch to systemd and exits
+  # when another program replaces its picture (120 s at most).
+  if [ -f /bootlogo.xrgb.gz ]; then
+    (
+      i=0
+      while [ ! -e /sys/class/drm/card0/dev ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+      if [ -e /sys/class/drm/card0/dev ]; then
+        mm=$(cat /sys/class/drm/card0/dev)
+        mkdir -p /dev/dri
+        [ -e /dev/dri/card0 ] || mknod /dev/dri/card0 c "${mm%%:*}" "${mm##*:}"
+        log "boot logo: display after $((i / 10)).$((i % 10))s"
+        # The switch to systemd deletes the ramdisk's files, /dev/kmsg with them: keep the kernel log open on fd 3.
+        exec 3> /dev/kmsg
+        gunzip -c /bootlogo.xrgb.gz | /bin/q3s-kms splash - 2>&1 | while read -r line; do echo "q3s-init: boot logo: $line" >&3; done
+      else
+        log "boot logo: no display after 10 s"
+      fi
+    ) &
+  fi
 else
   log "vendor build.prop does not match v71, vendor_dlkm modules not loaded"
 fi

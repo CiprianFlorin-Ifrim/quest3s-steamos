@@ -13,6 +13,8 @@ gcc -O2 -Wall -Wextra -static -o "$ROOT/bin/q3s-nbd" "$HERE/q3s-nbd.c"
 gcc -O2 -Wall -Wextra -static -o "$ROOT/bin/q3s-kms" "$HERE/q3s-kms.c"
 # Optional: AUTHORIZED_KEYS=<public key file> enables SSH as root on the USB link in SteamOS.
 if [ -n "${AUTHORIZED_KEYS:-}" ]; then cp "$AUTHORIZED_KEYS" "$ROOT/etc/q3s-authorized_keys"; fi
+# Optional: BOOTLOGO=<file.xrgb.gz> (tools/bootlogo/build.sh) shows the boot logo (task 36).
+if [ -n "${BOOTLOGO:-}" ]; then cp "$BOOTLOGO" "$ROOT/bootlogo.xrgb.gz"; fi
 chmod 755 "$ROOT/init" "$ROOT/bin/busybox"
 mknod -m 600 "$ROOT/dev/console" c 5 1
 mknod -m 666 "$ROOT/dev/null" c 1 3
