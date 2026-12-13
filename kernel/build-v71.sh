@@ -8,10 +8,23 @@
 #   BASE_CONFIG  the running kernel's config, read from /proc/config.gz on the headset
 #   EXTRA_CONFIG optional config fragment merged on top, such as kernel/steamos-1.config
 #
+# The patches in kernel/patches must be applied to KERNEL_SRC first (git am kernel/patches/*.patch); the
+# script checks each one and stops if one is missing. It does not change KERNEL_SRC itself.
+#
 # It runs inside the image from docker/kernel-build (clang 12, native arm64).
 set -euo pipefail
 
 : "${KERNEL_SRC:?set KERNEL_SRC}" "${OUT_DIR:?set OUT_DIR}" "${BASE_CONFIG:?set BASE_CONFIG}"
+
+PATCH_DIR="$(cd "$(dirname "$0")" && pwd)/patches"
+for patch in "$PATCH_DIR"/*.patch; do
+    [ -e "$patch" ] || continue
+    if ! git -c safe.directory="*" -C "$KERNEL_SRC" apply --reverse --check "$patch" 2>/dev/null; then
+        echo "not applied to KERNEL_SRC: ${patch##*/} (run git am on it first)" >&2
+        exit 1
+    fi
+    echo "patch applied: ${patch##*/}"
+done
 
 # Meta's Makefile sets CC from REAL_CC. LOCALVERSION= (empty) stops a "+" suffix on the release string.
 MAKE_ARGS=(O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 REAL_CC=clang LOCALVERSION=)
