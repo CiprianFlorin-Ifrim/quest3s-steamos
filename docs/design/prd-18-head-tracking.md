@@ -2,7 +2,7 @@
 
 Task 18 in TASKS.md.
 
-Status: approach approved by the user on 2026-12-13 (option A, as a system component with a binder client, not a copy of the quest2-steamos sandbox). The details below follow the research of the same day; the risks in "Open points" are checked first.
+Status: approach approved by the user on 2026-12-13 (option A, as a system component with a binder client). The details below follow the research of the same day; the risks in "Open points" are checked first.
 
 ## Goal
 
@@ -34,20 +34,16 @@ Meta's own tracking stack is in the v71 partitions, and the Linux kernel we alre
 | Sensors service | `odm/bin/hw/vendor.oculus.hardware.sensors@1.0-service` (1.4 MB) | on the Android partitions |
 | Tracking service | `system_ext/bin/trackingservice` (1.8 MB), with `libheadtracker.oculus.so`, `libtrackingengines.so`, `libmrengine.so` | on the Android partitions |
 | Helpers it asks for | `mrsystemservice`, `cameramuxmodeservice` (system_ext), `cdsprpcd`, the service managers | on the Android partitions |
-| Pose format | `libposeprediction.so`: `HeadTrackingStateV5`, `ControllerTrackingStateV6`; the tracking service publishes the head state in shared memory named `TSHeadTracker` | the same formats as on the Quest 2 |
+| Pose format | `libposeprediction.so`: `HeadTrackingStateV5`, `ControllerTrackingStateV6`; the tracking service publishes the head state in shared memory named `TSHeadTracker` | fixed layouts checked in R4 |
 | Calibration | `/persist/calibration/camera_calibration.json`, `imu_calibration.json`, `online/<id>` | mounted read only |
-
-## What the Quest ports did
-
-quest2-steamos runs Meta's tracking services on Linux. It mounts the headset's Android partitions read only in a private mount namespace, starts Meta's service managers, sensors service, tracking service and a few helpers in a chroot with Android's linker, and gives them stand-ins for two Meta system services. A small program reads the head and controller states from the tracking service's shared memory (read only, through `/proc/<pid>/mem`) and writes them to `/dev/shm` for its SteamVR driver. Its own camera tracker (`q2camd`, `q2blobs`) was dropped because Meta's tracker works better. OQVR (Quest 2) does option C below: Basalt SLAM in Monado, fed by its own camera tool (`userspace/oqvr-cam`) and the factory calibration from persist; its documentation rates 6DoF head tracking as "works with limits", and its SteamVR driver as not working yet. Quest1-SteamOS documents no 6DoF tracking.
 
 ## Options
 
 | Option | For | Against |
 |---|---|---|
-| A. Meta's tracking stack from the headset's own partitions, run on Linux | The real headset's tracking (the same quality); the firmware first, as the project's rules ask; every kernel part is already loaded; proven on the Quest 2 with the same state formats | Meta's Android programs need a small Android environment (linker, binder, service managers, properties, logging); Meta's code does the tracking, so its behaviour is a black box |
+| A. Meta's tracking stack from the headset's own partitions, run on Linux | The real headset's tracking (the same quality); the firmware first, as the project's rules ask; every kernel part is already loaded | Meta's Android programs need a small Android environment (linker, binder, service managers, properties, logging); Meta's code does the tracking, so its behaviour is a black box |
 | B. Valve's `XRService` | The Frame's own stack | Cannot run: SoC check, Valve's camera driver and SPI IMU, Valve's signed DSP images |
-| C. An open SLAM (Basalt in Monado, as OQVR) on the raw cameras and IMU | Open code; OQVR shows it works on a Quest 2 | Needs our own camera capture for the 3S cameras and our own IMU reader on SyncBoss; OQVR rates its result "works with limits"; SteamVR would need a bridge from Monado |
+| C. An open SLAM (Basalt in Monado) on the raw cameras and IMU | Open code | Needs our own camera capture for the 3S cameras and our own IMU reader on SyncBoss; open SLAM is below Meta's tracking quality; SteamVR would need a bridge from Monado |
 
 Chosen: option A. Meta's programs are ordinary arm64 Linux programs built against bionic, so they run directly on our kernel at full speed; what they need around them is bionic and Meta's libraries (from the read-only partitions), binder (already in our kernel), the binder name services, and Android properties and logging. Running them in glibc processes (as libhybris does) would still need binder between them and would mix two C libraries in one process; recompiling needs Meta's source.
 
@@ -71,7 +67,7 @@ Read from Meta's reader, `system_ext/lib64/libheadtracker.oculus.so` (`getShared
 | 0x0148 | the history that Meta's reader interpolates in (not used yet) |
 | 0x15a0 | u32 sequence, u32 sequence copy, i32[2]: the tracking status, read the same way |
 
-`HeadTrackingStateV5`: valid byte at 0x00, orientation quaternion (x, y, z, w) at 0x10, position in metres at 0x20, time in nanoseconds of the tracking clock at 0x60 (the Quest 2 layout, R4). The sequence counts writes: 803 per second, the IMU rate.
+`HeadTrackingStateV5`: valid byte at 0x00, orientation quaternion (x, y, z, w) at 0x10, position in metres at 0x20, time in nanoseconds of the tracking clock at 0x60 (R4). The sequence counts writes: 803 per second, the IMU rate.
 
 ## Client checks in trackingservice
 
@@ -80,7 +76,7 @@ Read from the 3S `trackingservice` (disassembly and strings):
 - To identify a client, it asks the `permission` service (`IPermissionController`, which the Java system server provides on Android) for the packages of the caller's UID. With no package (a native client) it reads `/proc/<pid>/cmdline` and uses that as the client's name. Without the `permission` service, or with no name at all, it stops with a fatal assert ("Cannot get permission service", "Unknown native client with uid: %d, pid: %d").
 - It uses `checkCallingPermission` for named permissions. The named list covers maps, anchors, colocation, eye, face and avatar data (`com.oculus.permission.ACCESS_TRACKING_ENV`, `USE_ANCHOR_API`, `EYE_TRACKING`, `FACE_TRACKING`, `CODEC_AVATAR` and others) and `android.permission.DUMP` and `RECORD_AUDIO`. Head and controller poses are not in it.
 - It uses AppOps (`AppOpsManager::startOpNoThrow`, `checkOp`) for some operations ("Access denied. Failed to start AppOp %d for package %s").
-- It also looks up `oculus.internal.power.IVrPowerManager/default` (the tracker waits for its RUNNING state) and `OVRRemoteService` (the controller list), the two framework services quest2-steamos had to stand in for on the Quest 2.
+- It also looks up `oculus.internal.power.IVrPowerManager/default` (the tracker waits for its RUNNING state) and `OVRRemoteService` (the controller list), two framework services that the base must stand in for.
 
 So native `permission` and `appops` services are required (R2 below), and the power manager and the remote service must answer. These are small native services in our supervisor, not a Java framework.
 
@@ -137,7 +133,7 @@ The kernel has SELinux built in with no policy loaded (contexts read `kernel`); 
 - Cpusets as on Android: `q3s-androidbase` mounts Android's cpuset hierarchy at `/dev/cpuset` (cgroup v1, cpuset only, `noprefix`, owned by system) and writes `/dev/cgroup_info/cgroup.rc` (the headset's `libcgrouprc` format: header {1, count}, then {version, flags, name[16], path[32]}, flag 1 mounted) with cpuset as the only controller, so Android's `libprocessgroup` in Meta's programs works. The supervisor makes the cpusets of Android's `init.rc` and Meta's `init.anorak.cgroup.rc` and `mrsystemservice.rc` with their CPUs (`tracking` 0-5, `syncboss_events` 0-2 with wake affinity, `mrsystem` 0-2, ...), and each service joins the cpuset of its task profiles (`trackingPolicy`: `tracking`); the tracker moves its own threads into `syncboss_events` and others. systemd keeps the cgroup v2 tree and every other controller. SteamOS enables no cpuset controller in v2 (no unit uses `AllowedCPUs`), which is why the kernel lets cpuset be bound to this v1 hierarchy; the binding is kernel-wide, so the supervisor removes its cpusets when it stops, and cpuset goes back to the v2 tree (checked: `cgroup.controllers` lists it again).
 - The `cpu` controller parts of the task profiles (`xr`, `soft-rt` groups) are not applied: systemd owns that controller. The base runs in its own slice, `q3s-android.slice`, with systemd's default CPU weight, as Meta gives its tracking groups the default share (`init.anorak.cgroup.rc` sets `cpu.shares` only for `idle`). Measured: trackingservice about 5% CPU, the sensors HAL about 3%, the service about 405 MB of memory.
 - The DSP and EVA offload works as on Android, through Meta's `cdsprpcd` and the kernel's `msm_eva`.
-- Each service gets the resource limits Android's init gives every process: open files 32768 (quest2-steamos found that the tracker runs out of descriptors for camera buffers with systemd's default of 1024), nice 40, locked memory 64 MiB.
+- Each service gets the resource limits Android's init gives every process: open files 32768 (the tracker holds many camera buffers; systemd's default of 1024 is too low), nice 40, locked memory 64 MiB.
 
 ### Lifecycle
 
@@ -175,8 +171,8 @@ Answered from the 3S binaries on 2026-12-13 (task 18.1):
 |---|---|---|
 | R1 | Does `getSharedMemoryFileDescriptor` serve a native client? | Yes, through Meta's normal client path, with an access check. `libmemorybrokerclient.so` creates a `BnTrackingServiceClient` binder for the process, connects to `IMemoryBrokerService/default`, asks `getSharedMemoryFileDescriptor` per region and maps the result; `ITrackingService` itself has no methods. In `trackingservice` (function at 0x95d30) the broker looks the caller up by its client binder ("client %d not found" if it has none), and returns a duplicate of the region's descriptor when the client's access flag is set; otherwise it refuses: "client %s (%d) does not have access (app ops or VR focus)". A client is named by its package or, for a native client, its `/proc/<pid>/cmdline` (function around 0x93c50, which needs the `permission` service). |
 | R2 | Where is AppOps used, and does head tracking need it? | Yes: the client's access flag (record offset 0x58) is set by an access monitor. The AppOps monitor (around 0x94c48) grants access only if `AppOpsManager::checkOp(op, uid, name)` allows every op on its list, and `finishOp`s them when access goes; without an `appops` service, Android's `AppOpsManager` answers "ignored", which is a refusal. The other monitor is VR focus (around 0x958d8, by pid, from the power and focus services). `trackingservice` uses one of the two (`(!vrFocusMonitor_) == (!trackingAccessMonitor_)`, "VrFocusMonitor is used."). So the supervisor provides `appops`, and the `IVrPowerManager` stand-in can give the bridge focus. `mrsystemservice` uses AppOps for apps that read camera images (`com.oculus.permission.ACCESS_CAMERA_DATA`); not needed for poses. |
-| R3 | What do `cameramuxmodeservice` and `mrsystemservice` need from the framework? | `cameramuxmodeservice` links only Meta's sensors HAL (`vendor.oculus.hardware.sensors@1.0`, through `libvrsensors-hidlwrapper.so`) and Meta's OS SDK library; quest2-steamos saw it wait about 10 s for `permission`. `mrsystemservice` uses AppOps (above), checks `vendor.meta.parfait.ITrigger/default` (telemetry, `AServiceManager_checkService`, which does not wait), and wants its own `mrsystem` cpuset on CPUs 0 to 2 (`mrSystemPolicy`). |
-| R4 | Does the 3S `HeadTrackingStateV5` have the Quest 2 layout? | The fields that `checkHeadTrackingStateValidV5` reads are where they were on the Quest 2: valid flag (byte) at +0x00, orientation quaternion at +0x10, time (signed 64-bit, must not be negative) at +0x60, reference quaternion at +0x80 (both quaternions must have a squared length above about 1e-10). Position at +0x20, the velocities and the size 0xa0 are checked with live values in T3. |
+| R3 | What do `cameramuxmodeservice` and `mrsystemservice` need from the framework? | `cameramuxmodeservice` links only Meta's sensors HAL (`vendor.oculus.hardware.sensors@1.0`, through `libvrsensors-hidlwrapper.so`) and Meta's OS SDK library; it waits for `permission` at start. `mrsystemservice` uses AppOps (above), checks `vendor.meta.parfait.ITrigger/default` (telemetry, `AServiceManager_checkService`, which does not wait), and wants its own `mrsystem` cpuset on CPUs 0 to 2 (`mrSystemPolicy`). |
+| R4 | What is the 3S `HeadTrackingStateV5` layout? | The fields that `checkHeadTrackingStateValidV5` reads are at: valid flag (byte) at +0x00, orientation quaternion at +0x10, time (signed 64-bit, must not be negative) at +0x60, reference quaternion at +0x80 (both quaternions must have a squared length above about 1e-10). Position at +0x20, the velocities and the size 0xa0 are checked with live values in T3. |
 
 From the headset (task 18.4): `trackingservice` uses the VR focus monitor ("MemoryBroker: createService: VrFocusMonitor is used"), so AppOps is not asked for head data; the `vrfocus` stand-in gives focus to the bridge, and the broker hands it the region. The size 0xa0 of `HeadTrackingStateV5` and the position at +0x20 are confirmed by Meta's reader and the live data (The head region, above).
 

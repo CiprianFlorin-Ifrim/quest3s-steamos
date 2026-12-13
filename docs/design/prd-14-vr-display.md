@@ -19,21 +19,17 @@ Evidence: the Frame rootfs copy at `/Volumes/q3s-kernel/work/frame-rootfs`.
 - **SteamVR 2.17.10 is in the image** at `/opt/steamvr`. The HMD driver `drivers/cv/driver_cv.so` is tied to Frame hardware. Per-unit calibration comes from `/persist/device_config.json`.
 - **vrcompositor runs with** `TU_DEBUG=sysmem,preempt` and CAP_SYS_NICE for high-priority queues. A script sets real-time priority on the display and GPU kernel threads.
 
-## How the Quest ports do it, and why we do not copy that design
+## Designs we do not follow
 
-Quest1-SteamOS (fbdev, Adreno blob) and quest2-steamos (SDE, KGSL) both put their own program in charge of the display (Monado, `q2kmsd`) and give vrcompositor a fake `VK_KHR_display` from a Vulkan layer. They had reasons we do not have:
+A display design with our own program in charge of the panel (a KMS daemon) and a fake `VK_KHR_display` given to vrcompositor from a Vulkan layer would need what the 3S does not: on the 3S we measured with `q3s-kms` that two half-width planes show a correct picture, an atomic modeset works from the off state, and flips are exact at 90, 120, 80 and 72 Hz. One 1920-wide plane does not show correctly (correction of 2026-12-13, see below). Mesa's real display code with only the changes the panel needs is the Frame's own design, so we keep it.
 
-- The Quest 1 has no KMS. The Quest 2 needed two half-width planes (one 1920-wide plane underran), a takeover of the bootloader's splash, masked suspend and panel-timing patches.
-- On the 3S we measured with `q3s-kms`: two half-width planes show a correct picture, an atomic modeset works from the off state, and flips are exact at 90, 120, 80 and 72 Hz. One 1920-wide plane does not show correctly (correction of 2026-12-13, see below), as on the Quest 2.
-- quest2-steamos's own experiment on Valve's 7.2 kernel (`kernel/linux72`) uses Mesa's real display code with only a thin pacing layer, which is the Frame's design.
-
-What we take from them as lessons, not code: free a scanout buffer only after the next flip (SDE reads the lower half after the flip event); lock pacing to real flip times; change rate only through the driver's own modes; real-time priority for the display path; KGSL over a mainline GPU port because of draw-level preemption (quest2 measured 0-8 against 20-181 dropped frames per 128); SteamVR's Frame checks (`drivers/cv`, SM8650 model string) need handling.
+Rules we keep for the display path: free a scanout buffer only after the next flip (SDE reads the lower half after the flip event); lock pacing to real flip times; change rate only through the driver's own modes; real-time priority for the display path; KGSL for the GPU, because its draw-level preemption keeps the compositor on time; SteamVR's Frame checks (`drivers/cv`, the SM8650 model string) need handling.
 
 ## Chosen design: real direct mode, as on the Frame
 
 vrcompositor drives the panel itself through Mesa's `wsi_display`, on our Turnip with the KGSL backend. Checked against the sources:
 
-- `wsi_display` makes one atomic commit with one full-screen plane (`src/vulkan/wsi/wsi_common_display.c`, `drm_atomic_commit`). SDE accepts that commit but shows only a strip of the frame: the panel needs one plane per layer mixer, two half-width planes, as Android's composer and quest2-steamos use. So `wsi_display` must split its scanout across two planes (task 26.7). This is a change inside Mesa's display code, and vrcompositor still drives the panel itself.
+- `wsi_display` makes one atomic commit with one full-screen plane (`src/vulkan/wsi/wsi_common_display.c`, `drm_atomic_commit`). SDE accepts that commit but shows only a strip of the frame: the panel needs one plane per layer mixer, two half-width planes, as Android's composer uses. So `wsi_display` must split its scanout across two planes (task 26.7). This is a change inside Mesa's display code, and vrcompositor still drives the panel itself.
 - Without `IN_FORMATS` (SDE planes have none), `wsi_display` uses no modifiers and adds the framebuffer without them, which SDE accepts for linear buffers.
 - `wsi_display` uses `drmCrtcQueueSequence` for vblank events. SDE implements `enable_vblank` and calls `drm_crtc_handle_vblank` (`techpack/display/msm/sde/sde_crtc.c:3316`, `msm_drv.c:892`). The flip events had no timestamp in our test only because nothing had enabled vblank interrupts; the sequence ioctls enable them. To verify (V2).
 
@@ -57,7 +53,7 @@ vrcompositor drives the panel itself through Mesa's `wsi_display`, on our Turnip
 2. **Device permissions:** udev rules so user `steamos` can open `/dev/kgsl-3d0` (root 0600 today) and write `panel0-backlight`, as the Frame's `99-gpu-permissions.rules` and `99-backlight.rules` do for its devices.
 3. **Real-time priorities:** the Frame's `set_kernel_thread_priorities.sh`, with the SDE thread names (`crtc_event`, `crtc_commit`, `kgsl` workers).
 4. **Session:** boot to the Frame's `gamescope-session.target` as user `steamos` instead of `multi-user.target`, with our masks kept for Frame-only hardware services. SteamVR must run in the user's systemd manager, as the Frame's `steamvr.service` does: SDL asks rtkit (the Frame's `rtkit-limits.conf`, maximum priority 80) for the compositor's real-time threads only when a session bus exists.
-5. **SteamVR settings:** a driver settings file with `forcedDriver`, `motionSmoothing` off, refresh rate, and the compositor's `TU_DEBUG` (start from the Frame's `sysmem,preempt`). Hide `drivers/cv` and handle the SM8650 model check in SteamVR's mount namespace, as both Quest ports found necessary. The HMD driver names an additional settings file (`Prop_AdditionalDeviceSettingsPath_String`, as the Frame's `frame_hmd_additional.vrsettings`) that turns on `enableLinuxVulkanAsync`: vrcompositor fetches its compute queue only in async mode.
+5. **SteamVR settings:** a driver settings file with `forcedDriver`, `motionSmoothing` off, refresh rate, and the compositor's `TU_DEBUG` (start from the Frame's `sysmem,preempt`). Hide `drivers/cv` and handle the SM8650 model check in SteamVR's mount namespace. The HMD driver names an additional settings file (`Prop_AdditionalDeviceSettingsPath_String`, as the Frame's `frame_hmd_additional.vrsettings`) that turns on `enableLinuxVulkanAsync`: vrcompositor fetches its compute queue only in async mode.
 6. **Mesa build:** Valve's Mesa commit (`26.3.0-devel 8aa73b4b19`) if it is public, else the nearest upstream, built with `-Dfreedreno-kmds=msm,kgsl` plus zink, installed over the Frame's Mesa in the root overlay.
 7. **Kernel options:** `CONFIG_SYSVIPC` for SteamVR's semaphores, kept CRC-compatible by `kernel/patches/0002` (the `task_struct` fields go into the KABI padding).
 

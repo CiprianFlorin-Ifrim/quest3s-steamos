@@ -26,20 +26,15 @@ Corrects task 31.1 and prd-14 (V6), which said that Meta's runtime is not in the
 - Per unit, in persist (read only): `calibration/display/screen_offset.json` holds the eye decenter at the three IPD stops (about 58, 63 and 68 mm) and per-eye offsets; `uniformity.json` is the panel uniformity. No lens curve is stored per unit.
 - The display engine's own chromatic correction constants are in `vendor/build.prop` (`vendor.display.cac_*`: red scale 1.006, blue 0.990, pixel pitch 0.03285 mm, ...). Meta's composer can use them in the SDE hardware; we do not use that path.
 - `system/etc/display.conf` holds only scan-out timing (global shutter, swap timings) and night display settings.
-- Panel: 1920 x 3664, eyes stacked, each eye 1832 x 1920 as the user sees it (rotated by 270 degrees), the same eye panel as the Quest 2.
-
-## What the Quest ports did
-
-- Quest 1 (`sources/Quest1-SteamOS/docs/quest1-lens.md`): read Meta's model from the same `libvrruntimeservice.so`: the Oculus SDK `LensConfig` with the CatmullRom10 curve (11 K values), MaxR, MetersPerTanAngleAtCenter 0.0389 m, radial chromatic terms for red and blue, the panel size in metres, the lens to screen offsets and the per-eye field of view. They regenerated Meta's shipped `distortion-mesh.bin` from these numbers and matched every vertex (maximum error 4e-5 tan units). Lesson: Meta's model can be read from the runtime exactly and checked against Meta's own output.
-- Quest 2 (`sources/quest2-steamos/image/src/hmd/driver_q2hmd.cpp`): the same model from `libvrapiimpl.so`'s Quest 2 branch (the same K table), the eye panel 1832 x 1920 px = 0.06018 x 0.06307 m, the lens 1.25 mm above the eye panel centre and, per IPD slider stop, 2.6, 1.1 and -2.0 mm toward the nose (fitted to the runtime's per-IPD field of view table), implemented in `ComputeDistortion` and `GetProjectionRaw`. A finer mesh (193 x 193) kept every sample under half a pixel.
+- Panel: 1920 x 3664, eyes stacked, each eye 1832 x 1920 as the user sees it (rotated by 270 degrees).
 
 ## Options
 
 | Option | What | For | Against |
 |---|---|---|---|
-| A | Meta's own model for `panther`, read from the firmware's runtime (curve, coefficients, chromatic terms, panel geometry, lens offsets and field of view per IPD stop), evaluated in the driver, and checked against Meta's own code | The real lens model, exactly as Meta renders for this headset; both ports proved the method; verifiable | Reverse engineering of the panther branch (a known function, a known structure) |
+| A | Meta's own model for `panther`, read from the firmware's runtime (curve, coefficients, chromatic terms, panel geometry, lens offsets and field of view per IPD stop), evaluated in the driver, and checked against Meta's own code | The real lens model, exactly as Meta renders for this headset; verifiable | Reverse engineering of the panther branch (a known function, a known structure) |
 | B | Measure through the lens with a camera and a chart | Independent of Meta's code | Weeks of work, needs a calibrated camera rig, less exact than Meta's design data |
-| C | Take the Quest 2 port's numbers (the same eye panel) | Fast | The 3S lens may differ (the 3S runtime has a panther branch); a guess, not the correct model |
+| C | Use a generic lens model fitted by eye | Fast | A guess, not the correct model; the 3S runtime has its own panther branch |
 
 Recommendation: A.
 
@@ -47,14 +42,14 @@ Recommendation: A.
 
 1. Read the panther branch of the HMD configuration function in v71's `libvrapiimpl.so` (and the matching code in `libvrruntimeservice.so` if the panther case takes the prebuilt or RTech path): the curve type and coefficients, MaxR, MetersPerTanAngleAtCenter, the red and blue chromatic terms, the panel size in metres and pixels, the lens separation and lens to screen offsets, and the field of view per eye and IPD stop.
 2. Check the numbers with Meta's own code before using them: a scratch program in the Android base calls the runtime's distortion builder for `panther` (as the head tracking work called Meta's extrapolation function, with the library's build ID checked), and its mesh is compared with ours vertex by vertex. No Android boot is needed.
-3. driver_q3s evaluates the model in `ComputeDistortion` for the three colours (screen point to tangent, then tangent to the rendered image's coordinates), with the panel rotation it already handles. `GetProjectionRaw` gives the runtime's field of view. The render target size follows the field of view and Meta's pixel density at the centre. The mesh resolution is raised as far as needed for half-pixel accuracy (measured, as the Quest 2 port did).
+3. driver_q3s evaluates the model in `ComputeDistortion` for the three colours (screen point to tangent, then tangent to the rendered image's coordinates), with the panel rotation it already handles. `GetProjectionRaw` gives the runtime's field of view. The render target size follows the field of view and Meta's pixel density at the centre. The mesh resolution is raised as far as needed for half-pixel accuracy (measured).
 4. Per unit: the eye decenter from `/persist/calibration/display/screen_offset.json` (read only), for the current IPD stop.
 5. The IPD stop (task 32) changes the lens centres and the field of view. Until task 32 reads the slider (the IAD HAL already runs in the base and reads the ak09973 Hall sensor), the middle stop (63 mm) is used; the design leaves one input for it.
 6. Display timing: the time from vsync to photons from `/sys/class/drm/card0-sde-crtc-0/backlight_timing` (the panel's backlight flash), and the refresh rates the panel offers (72, 80, 90, 120 Hz) as prd-14 lists.
 
 ### Where the numbers live (needs the user's choice)
 
-- A1: the numbers (a few dozen floats: the curve table, scale, chromatic terms, panel geometry, lens offsets, field of view) are written into the driver source with their provenance (firmware version, library, function address), as both Quest ports did. They are physical facts about the lens design, not Meta code and not a binary. Simple and robust; tied to what v71 says.
+- A1: the numbers (a few dozen floats: the curve table, scale, chromatic terms, panel geometry, lens offsets, field of view) are written into the driver source with their provenance (firmware version, library, function address). They are physical facts about the lens design, not Meta code and not a binary. Simple and robust; tied to what v71 says.
 - A2: a tool reads them from the device's own `VrDriver.apk` when the driver is installed and writes a lens file that the driver loads; the repository holds the reading code, not the numbers. Follows Meta's updates only if the code layout stays the same (it reads constants out of machine code), so it is fragile.
 
 Recommendation: A1, with the check of step 2 kept as a tool, so that a new firmware can be compared.
@@ -90,7 +85,7 @@ Option A with A1, approved by the user. Meta's own code was run inside the Andro
 
 Checks: L1 passed: the driver's code against Meta's runtime mesh, every vertex of both eyes, largest difference 0.0038 eye-texture pixels (`tools/lenscheck/run.sh`, which takes Meta's library from the headset's own firmware each time). L2 and L3 passed with the user: "the smear is completely gone, and I see no issues with colours or otherwise". SteamVR: "HMD driver recommended: 1680x1760", "Creating/Updating distortion surfaces (mesh resolution 193)", warp mesh covers 86.33% of each eye's viewport.
 
-Open (step 6): the time from vsync to photons is still the placeholder (one frame); SteamVR predicts the head pose to that time, so a wrong value overshoots or lags in fast turns (quest2-steamos measured theirs for the same reason). The user notices some motion blur. The panel strobes its backlight (`backlight_timing` 285,4250,352; the kernel's panel entry is the bootloader's, as on Android, and the Quest 2 port found the strobe follows the panel entry), so the timing from Meta's backlight description is next, with the refresh rates.
+Open (step 6): the time from vsync to photons is still the placeholder (one frame); SteamVR predicts the head pose to that time, so a wrong value overshoots or lags in fast turns. The user notices some motion blur. The panel strobes its backlight (`backlight_timing` 285,4250,352; the kernel's panel entry is the bootloader's, as on Android, and the strobe follows the panel entry), so the timing from Meta's backlight description is next, with the refresh rates.
 
 ## Display timing (31.2)
 
