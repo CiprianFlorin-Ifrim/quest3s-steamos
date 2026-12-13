@@ -1,5 +1,7 @@
 # VR display design
 
+Task 14 in TASKS.md, built in items 25 to 31.
+
 Status: approved 2026-12-13. Corrected 2026-12-13: one 1920-wide plane does not show correctly on this panel; `wsi_display` needs a two-plane split (task 26.7).
 
 ## Goal
