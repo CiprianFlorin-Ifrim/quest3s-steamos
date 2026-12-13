@@ -5,7 +5,8 @@
 // Layout, as on Android (system as root):
 //   /                 system_<slot>, ext4, read only
 //   /vendor /odm /product /system_ext /vendor_dlkm /odm_dlkm   their partitions, read only
-//   /apex/<name>      the payload of system/apex/<name>.apex, through a read-only loop device; apex-info-list.xml
+//   /apex/<name>      the payload of system/apex/<name>.apex (runtime, i18n, tzdata, os.statsd, vndk), through a
+//                     read-only loop device; apex-info-list.xml
 //   /dev              a new tmpfs with only the device nodes the services need (ueventd's modes), and a private
 //                     binderfs (its own binder contexts, nodes 0666 as ueventd makes them)
 //   /data /vision /linkerconfig /mnt /metadata   new tmpfs folders (nothing is kept)
@@ -507,6 +508,7 @@ int main(int argc, char **argv)
 	mount_apex("com.android.runtime", NULL);
 	mount_apex("com.android.i18n", NULL);
 	mount_apex("com.android.tzdata", NULL);
+	mount_apex("com.android.os.statsd", NULL);   // libstatssocket (trackingservice's stats reporting)
 	char vndk[64];
 	FILE *bp = fopen(at("/vendor/build.prop"), "r");
 	vndk[0] = 0;
