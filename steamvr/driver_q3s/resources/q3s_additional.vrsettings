@@ -1,6 +1,8 @@
 {
 	"steamvr": {
 		"enableLinuxVulkanAsync": true,
-		"useFacetRenderer": true
+		"useFacetRenderer": true,
+		"motionSmoothing": false,
+		"preferredRefreshRate": 90
 	}
 }
