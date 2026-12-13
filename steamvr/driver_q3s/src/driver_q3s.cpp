@@ -2,9 +2,14 @@
 //
 // It describes the panel to SteamVR so that vrcompositor drives it in direct mode through Vulkan
 // (VK_KHR_display on Mesa's display code, Turnip on KGSL): one 1920x3664 display, both eyes stacked,
-// each eye's image rotated by 270 degrees on the panel. The pose is fixed (head 1.6 m above the floor,
-// looking ahead) until tracking exists (tasks 17 and 18). The lens model is a placeholder: no distortion,
+// each eye's image rotated by 270 degrees on the panel. The lens model is a placeholder: no distortion,
 // a 90 degree field of view per eye (task 31).
+//
+// Head pose: Meta's tracker (trackingservice, in the Android base) writes the head state into a shared memory
+// region; q3s-trackbridge hands its file descriptor over the abstract socket @q3s-trackbridge, and a pose thread
+// here maps it read only and reports each new state, with its velocities and accelerations and its age, so that
+// SteamVR predicts from it (include/q3s_headregion.h). Before the first state the pose is fixed (head 1.6 m above
+// the floor, looking ahead); when states stop, the last pose stays, marked out of range, until the bridge is back.
 //
 // vrcompositor 2.17.10 selects its direct-mode display by the size from GetWindowBounds (or a display named
 // "Valve Corporation"), so the window bounds must be the panel's mode size.
@@ -12,10 +17,23 @@
 // The OpenVR driver interface is C++ only.
 #include <openvr_driver.h>
 
+#include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdarg>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <thread>
+
+#include <poll.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "q3s_headregion.h"
 
 using namespace vr;
 
@@ -29,6 +47,10 @@ constexpr uint32_t kEyePanelHeight = kPanelHeight / 2;
 constexpr uint32_t kEyeImageWidth = kEyePanelHeight;   // 1832, as seen by the user
 constexpr uint32_t kEyeImageHeight = kPanelWidth;      // 1920
 constexpr float kRefreshHz = 90.0f;
+// Meta's tracking origin is where tracking started. Until the floor comes from Meta's map (later task), driver
+// space is raised by this height, so that a headset started on the head is at about standing height.
+constexpr double kOriginHeight = 1.6;
+constexpr double kStaleSeconds = 0.25;   // no new state for this long: tracking is reported out of range
 
 void Log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
@@ -124,11 +146,18 @@ public:
 			VRDriverInput()->UpdateBooleanComponent(proximity_, true, 0.0);
 		else
 			Log("q3s: could not create the /proximity input\n");
+		VRProperties()->SetBoolProperty(c, Prop_WillDriftInYaw_Bool, false);
 		Log("q3s: HMD activated as device %u, display %ux%u at %.0f Hz\n", id_, kPanelWidth, kPanelHeight, kRefreshHz);
+		running_ = true;
+		thread_ = std::thread([this] { TrackingThread(); });
 		return VRInitError_None;
 	}
 
-	void Deactivate() override { id_ = k_unTrackedDeviceIndexInvalid; }
+	void Deactivate() override
+	{
+		StopTracking();
+		id_ = k_unTrackedDeviceIndexInvalid;
+	}
 	void EnterStandby() override {}
 
 	void *GetComponent(const char *name_and_version) override
@@ -144,6 +173,7 @@ public:
 			response[0] = 0;
 	}
 
+	// The fixed pose before the first tracked state.
 	DriverPose_t GetPose() override
 	{
 		DriverPose_t p = {};
@@ -157,15 +187,197 @@ public:
 		return p;
 	}
 
+	// Called on each vrserver frame: only the fixed pose, until the tracking thread has a state.
 	void UpdatePose()
 	{
-		if (id_ != k_unTrackedDeviceIndexInvalid) {
+		if (id_ != k_unTrackedDeviceIndexInvalid && !tracked_.load(std::memory_order_relaxed)) {
 			DriverPose_t p = GetPose();
 			VRServerDriverHost()->TrackedDevicePoseUpdated(id_, p, sizeof(p));
 		}
 	}
 
 private:
+	void StopTracking()
+	{
+		running_ = false;
+		if (thread_.joinable())
+			thread_.join();
+	}
+
+	static double Now(clockid_t clock)
+	{
+		timespec t;
+		clock_gettime(clock, &t);
+		return t.tv_sec + t.tv_nsec * 1e-9;
+	}
+
+	// Connect to the bridge and receive the region; returns the socket, or -1. Fills map, data and msg.
+	static int Connect(const uint8_t **map, const uint8_t **data, q3s_region_msg *msg)
+	{
+		int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+		if (s < 0)
+			return -1;
+		sockaddr_un a = {};
+		a.sun_family = AF_UNIX;
+		memcpy(a.sun_path + 1, Q3S_REGION_SOCKET, strlen(Q3S_REGION_SOCKET));
+		socklen_t alen = (socklen_t)(offsetof(sockaddr_un, sun_path) + 1 + strlen(Q3S_REGION_SOCKET));
+		ucred cr = {};
+		socklen_t cl = sizeof(cr);
+		if (connect(s, (sockaddr *)&a, alen) < 0 || getsockopt(s, SOL_SOCKET, SO_PEERCRED, &cr, &cl) < 0 || (cr.uid != 0 && cr.uid != 1000)) {
+			close(s);
+			return -1;
+		}
+		iovec iov = { msg, sizeof(*msg) };
+		union { char buf[CMSG_SPACE(sizeof(int))]; cmsghdr align; } u;
+		msghdr m = {};
+		m.msg_iov = &iov;
+		m.msg_iovlen = 1;
+		m.msg_control = u.buf;
+		m.msg_controllen = sizeof(u.buf);
+		pollfd pf = { s, POLLIN, 0 };
+		ssize_t n = poll(&pf, 1, 2000) == 1 ? recvmsg(s, &m, MSG_CMSG_CLOEXEC) : -1;
+		cmsghdr *c = n == (ssize_t)sizeof(*msg) ? CMSG_FIRSTHDR(&m) : nullptr;
+		int fd = -1;
+		if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS)
+			memcpy(&fd, CMSG_DATA(c), sizeof(int));
+		bool ok = fd >= 0 && msg->magic == Q3S_REGION_MAGIC && msg->version == Q3S_REGION_VERSION && msg->type == 7 &&
+		          msg->data_size == Q3S_HEAD_DATA_SIZE && (uint64_t)msg->data_offset + msg->data_size <= msg->map_size &&
+		          (msg->clock_id == CLOCK_MONOTONIC || msg->clock_id == CLOCK_BOOTTIME);
+		void *p = ok ? mmap(nullptr, msg->map_size, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+		if (fd >= 0)
+			close(fd);   // the mapping keeps the region
+		if (p == MAP_FAILED) {
+			Log("q3s: the bridge's head region was not usable (%s)\n", ok ? strerror(errno) : "bad message");
+			close(s);
+			return -1;
+		}
+		*map = (const uint8_t *)p;
+		*data = *map + msg->data_offset;
+		return s;
+	}
+
+	// v rotated by the quaternion (x, y, z, w): q v q*.
+	static void Rotate(const float q[4], const float v[3], double out[3])
+	{
+		const double x = q[0], y = q[1], z = q[2], w = q[3];
+		const double tx = 2 * (y * v[2] - z * v[1]), ty = 2 * (z * v[0] - x * v[2]), tz = 2 * (x * v[1] - y * v[0]);
+		out[0] = v[0] + w * tx + (y * tz - z * ty);
+		out[1] = v[1] + w * ty + (z * tx - x * tz);
+		out[2] = v[2] + w * tz + (x * ty - y * tx);
+	}
+
+	DriverPose_t TrackedPose(const uint8_t *st, double age, bool fresh)
+	{
+		float q[4], pos[3], w[3], v[3], aw[3], a[3];
+		memcpy(q, st + Q3S_HTS_ORIENTATION, sizeof(q));
+		memcpy(pos, st + Q3S_HTS_POSITION, sizeof(pos));
+		memcpy(w, st + Q3S_HTS_ANGULAR_VELOCITY, sizeof(w));
+		memcpy(v, st + Q3S_HTS_LINEAR_VELOCITY, sizeof(v));
+		memcpy(aw, st + Q3S_HTS_ANGULAR_ACCELERATION, sizeof(aw));
+		memcpy(a, st + Q3S_HTS_LINEAR_ACCELERATION, sizeof(a));
+		DriverPose_t p = {};
+		p.poseIsValid = true;
+		p.deviceIsConnected = true;
+		p.result = fresh ? TrackingResult_Running_OK : TrackingResult_Running_OutOfRange;
+		p.qWorldFromDriverRotation.w = 1.0;
+		p.vecWorldFromDriverTranslation[1] = kOriginHeight;
+		p.qDriverFromHeadRotation.w = 1.0;
+		p.qRotation.w = q[3];
+		p.qRotation.x = q[0];
+		p.qRotation.y = q[1];
+		p.qRotation.z = q[2];
+		for (int i = 0; i < 3; i++) {
+			p.vecPosition[i] = pos[i];
+			p.vecVelocity[i] = fresh ? v[i] : 0.0;
+			p.vecAcceleration[i] = fresh ? a[i] : 0.0;
+		}
+		// Meta's angular rates are in the head frame; OpenVR wants them in driver space.
+		if (fresh) {
+			Rotate(q, w, p.vecAngularVelocity);
+			Rotate(q, aw, p.vecAngularAcceleration);
+		}
+		p.poseTimeOffset = -age;
+		return p;
+	}
+
+	void TrackingThread()
+	{
+		const uint8_t *map = nullptr, *data = nullptr;
+		q3s_region_msg msg = {};
+		int sock = -1;
+		uint32_t last_seq = 0;
+		double last_new = 0;
+		uint8_t st[Q3S_HTS_SIZE] = {}, last[Q3S_HTS_SIZE] = {};
+		bool have_last = false, stale_reported = false;
+		timespec next;
+		clock_gettime(CLOCK_MONOTONIC, &next);
+		while (running_) {
+			if (sock < 0) {
+				sock = Connect(&map, &data, &msg);
+				if (sock < 0) {
+					for (int i = 0; i < 10 && running_; i++)
+						usleep(100 * 1000);
+					continue;
+				}
+				Log("q3s: head region from the bridge: %u bytes, data at %u, clock %d\n", msg.map_size, msg.data_offset, msg.clock_id);
+				last_seq = 0;
+				last_new = Now(CLOCK_MONOTONIC);
+			}
+			// The bridge never writes after the first message: input or a hang-up means it is gone.
+			pollfd pf = { sock, POLLIN, 0 };
+			if (poll(&pf, 1, 0) == 1) {
+				Log("q3s: the bridge closed its connection; head region released\n");
+				munmap((void *)map, msg.map_size);
+				close(sock);
+				sock = -1;
+				if (have_last && !stale_reported) {
+					DriverPose_t p = TrackedPose(last, Now(CLOCK_MONOTONIC) - last_new, false);
+					if (id_ != k_unTrackedDeviceIndexInvalid)
+						VRServerDriverHost()->TrackedDevicePoseUpdated(id_, p, sizeof(p));
+					stale_reported = true;
+				}
+				continue;
+			}
+			uint32_t seq = q3s_read_latest(data, Q3S_HEAD_STATE_OFFSET, Q3S_HTS_SIZE, st);
+			double now = Now(CLOCK_MONOTONIC);
+			if (seq != last_seq && st[Q3S_HTS_VALID]) {
+				int64_t t;
+				memcpy(&t, st + Q3S_HTS_TIME, sizeof(t));
+				double age = Now(msg.clock_id) - t * 1e-9;
+				DriverPose_t p = TrackedPose(st, age < 0 ? 0 : age, true);
+				if (id_ != k_unTrackedDeviceIndexInvalid)
+					VRServerDriverHost()->TrackedDevicePoseUpdated(id_, p, sizeof(p));
+				if (!tracked_.exchange(true))
+					Log("q3s: head tracking live\n");
+				memcpy(last, st, sizeof(last));
+				have_last = true;
+				stale_reported = false;
+				last_seq = seq;
+				last_new = now;
+			} else if (have_last && now - last_new > kStaleSeconds && !stale_reported) {
+				DriverPose_t p = TrackedPose(last, now - last_new, false);
+				if (id_ != k_unTrackedDeviceIndexInvalid)
+					VRServerDriverHost()->TrackedDevicePoseUpdated(id_, p, sizeof(p));
+				Log("q3s: no new head state for %.0f ms; pose held, out of range\n", (now - last_new) * 1e3);
+				stale_reported = true;
+			}
+			// 500 Hz: the tracker writes about 800 states a second; SteamVR predicts between them.
+			next.tv_nsec += 2000000;
+			if (next.tv_nsec >= 1000000000) {
+				next.tv_nsec -= 1000000000;
+				next.tv_sec++;
+			}
+			if (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr) != 0 || now - (next.tv_sec + next.tv_nsec * 1e-9) > 0.1)
+				clock_gettime(CLOCK_MONOTONIC, &next);
+		}
+		if (sock >= 0) {
+			munmap((void *)map, msg.map_size);
+			close(sock);
+		}
+	}
+
+	std::atomic<bool> running_{false}, tracked_{false};
+	std::thread thread_;
 	uint32_t id_ = k_unTrackedDeviceIndexInvalid;
 	VRInputComponentHandle_t proximity_ = k_ulInvalidInputComponentHandle;
 	Display display_;

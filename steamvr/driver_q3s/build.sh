@@ -22,7 +22,7 @@ mkdir -p "$PKG/bin/linuxarm64" "$PKG/resources/settings"
 cp "$HERE/driver.vrdrivermanifest" "$PKG/"
 cp "$HERE/resources/settings/default.vrsettings" "$PKG/resources/settings/"
 cp "$HERE/resources/q3s_additional.vrsettings" "$PKG/resources/"
-g++ -std=c++17 -O2 -Wall -Wextra -fPIC -shared -fvisibility=hidden -isystem "$INC" \
+g++ -std=c++17 -O2 -Wall -Wextra -fPIC -shared -fvisibility=hidden -isystem "$INC" -I "$HERE/../../include" -pthread \
   -Wl,--version-script="$HERE/src/exports.map" -Wl,-z,defs \
   -o "$PKG/bin/linuxarm64/driver_q3s.so" "$HERE/src/driver_q3s.cpp"
 echo "built $PKG/bin/linuxarm64/driver_q3s.so"
