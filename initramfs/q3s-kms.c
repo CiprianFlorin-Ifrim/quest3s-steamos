@@ -4,7 +4,8 @@
 // Usage: q3s-kms [-t secs] [-m hz] [-p plane[,plane]] [-v] <command> [arg]
 //   report          Show connectors, modes, CRTCs, planes, driver limits and the backlight. Changes nothing.
 //   show            Light the panel with a test pattern on two half-width planes (left and right half).
-//   single          The same pattern on one 1920-wide plane.
+//   single          The same pattern on one 1920-wide plane. On the Quest 3S panel the driver accepts it, but only a
+//                   strip at one edge shows the frame: this panel needs one plane per layer mixer (show).
 //   flip            A moving band with page flips; prints the flip timing every second.
 //   mode <hz>       The same as show, in the 1920x3664 mode with this refresh rate (120, 90, 80 or 72).
 //   cycle <n>       Turn the panel on and off n times (on for -t seconds, default 2).
