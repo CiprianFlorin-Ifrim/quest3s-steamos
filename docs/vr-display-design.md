@@ -54,8 +54,9 @@ vrcompositor drives the panel itself through Mesa's `wsi_display`, on our Turnip
 1. **Init:** keep `vendor_a` (GPU firmware) and `persist` (calibration) mounted read only in SteamOS. Today `/vendor` is gone after `switch_root`.
 2. **Device permissions:** udev rules so user `steamos` can open `/dev/kgsl-3d0` (root 0600 today) and write `panel0-backlight`, as the Frame's `99-gpu-permissions.rules` and `99-backlight.rules` do for its devices.
 3. **Real-time priorities:** the Frame's `set_kernel_thread_priorities.sh`, with the SDE thread names (`crtc_event`, `crtc_commit`, `kgsl` workers).
-4. **Session:** boot to the Frame's `gamescope-session.target` as user `steamos` instead of `multi-user.target`, with our masks kept for Frame-only hardware services.
-5. **SteamVR settings:** a driver settings file with `forcedDriver`, `motionSmoothing` off, refresh rate, and the compositor's `TU_DEBUG` (start from the Frame's `sysmem,preempt`). Hide `drivers/cv` and handle the SM8650 model check in SteamVR's mount namespace, as both Quest ports found necessary.
+4. **Session:** boot to the Frame's `gamescope-session.target` as user `steamos` instead of `multi-user.target`, with our masks kept for Frame-only hardware services. SteamVR must run in the user's systemd manager, as the Frame's `steamvr.service` does: SDL asks rtkit (the Frame's `rtkit-limits.conf`, maximum priority 80) for the compositor's real-time threads only when a session bus exists.
+5. **SteamVR settings:** a driver settings file with `forcedDriver`, `motionSmoothing` off, refresh rate, and the compositor's `TU_DEBUG` (start from the Frame's `sysmem,preempt`). Hide `drivers/cv` and handle the SM8650 model check in SteamVR's mount namespace, as both Quest ports found necessary. The HMD driver names an additional settings file (`Prop_AdditionalDeviceSettingsPath_String`, as the Frame's `frame_hmd_additional.vrsettings`) that turns on `enableLinuxVulkanAsync`: vrcompositor fetches its compute queue only in async mode.
+6a. **Kernel options:** `CONFIG_SYSVIPC` for SteamVR's semaphores, kept CRC-compatible by `kernel/patches/0002` (the `task_struct` fields go into the KABI padding).
 6. **Mesa build:** Valve's Mesa commit (`26.3.0-devel 8aa73b4b19`) if it is public, else the nearest upstream, built with `-Dfreedreno-kmds=msm,kgsl` plus zink, installed over the Frame's Mesa in the root overlay.
 
 ### New code
@@ -66,9 +67,10 @@ vrcompositor drives the panel itself through Mesa's `wsi_display`, on our Turnip
 | Turnip KGSL shared timeline semaphores (done, `mesa/patches/0003`) | C++ | `OPAQUE_FD` export and import of timeline semaphores, which SteamVR needs between processes. Back them with KGSL's kernel timelines (`IOCTL_KGSL_TIMELINE_*`; IDs are global per device, fences come out as sync files), not with polled shared memory. |
 | Turnip KGSL queue priorities (done, `mesa/patches/0004`) | C++ | `VK_EXT_global_priority` mapped to KGSL context priority, so vrcompositor's queue preempts Steam's rendering. Today Turnip KGSL has one priority (`submitqueue_priority_count = 1`). |
 | Display WSI split | C | `wsi_display` scans out one plane per layer mixer when SDE's `mode_properties` blob names a dual-pipe topology (done, `mesa/patches/0002`). |
+| Display WSI bring-up (done, `mesa/patches/0005`) | C | `wsi_display` turns the panel on when the swapchain is created, not at the first present. The panel takes 454 ms to turn on; inside the first present, vrcompositor's real-time render thread waited that long for a vblank and got SIGXCPU. |
 | Mesa loader mapping | C | `msm_drm` maps to zink, so GBM, EGL and GLX (Xwayland, Steam's CEF) run on Turnip. |
 | dma-buf sync-file ioctls (done, `kernel/patches/0001`) | C (kernel) | Backport of Linux 6.0's `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` and `IMPORT_SYNC_FILE` into the built-in dma-buf code. gamescope and the Vulkan WSI need them. Must pass the CRC gate (no exported structure changes). |
-| SteamVR HMD driver | C++ (the OpenVR driver interface is C++ only) | The display component: 1920x3664, eyes stacked (left in the upper half), rotation 270, FOV, the lens distortion with per-channel CAC, the decenter from `screen_offset.json`, the EDID vendor and product so vrcompositor picks DSI-1, refresh rates, vsync to photons from `backlight_timing`. Poses come later from tracking (tasks 17, 18). |
+| SteamVR HMD driver (first stage done, `steamvr/driver_q3s`) | C++ (the OpenVR driver interface is C++ only) | The display component: 1920x3664, eyes stacked (left in the upper half), rotation 270, FOV, the lens distortion with per-channel CAC, the decenter from `screen_offset.json`, the EDID vendor and product so vrcompositor picks DSI-1, refresh rates, vsync to photons from `backlight_timing`. Poses come later from tracking (tasks 17, 18). |
 
 ### Not done, with the reason
 
@@ -88,7 +90,7 @@ Each is a short test of a stated expectation, not an exploration.
 | V2 | Flip events carry timestamps once vblank interrupts are on; they match `/sys/class/drm/card0-sde-crtc-0/vsync_event` | `q3s-kms flip` with a CRTC sequence request first |
 | V3 | No stale lower-half picture when `wsi_display` reuses a buffer after one flip | `vkcube --wsi display` and SteamVR's compositor, by eye |
 | V4 | A KGSL timeline created by one process can be waited on and signalled by another | Read `kgsl_timeline.c` access rules first, then a two-process test |
-| V5 | vrcompositor selects DSI-1 by the EDID values the HMD driver reports | vrcompositor log |
+| V5 | vrcompositor selects DSI-1 by the EDID values the HMD driver reports | vrcompositor log. Result 2026-12-13: vrcompositor 2.17.10 selects by the window size from `GetWindowBounds` (or a display named "Valve Corporation"), not by EDID; it selects DSI-1 at 1920x3664 at 90 Hz and shows the SteamVR scene (screen grab; user check pending) |
 | V6 | The lens model | Meta keeps the distortion polynomial inside `libvrruntimeservice.so`; derive it from Meta's runtime or measure it. Open: method to be chosen before the HMD driver work |
 
 ## Order of work
