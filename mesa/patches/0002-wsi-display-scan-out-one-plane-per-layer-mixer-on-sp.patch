@@ -1,0 +1,251 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ciprian-Florin Ifrim
+ <94687473+CiprianFlorin-Ifrim@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 06:57:56 +0000
+Subject: [PATCH] wsi/display: scan out one plane per layer mixer on split
+ displays
+
+Qualcomm's SDE display driver composes each vertical strip of a dual-pipe display in its own layer mixer. It accepts one plane that spans both mixers, but on the Quest 3S panel such a frame scans out wrongly: only a strip at one edge shows the picture. Two half-width planes, one per mixer, show it correctly, and Qualcomm's own composer splits every layer per mixer for this reason.
+
+SDE names each mode's layer-mixer layout in the connector's "mode_properties" blob ("topology=sde_dualpipe_dsc"). When the chosen mode has two or four layer mixers, pick that many planes for the CRTC and give each one the strip of the image that its mixer composes. Drivers without the blob keep one plane. Extra planes that a later mode does not need are turned off.
+---
+ src/vulkan/wsi/wsi_common_display.c | 190 ++++++++++++++++++++++++++--
+ 1 file changed, 180 insertions(+), 10 deletions(-)
+
+diff --git a/src/vulkan/wsi/wsi_common_display.c b/src/vulkan/wsi/wsi_common_display.c
+index 124fc7ce0..23cbb0020 100644
+--- a/src/vulkan/wsi/wsi_common_display.c
++++ b/src/vulkan/wsi/wsi_common_display.c
+@@ -108,6 +108,8 @@
+  * never go away. This means we must keep track of them separately
+  * from all other resources.
+  */
++#define WSI_DISPLAY_MAX_SPLIT 4
++
+ typedef struct wsi_display_mode {
+    struct list_head             list;
+    struct wsi_display_connector *connector;
+@@ -176,6 +178,13 @@ typedef struct wsi_display_connector {
+    uint32_t                     id;
+    uint32_t                     crtc_id;
+    uint32_t                     plane_id;
++   /* Displays that drive each layer mixer from its own plane (Qualcomm SDE): the current mode is
++    * scanned out as split_count vertical strips, plane_id plus split_plane_ids[0 .. split_count - 2].
++    * split_planes_used counts the extra planes the last commit enabled.
++    */
++   uint32_t                     split_count;
++   uint32_t                     split_plane_ids[WSI_DISPLAY_MAX_SPLIT - 1];
++   uint32_t                     split_planes_used;
+    bool                         connected;
+    bool                         active;
+    bool                         imported;
+@@ -2431,6 +2440,144 @@ wsi_display_select_plane(const struct wsi_display_connector *connector,
+    return plane_id;
+ }
+ 
++/*
++ * Qualcomm's SDE display driver describes every mode in the connector's "mode_properties" blob, as
++ * "key=value" lines in one section per mode that starts with "mode_name=". The "topology" line names the
++ * layer-mixer layout, such as "sde_dualpipe_dsc". Each layer mixer composes one vertical strip of the
++ * display, and SDE shows a correct picture only when each strip comes from its own plane (one plane
++ * across both mixers is accepted but scans out wrongly on the Quest 3S panel). Qualcomm's composer
++ * splits every layer per mixer for the same reason. Returns the number of layer mixers for the mode, or
++ * 1 when the connector has no such blob.
++ */
++static uint32_t
++wsi_display_mode_layer_mixers(struct wsi_display *wsi, drmModeConnectorPtr drm_connector,
++                              const drmModeModeInfo *drm_mode)
++{
++   uint32_t blob_id = 0;
++   for (int i = 0; i < drm_connector->count_props && !blob_id; i++) {
++      drmModePropertyPtr prop = drmModeGetProperty(wsi->fd, drm_connector->props[i]);
++      if (!prop)
++         continue;
++      if (strcmp(prop->name, "mode_properties") == 0)
++         blob_id = (uint32_t) drm_connector->prop_values[i];
++      drmModeFreeProperty(prop);
++   }
++   if (!blob_id)
++      return 1;
++
++   drmModePropertyBlobPtr blob = drmModeGetPropertyBlob(wsi->fd, blob_id);
++   if (!blob)
++      return 1;
++
++   uint32_t mixers = 1;
++   bool in_mode = false;
++   const char *text = blob->data, *end = text + blob->length;
++   while (text < end) {
++      /* Lines end with a newline or a NUL. */
++      const char *line_end = text;
++      while (line_end < end && *line_end != '\n' && *line_end != '\0')
++         line_end++;
++      size_t len = line_end - text;
++
++      if (len > 10 && strncmp(text, "mode_name=", 10) == 0) {
++         in_mode = len - 10 == strlen(drm_mode->name) &&
++                   strncmp(text + 10, drm_mode->name, len - 10) == 0;
++      } else if (in_mode && len > 9 && strncmp(text, "topology=", 9) == 0) {
++         char topology[64];
++         snprintf(topology, sizeof(topology), "%.*s", (int) (len - 9), text + 9);
++         if (strstr(topology, "quadpipe"))
++            mixers = 4;
++         else if (strstr(topology, "dualpipe"))
++            mixers = 2;
++         break;
++      }
++      text = line_end + 1;
++   }
++
++   drmModeFreePropertyBlob(blob);
++   return mixers;
++}
++
++/* The ID of the named property of a KMS object, or 0. */
++static uint32_t
++wsi_display_object_property(int fd, uint32_t obj_id, uint32_t obj_type, const char *name)
++{
++   uint32_t id = 0;
++   drmModeObjectPropertiesPtr props = drmModeObjectGetProperties(fd, obj_id, obj_type);
++   if (!props)
++      return 0;
++   for (uint32_t i = 0; i < props->count_props && !id; i++) {
++      drmModePropertyPtr prop = drmModeGetProperty(fd, props->props[i]);
++      if (!prop)
++         continue;
++      if (strcmp(prop->name, name) == 0)
++         id = prop->prop_id;
++      drmModeFreeProperty(prop);
++   }
++   drmModeFreeObjectProperties(props);
++   return id;
++}
++
++/*
++ * Pick count - 1 more planes for the connector's CRTC, to scan out the strips of a split mode: planes
++ * that can drive the CRTC and are not in use on another CRTC, primary planes first, then overlays.
++ * The commit sets each plane's properties through the IDs found on connector->plane_id, so a plane is
++ * only taken when its standard properties have the same IDs (they are DRM core properties). Returns
++ * false when there are not enough planes; the mode is then scanned out from one plane.
++ */
++static bool
++wsi_display_select_split_planes(wsi_display_connector *connector, drmModeResPtr mode_res, uint32_t count)
++{
++   struct wsi_display *wsi = connector->wsi;
++   static const char *const standard[] = {
++      "FB_ID", "CRTC_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y", "CRTC_W", "CRTC_H",
++   };
++   uint32_t found = 0;
++   int crtc_index = -1;
++
++   for (int i = 0; i < mode_res->count_crtcs; i++) {
++      if (mode_res->crtcs[i] == connector->crtc_id)
++         crtc_index = i;
++   }
++   if (crtc_index < 0)
++      return false;
++
++   drmModePlaneRes *plane_res = drmModeGetPlaneResources(wsi->fd);
++   if (!plane_res)
++      return false;
++
++   for (int pass = 0; pass < 2 && found < count - 1; pass++) {
++      const int want_type = pass == 0 ? DRM_PLANE_TYPE_PRIMARY : DRM_PLANE_TYPE_OVERLAY;
++      for (uint32_t i = 0; i < plane_res->count_planes && found < count - 1; i++) {
++         uint32_t id = plane_res->planes[i];
++         bool taken = id == connector->plane_id;
++         for (uint32_t k = 0; k < found; k++)
++            taken |= connector->split_plane_ids[k] == id;
++         if (taken || wsi_display_plane_type(wsi->fd, id) != want_type)
++            continue;
++
++         drmModePlane *plane = drmModeGetPlane(wsi->fd, id);
++         if (!plane)
++            continue;
++         bool usable = (plane->possible_crtcs & (1u << crtc_index)) &&
++                       (plane->crtc_id == 0 || plane->crtc_id == connector->crtc_id);
++         drmModeFreePlane(plane);
++         if (!usable)
++            continue;
++
++         for (unsigned k = 0; k < ARRAY_SIZE(standard) && usable; k++) {
++            usable = wsi_display_object_property(wsi->fd, id, DRM_MODE_OBJECT_PLANE, standard[k]) ==
++                     wsi_display_object_property(wsi->fd, connector->plane_id, DRM_MODE_OBJECT_PLANE, standard[k]);
++         }
++         if (usable)
++            connector->split_plane_ids[found++] = id;
++      }
++   }
++
++   drmModeFreePlaneResources(plane_res);
++   return found == count - 1;
++}
++
+ static bool
+ wsi_display_setup_crtc(wsi_display_connector *connector)
+ {
+@@ -2539,6 +2686,14 @@ wsi_display_setup_connector(wsi_display_connector *connector,
+ 
+       connector->current_mode = display_mode;
+       connector->current_drm_mode = *drm_mode;
++
++      uint32_t mixers = wsi_display_mode_layer_mixers(wsi, drm_connector, drm_mode);
++      connector->split_count = 1;
++      if (mixers > 1 && mixers <= WSI_DISPLAY_MAX_SPLIT &&
++          wsi_display_select_split_planes(connector, mode_res, mixers))
++         connector->split_count = mixers;
++      wsi_display_debug("mode %s: %u layer mixer(s), scanned out from %u plane(s)\n",
++                        drm_mode->name, mixers, connector->split_count);
+    }
+ 
+ bail_connector:
+@@ -2978,17 +3133,29 @@ drm_atomic_commit(wsi_display_connector *connector, struct wsi_display_image *im
+       connector->color_outcome_serial = image->chain->color_outcome_serial;
+    }
+ 
++   /* One plane per vertical strip: one strip, or one per layer mixer on a split display. */
+    const uint32_t *prop = connector->plane_property;
+-   drmModeAtomicAddProperty(req, plane_id, prop[FB_ID], image->fb_id);
+-   drmModeAtomicAddProperty(req, plane_id, prop[CRTC_ID], crtc_id);
+-   drmModeAtomicAddProperty(req, plane_id, prop[SRC_X], 0);
+-   drmModeAtomicAddProperty(req, plane_id, prop[SRC_Y], 0);
+-   drmModeAtomicAddProperty(req, plane_id, prop[SRC_W], mode->hdisplay << 16);
+-   drmModeAtomicAddProperty(req, plane_id, prop[SRC_H], mode->vdisplay << 16);
+-   drmModeAtomicAddProperty(req, plane_id, prop[CRTC_X], 0);
+-   drmModeAtomicAddProperty(req, plane_id, prop[CRTC_Y], 0);
+-   drmModeAtomicAddProperty(req, plane_id, prop[CRTC_W], mode->hdisplay);
+-   drmModeAtomicAddProperty(req, plane_id, prop[CRTC_H], mode->vdisplay);
++   const uint32_t split = MAX2(connector->split_count, 1);
++   for (uint32_t i = 0; i < split; i++) {
++      const uint32_t strip_plane = i == 0 ? plane_id : connector->split_plane_ids[i - 1];
++      const uint32_t x = mode->hdisplay * i / split;
++      const uint32_t w = mode->hdisplay * (i + 1) / split - x;
++      drmModeAtomicAddProperty(req, strip_plane, prop[FB_ID], image->fb_id);
++      drmModeAtomicAddProperty(req, strip_plane, prop[CRTC_ID], crtc_id);
++      drmModeAtomicAddProperty(req, strip_plane, prop[SRC_X], (uint64_t) x << 16);
++      drmModeAtomicAddProperty(req, strip_plane, prop[SRC_Y], 0);
++      drmModeAtomicAddProperty(req, strip_plane, prop[SRC_W], (uint64_t) w << 16);
++      drmModeAtomicAddProperty(req, strip_plane, prop[SRC_H], (uint64_t) mode->vdisplay << 16);
++      drmModeAtomicAddProperty(req, strip_plane, prop[CRTC_X], x);
++      drmModeAtomicAddProperty(req, strip_plane, prop[CRTC_Y], 0);
++      drmModeAtomicAddProperty(req, strip_plane, prop[CRTC_W], w);
++      drmModeAtomicAddProperty(req, strip_plane, prop[CRTC_H], mode->vdisplay);
++   }
++   /* Extra planes of an earlier split mode that this one does not use go off. */
++   for (uint32_t i = split - 1; i < connector->split_planes_used; i++) {
++      drmModeAtomicAddProperty(req, connector->split_plane_ids[i], prop[FB_ID], 0);
++      drmModeAtomicAddProperty(req, connector->split_plane_ids[i], prop[CRTC_ID], 0);
++   }
+ 
+    if (test_only) {
+       flags |= DRM_MODE_ATOMIC_TEST_ONLY;
+@@ -2999,6 +3166,9 @@ drm_atomic_commit(wsi_display_connector *connector, struct wsi_display_image *im
+    if (ret)
+       goto out;
+ 
++   if (!test_only)
++      connector->split_planes_used = split - 1;
++
+ out:
+    drmModeAtomicFree(req);
+ 
