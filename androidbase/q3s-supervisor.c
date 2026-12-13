@@ -24,6 +24,9 @@
 //                                    and capabilities (names as in init scripts, such as SYS_NICE)
 //                mkdir <path> <mode> <user> <group>   make a folder before the services start (what the
 //                                    "on post-fs-data" sections of their init scripts would make)
+//                restore <path>      save the value of a file (a sysfs attribute that a service changes, such as
+//                                    an LED) before the services start, and write it back when the supervisor
+//                                    stops
 //                cpuset <name> <cpus|all> [wake_affine]   make the cpuset /dev/cpuset/<name> (cgroup v1, mounted
 //                                    by q3s-androidbase) as Meta's init.anorak.cgroup.rc makes it, with its cpus
 //                                    and tasks files owned by system; removed again when the supervisor stops
@@ -432,6 +435,16 @@ static void make_cpuset(const char *name, const char *cpus, int wake_affine)
 	slog("cpuset %s: cpus %s%s", name, strcmp(cpus, "all") ? cpus : all, wake_affine ? ", wake affine" : "");
 }
 
+static struct { char path[128], value[64]; } restores[16];
+static int nrestores;
+
+static void restore_files(void)
+{
+	for (int i = 0; i < nrestores; i++)
+		if (write_file(restores[i].path, restores[i].value)) slog("restore %s: %s", restores[i].path, strerror(errno));
+		else slog("restored %s to %s", restores[i].path, restores[i].value);
+}
+
 static void remove_cpusets(void)
 {
 	for (int i = ncpusets - 1; i >= 0; i--) {
@@ -744,6 +757,10 @@ static void load_config(const char *path)
 			snprintf(s->path, sizeof(s->path), "%s", s->args[0]);
 			s->found = 2;   // defined here, not from an init script
 			s->start_now = 1;
+		} else if (!strcmp(a, "restore") && nrestores < 16) {
+			snprintf(restores[nrestores].path, sizeof(restores[0].path), "%s", b);
+			if (read_file(b, restores[nrestores].value, sizeof(restores[0].value))) slog("restore %s: %s", b, strerror(errno));
+			else nrestores++;
 		} else if (!strcmp(a, "cpuset") && c) {
 			char cpus[64], opt[32] = "";
 			if (sscanf(c, "%63s %31s", cpus, opt) < 1) { slog("bad cpuset line for %s", b); continue; }
@@ -820,6 +837,7 @@ int main(int argc, char **argv)
 				for (int i = 0; i < nsvc; i++) if (svcs[i].pid > 0) kill(-svcs[i].pid, SIGKILL);
 				while (waitpid(-1, NULL, 0) > 0) {}
 				remove_cpusets();
+				restore_files();
 				return 0;
 			}
 		}
