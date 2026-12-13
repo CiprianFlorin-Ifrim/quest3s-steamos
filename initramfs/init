@@ -6,8 +6,8 @@
 # 3. Point the firmware loader at /vendor/firmware, then load the vendor_dlkm modules,
 #    which start the ADSP (qcom_q6v5_pas) and with it the USB-C power delivery link.
 # 4. Bring up a USB gadget: a serial shell (ACM) and Ethernet (NCM, telnet on 10.42.0.1).
-# 5. Save the log to the unused "pstore" partition after each stage. If USB is not configured
-#    after the deadline, reboot, so that Android starts again and the log can be read.
+# 5. If USB is not configured after the deadline, save the log to the unused "pstore" partition
+#    and reboot, so that Android starts again and the log can be read.
 #
 # It never exits, because the kernel panics when PID 1 exits.
 
@@ -117,7 +117,6 @@ load_modules /lib/modules ""
 mkdevs
 log "device nodes: $(ls /dev | wc -l), kmsg=$([ -c /dev/kmsg ] && echo yes || echo no)"
 led blue
-save_log after-ramdisk-modules
 
 # A panic must reboot the headset, and not enter the Qualcomm download mode.
 if echo 0 > /sys/module/qcom_dload_mode/parameters/download_mode 2>/dev/null; then
@@ -158,9 +157,22 @@ else
   log "vendor build.prop does not match v71, vendor_dlkm modules not loaded"
 fi
 
+# Android starts the ADSP and the CDSP from userspace. The ADSP carries pmic_glink (USB-C,
+# power delivery, battery), and its firmware comes from /vendor/firmware.
+for r in /sys/class/remoteproc/*; do
+  case "$(cat $r/name)" in
+    *adsp*|*cdsp*)
+      if [ "$(cat $r/state)" = "offline" ]; then
+        echo start > $r/state 2>/dev/null && log "started $(cat $r/name)" || log "start of $(cat $r/name) failed"
+      fi
+      ;;
+  esac
+done
+sleep 5
+mkdevs
 for r in /sys/class/remoteproc/*; do log "remoteproc $(cat $r/name) $(cat $r/state)"; done
+log "typec: $(ls /sys/class/typec 2>/dev/null | tr '\n' ' ') power_supply: $(ls /sys/class/power_supply 2>/dev/null | tr '\n' ' ')"
 led green
-save_log after-vendor-dlkm-modules
 
 # USB gadget: ACM serial plus NCM Ethernet.
 UDC_NAME=a600000.dwc3
@@ -212,7 +224,6 @@ fi
   done
 ) &
 log "serial shell on ttyGS0, usb_ok=$usb_ok"
-save_log after-usb
 
 # Without USB the headset cannot be reached. Reboot warm after the deadline, so that the
 # log survives in pstore and Android starts again.
