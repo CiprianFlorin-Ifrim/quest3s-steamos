@@ -181,3 +181,17 @@ mkdir -p "$R/etc/systemd/user/steamvr.service.d"
 printf '[Service]\nEnvironment=DISABLE_GAMESCOPE_WSI=1\n' > "$R/etc/systemd/user/steamvr.service.d/50-q3s.conf"
 printf 'QUEST3S_STEAMOS_VERSION=%s\nBASED_ON=%s\n' "$Q3S_VERSION" "$(. "$R/etc/os-release"; echo "$PRETTY_NAME $BUILD_ID")" > "$R/etc/q3s-release"
 log "session target set; $(tr '\n' ' ' < "$R/etc/q3s-release")"
+
+# --- 8. Update stamps (last step) --------------------------------------------------------------------------------
+# ldconfig.service and the other ConditionNeedsUpdate units run when /usr is newer than /etc/.updated and
+# /var/.updated. The steps above change /usr, and /etc and /var are in RAM on the headset, so without these stamps
+# ldconfig ran on every boot (4.8 s on the boot's critical path). Refresh the library cache here once, then write the
+# stamps as systemd-update-done does: /usr's modification time, as the file's content and its own time. Nothing may
+# change /usr after this step.
+chroot "$R" ldconfig
+for d in etc var; do
+  printf '# This file was created by systemd-update-done. Its only\n# purpose is to hold a timestamp of the time this directory\n# was updated. See man:systemd-update-done.service(8).\nTIMESTAMP_NSEC=%s\n' \
+    "$(stat -c %.9Y "$R/usr" | tr -d .)" > "$R/$d/.updated"
+  touch -r "$R/usr" "$R/$d/.updated"
+done
+log "update stamps written ($(stat -c %y "$R/usr"))"
