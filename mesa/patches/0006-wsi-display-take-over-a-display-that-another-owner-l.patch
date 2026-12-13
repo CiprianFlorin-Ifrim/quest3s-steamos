@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ciprian-Florin Ifrim
+ <94687473+CiprianFlorin-Ifrim@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 21:49:33 +0000
+Subject: [PATCH] wsi/display: take over a display that another owner left on
+
+On a fresh boot of the Quest 3S the first SteamVR session stays dark and
+a restarted session works. Qualcomm's SDE driver, as Meta ships it, keeps
+the boot splash's hardware setup through the first commit on the CRTC
+(continuous splash): it skips the timing engine, the panel's on commands
+and the compression setup. A restarted session starts from a CRTC that
+the driver turned off when the previous owner closed the device, so its
+bring-up gets the driver's full power-on sequence.
+
+When the CRTC is still on at bring-up, end the splash state with a commit
+in the current mode with all planes off, then turn the CRTC off, so the
+bring-up switches it on from off as after a restart.
+---
+ src/vulkan/wsi/wsi_common_display.c | 90 +++++++++++++++++++++++++++++
+ 1 file changed, 90 insertions(+)
+
+diff --git a/src/vulkan/wsi/wsi_common_display.c b/src/vulkan/wsi/wsi_common_display.c
+index ea80bb0..f507eb9 100644
+--- a/src/vulkan/wsi/wsi_common_display.c
++++ b/src/vulkan/wsi/wsi_common_display.c
+@@ -3175,6 +3175,94 @@ out:
+    return ret;
+ }
+ 
++/*
++ * Take over a CRTC that another owner left on, such as the boot splash, by
++ * turning it off, so that wsi_display_bring_up switches it on from off.
++ *
++ * Qualcomm's SDE driver, as Meta ships it, keeps the boot splash's hardware
++ * setup through the first commit on the CRTC (continuous splash): it does not
++ * program the timing engine, send the panel's on commands or set up the
++ * compression, and it reports the CRTC and the splash planes as off.  A
++ * display brought up in that commit stays dark on the Quest 3S.  The driver
++ * leaves the splash state only after a commit that keeps the CRTC active, and
++ * a commit that turns the CRTC off before that changes nothing.  So: first a
++ * commit in the CRTC's current mode with every plane on it off, which ends the
++ * splash state, then a commit that turns the CRTC off.  The bring-up commit
++ * then goes through the driver's full power-on sequence, as it does when the
++ * CRTC was off (after the previous owner closed the device).
++ *
++ * Both commits are blocking.  If one fails, the bring-up goes on from the
++ * state that is left, as before.
++ */
++static void
++wsi_display_take_over(wsi_display_connector *connector)
++{
++   int fd = connector->wsi->fd;
++   uint32_t crtc_id = connector->crtc_id;
++   uint32_t blob_id;
++
++   drmModeCrtcPtr crtc = drmModeGetCrtc(fd, crtc_id);
++   if (!crtc)
++      return;
++   if (!crtc->mode_valid) {
++      drmModeFreeCrtc(crtc);
++      return;
++   }
++   if (drmModeCreatePropertyBlob(fd, &crtc->mode, sizeof(crtc->mode), &blob_id) != 0) {
++      drmModeFreeCrtc(crtc);
++      return;
++   }
++   wsi_display_debug("crtc %u left on in %s by another owner: taking it over\n", crtc_id, crtc->mode.name);
++
++   drmModeAtomicReq *req = drmModeAtomicAlloc();
++   if (!req)
++      goto out;
++
++   drmModeAtomicAddProperty(req, connector->id, connector->property[CRTC_ID], crtc_id);
++   drmModeAtomicAddProperty(req, crtc_id, connector->crtc_property[MODE_ID], blob_id);
++   drmModeAtomicAddProperty(req, crtc_id, connector->crtc_property[ACTIVE], 1);
++
++   drmModePlaneRes *plane_res = drmModeGetPlaneResources(fd);
++   for (uint32_t i = 0; plane_res && i < plane_res->count_planes; i++) {
++      uint32_t id = plane_res->planes[i];
++      drmModePlane *plane = drmModeGetPlane(fd, id);
++      if (!plane)
++         continue;
++      if (plane->crtc_id == crtc_id) {
++         uint32_t fb_prop = wsi_display_object_property(fd, id, DRM_MODE_OBJECT_PLANE, "FB_ID");
++         uint32_t crtc_prop = wsi_display_object_property(fd, id, DRM_MODE_OBJECT_PLANE, "CRTC_ID");
++         if (fb_prop && crtc_prop) {
++            drmModeAtomicAddProperty(req, id, fb_prop, 0);
++            drmModeAtomicAddProperty(req, id, crtc_prop, 0);
++         }
++      }
++      drmModeFreePlane(plane);
++   }
++   if (plane_res)
++      drmModeFreePlaneResources(plane_res);
++
++   int ret = drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
++   drmModeAtomicFree(req);
++   if (ret) {
++      wsi_display_debug("take-over commit failed: %s\n", strerror(errno));
++      goto out;
++   }
++
++   req = drmModeAtomicAlloc();
++   if (!req)
++      goto out;
++   drmModeAtomicAddProperty(req, crtc_id, connector->crtc_property[ACTIVE], 0);
++   ret = drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
++   drmModeAtomicFree(req);
++   if (ret) {
++      wsi_display_debug("turning the crtc off failed: %s\n", strerror(errno));
++   }
++
++out:
++   drmModeDestroyPropertyBlob(fd, blob_id);
++   drmModeFreeCrtc(crtc);
++}
++
+ /*
+  * Bring the display up with the swapchain's mode and its planes off, when we
+  * take control of it.  Without this, the first present also turns the display
+@@ -3200,6 +3288,8 @@ wsi_display_bring_up(wsi_display_connector *connector)
+    if (connector->active)
+       return;
+ 
++   wsi_display_take_over(connector);
++
+    drmModeAtomicReq *req = drmModeAtomicAlloc();
+    if (!req)
+       return;
+-- 
+2.50.1 (Apple Git-155)
+
