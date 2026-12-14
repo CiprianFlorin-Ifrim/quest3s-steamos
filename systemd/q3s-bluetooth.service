@@ -1,0 +1,25 @@
+# Bluetooth on the Quest 3S (task 37, docs/design/prd-37-bluetooth-gamepad.md): the QCA6490's Bluetooth, switched on
+# through Meta's power driver (btpower) as Meta's Bluetooth HAL does, attached to BlueZ on /dev/ttyHS0. The kernel's
+# hci_qca (hci_uart.qca_soc=wcn6855) loads Meta's firmware from /usr/lib/firmware/qca (links to
+# /vendor/bt_firmware/image) and moves the UART to 3 Mbit/s. As in Meta's HAL, the NVM carries the headset's own
+# address (from persist) when the chip loads it. The chip stays awake (no in-band sleep, see kernel patch 0004), so the
+# UART must too: with its runtime power management (150 ms autosuspend) events from the chip were lost.
+[Unit]
+Description=Quest 3S Bluetooth controller (QCA6490) for BlueZ
+ConditionPathExists=/dev/btpower
+ConditionPathExists=/dev/ttyHS0
+Before=bluetooth.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/lib/q3s/q3s-bt nvm
+ExecStartPre=/bin/sh -c 'echo on > /sys/class/tty/ttyHS0/device/power/control'
+ExecStartPre=/usr/lib/q3s/q3s-bt power on
+ExecStart=/usr/bin/btattach -B /dev/ttyHS0 -P qca -S 115200
+ExecStopPost=/usr/lib/q3s/q3s-bt power off
+ExecStopPost=/bin/sh -c 'echo auto > /sys/class/tty/ttyHS0/device/power/control'
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

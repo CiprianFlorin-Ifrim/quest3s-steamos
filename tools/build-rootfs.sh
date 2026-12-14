@@ -26,7 +26,7 @@ docker --context colima-q3s-build run --rm --privileged -v /Volumes/q3s-kernel:/
   -e IMG="$TMP" ubuntu:24.04 bash -c '
   set -euo pipefail
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq >/dev/null && apt-get install -y -qq btrfs-progs >/dev/null
+  apt-get update -qq >/dev/null && apt-get install -y -qq btrfs-progs gcc libc6-dev >/dev/null
   L=$(losetup -f --show "$IMG")
   trap "umount /mnt/r 2>/dev/null; losetup -d $L" EXIT
   mkdir -p /mnt/r && mount -t btrfs "$L" /mnt/r

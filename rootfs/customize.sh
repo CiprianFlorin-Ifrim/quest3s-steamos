@@ -129,6 +129,18 @@ KERNEL=="kgsl-3d0", MODE="0666"
 SUBSYSTEM=="dma_heap", MODE="0444"
 SUBSYSTEM=="backlight", KERNEL=="panel0-backlight", RUN+="/bin/chgrp video /sys%p/brightness", RUN+="/bin/chmod g+w /sys%p/brightness"
 EOF
+# Bluetooth (task 37): the QCA6490 through Meta's btpower and BlueZ (systemd/q3s-bluetooth.service). q3s-bt is built
+# here for the headset (the build container is arm64, as the headset). The kernel finds Meta's Bluetooth firmware
+# through links to the vendor partition, so Meta's files stay on the headset.
+[ "$(uname -m)" = aarch64 ] || { echo "customize: not on arm64, q3s-bt would not run on the headset" >&2; exit 1; }
+gcc -O2 -Wall -Wextra -static -o "$R/usr/lib/q3s/q3s-bt" "$SRC/bluetooth/q3s-bt.c"
+mkdir -p "$R/usr/lib/firmware/qca"
+for f in hpbtfw20.tlv hpbtfw21.tlv hpnv20.bin hpnv20g.bin hpnv21.bin hpnv21g.bin; do
+  ln -sf "/vendor/bt_firmware/image/$f" "$R/usr/lib/firmware/qca/$f"
+done
+install -m 644 "$SRC/systemd/q3s-bluetooth.service" "$R/etc/systemd/system/"
+# No Bluetooth device exists before it runs, so bluetooth.target cannot pull it in: multi-user.target does.
+ln -sf /etc/systemd/system/q3s-bluetooth.service "$R/etc/systemd/system/multi-user.target.wants/q3s-bluetooth.service"
 # Real-time priority for the display kernel threads, in place of the Frame's set_kernel_thread_priorities.sh (which
 # knows only the Frame's thread names): SDE's crtc_event and crtc_commit threads run the Quest's commits, and a commit
 # that waits behind ordinary threads misses its vblank.
