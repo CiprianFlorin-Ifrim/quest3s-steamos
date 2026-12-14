@@ -23,11 +23,11 @@ remove_unit() {   # a system unit, its drop-in folder and every link to it
 
 # --- 1. Frame hardware packages -------------------------------------------------------------------------------
 # The Frame's hardware services and tools (deckard-*: audio configuration, boot images, charger, EEPROM, fan, FPGA,
-# hardware support, LEDs, power monitor, Type-C logger), its U-Boot and slot tools, its 6.18 kernel with modules and
+# LEDs, power monitor, Type-C logger), its U-Boot and slot tools, its 6.18 kernel with modules and
 # v4l2loopback, its SM8650 firmware, its EFI boot tools, its factory reset of the partition sets, its OS updater
 # client and its USB gadget stack. The Quest boots Meta's bootloader and our kernel; its firmware comes from vendor.
 FRAME_PKGS=(deckard-audio-config deckard-boot-images deckard-charger deckard-eeprom deckard-fan-control deckard-fpga
-  deckard-hw-support deckard-led-control deckard-power-monitor deckard-typec-logger deckard-uboot deckard-uboot-splctl
+  deckard-led-control deckard-power-monitor deckard-typec-logger deckard-uboot deckard-uboot-splctl
   uboot-tools linux-618-deckard linux-618-v4l2loopback-deckard linux-firmware-deckard steamos-efi steamos-reset
   steamos-atomupd-client usb-gadget-tools)
 # The Frame's partition updater, which generic tools (steamos-systemreport, discover) list as a dependency only to
@@ -50,6 +50,24 @@ for d in cv frame_hmd frame_controller deckard; do rm -rf "$R/opt/steamvr/driver
 # for the Quest's display threads) and its U-Boot environment, if their packages left the units behind.
 for u in steamvr-program-ble.service steamvr-set-kernel-thread-priorities.service setubootenv.service; do remove_unit "$u"; done
 for f in "$R"/usr/lib/systemd/system/deckard-*; do if [ -e "$f" ]; then remove_unit "${f##*/}"; fi; done
+# deckard-hw-support stays: besides the Frame's hardware it carries generic SteamOS parts that Steam uses, such as its
+# polkit actions and rules and privileged helpers (steamos-priv-write, set-timezone, set-hostname, devkit mode, ...),
+# the storage scripts (automount, format, trim), the hidraw, USB, GPU, LED and gpiod permissions, the tracefs access
+# MangoHud needs (perf group; without it mangoapp aborted about 8 times a second), the sysctls for Proton and the VR
+# link, and the SteamOS cursor images. Its Frame-only parts go: the U-Boot environment, the MAC address services (they
+# read the Frame's EEPROM; the Quest's addresses come from persist), the display bridge rebind, the initrd log import,
+# the Frame's own device rules (backlight path, 5 V expander, RGB camera, power monitor, SD card quirk, SPI devices),
+# ship mode, calibration restore and the Frame's VR configuration helpers (vrdevice_path is the Quest's, in /usr/bin).
+for u in set-bluetooth-mac-address.service set-wifi-mac-address.service iris-driver-rebind.service \
+         steamos-initrd-log-import.service; do remove_unit "$u"; done
+for f in 90-mac-addresses 99-backlight 99-exp5-permissions 99-rgb-cam-permissions 99-hwmon-max34417 \
+         99-sdcard-rescan 99-spidev-permissions; do rm -f "$R/usr/lib/udev/rules.d/$f.rules"; done
+rm -rf "$R/usr/lib/deckard-hw-support" "$R/usr/local/vr"
+rm -f "$R/etc/fw_env.config" "$R/usr/lib/modprobe.d/ath12k.conf" "$R/usr/local/sbin/vrconfig_write" \
+      "$R"/usr/local/bin/{vrdevice_path,vrconfig_path,vrconfig_serial,cdsp_setpath}
+# The power button stays with logind (power off) until Steam's suspend works on the Quest (milestone 2); the Frame
+# hands it to steamos-powerbuttond, which already finds the Quest's key.
+rm -f "$R/etc/systemd/logind.conf.d/10-logind-no-powerbutton.conf"
 # The Frame's partitions and offload layout (steamos-customizations-deckard): its fstab lines, its /home on the home
 # partition with the /var bind mounts, its /etc overlay and its EFI partitions. On the Quest /home is the init's.
 sed -i -E '/^[^#].*[[:space:]](\/persist|\/efi|\/esp|\/home)[[:space:]]/d' "$R/etc/fstab"
@@ -81,13 +99,32 @@ log "removed the Frame's SteamVR drivers, partition layout, USB device units and
 # They stay installed for the Steam client and the session, but on the Quest they would act on partitions that do
 # not exist or that belong to Android: they log the call (tag q3s-guard) and fail.
 GUARDED=(usr/bin/steamos-factory-reset-config usr/bin/steamos-polkit-helpers/steamos-factory-reset-config
-  usr/bin/steamos-polkit-helpers/steamos-reboot-other usr/bin/steamos-polkit-helpers/steamos-format-device
-  usr/bin/steamos-polkit-helpers/steamos-format-sdcard usr/bin/steamos-polkit-helpers/jupiter-biosupdate)
+  usr/bin/steamos-polkit-helpers/steamos-reboot-other usr/bin/steamos-polkit-helpers/jupiter-biosupdate)
 for p in "${GUARDED[@]}"; do
   [ -e "$R/$p" ] || [ -L "$R/$p" ] || continue
   rm -f "$R/$p"
   printf '#!/bin/sh\necho "q3s: /%s is disabled on the Quest 3S" >&2\nlogger -t q3s-guard -- "/%s $*" 2>/dev/null\nexit 1\n' "$p" "$p" > "$R/$p"
   chmod 755 "$R/$p"
+done
+# The storage format scripts (Steam's storage settings, through steamos-manager as root or the polkit helpers) accept
+# any /dev/sd[a-z], and on the Quest those are the internal UFS units, Android's data among them. They run here only
+# for a USB mass-storage disk; the Quest has no SD card slot.
+for f in format-device.sh format-sdcard.sh; do
+  mv "$R/usr/lib/hwsupport/$f" "$R/usr/lib/hwsupport/.$f.frame"
+  cat > "$R/usr/lib/hwsupport/$f" <<FMT
+#!/bin/bash
+# Quest 3S: run the Frame's $f only for a USB mass-storage disk (rootfs/customize.sh).
+dev=""; prev=""
+for a in "\$@"; do [ "\$prev" = --device ] && dev="\$a"; prev="\$a"; done
+case "\$dev" in /dev/sd[a-z]) ;; *) dev="";; esac
+if [ -z "\$dev" ] || [ "\$(udevadm info --query=property --property=ID_BUS --value --name="\$dev" 2>/dev/null)" != usb ]; then
+  echo "q3s: $f refuses \${dev:-this device}: only USB drives can be formatted on the Quest 3S" >&2
+  logger -t q3s-guard -- "/usr/lib/hwsupport/$f \$*" 2>/dev/null
+  exit 19
+fi
+exec /usr/lib/hwsupport/.$f.frame "\$@"
+FMT
+  chmod 755 "$R/usr/lib/hwsupport/$f"
 done
 # The Frame's OS updates do not apply to this port, so there is never an OS update to install: steamos-update (and its
 # polkit helper, which Steam's setup and Steam's update check call) answers as the Frame's own steamos-update does when
