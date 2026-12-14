@@ -204,8 +204,10 @@ public:
 		// {frame_hmd}/frame_hmd_additional.vrsettings). The path is relative to the driver's resources folder.
 		VRProperties()->SetStringProperty(c, Prop_AdditionalDeviceSettingsPath_String, "{q3s}/q3s_additional.vrsettings");
 		// SteamVR puts the headset in standby (black panel) when it sees no motion for turnOffScreensTimeout,
-		// unless a proximity sensor says that the headset is worn. Report the sensor, held at "worn" until the
-		// Quest's own proximity sensor is read (as driver_cv does for the Frame).
+		// unless a proximity sensor says that the headset is worn. Report the sensor, as driver_cv does for the
+		// Frame. Its state comes from the bridge (q3s_presence_msg: Meta's sensor service and activity monitor, as
+		// Horizon decides wear on the Quest 3S); until the bridge says, and whenever it is gone, the headset counts
+		// as worn, so the panel never goes dark because a reader is missing.
 		VRProperties()->SetBoolProperty(c, Prop_ContainsProximitySensor_Bool, true);
 		if (VRDriverInput()->CreateBooleanComponent(c, "/proximity", &proximity_) == VRInputError_None)
 			VRDriverInput()->UpdateBooleanComponent(proximity_, true, 0.0);
@@ -426,6 +428,28 @@ private:
 		}
 	}
 
+	// SteamVR's /proximity, logged when it changes.
+	void SetWorn(bool worn)
+	{
+		if (proximity_ == k_ulInvalidInputComponentHandle || worn_ == worn)
+			return;
+		worn_ = worn;
+		VRDriverInput()->UpdateBooleanComponent(proximity_, worn, 0.0);
+		Log("q3s: the headset is %s\n", worn ? "worn" : "not worn");
+	}
+
+	// One presence message from the bridge; false when what is waiting is not one (the bridge is gone).
+	bool ReadPresence(int sock, short revents)
+	{
+		if (!(revents & POLLIN))
+			return false;
+		q3s_presence_msg pm;
+		if (recv(sock, &pm, sizeof(pm), MSG_DONTWAIT) != (ssize_t)sizeof(pm) || pm.magic != Q3S_PRESENCE_MAGIC || pm.worn > 1)
+			return false;
+		SetWorn(pm.worn == 1);
+		return true;
+	}
+
 	// Connect to the bridge and receive the region; returns the socket, or -1. Fills map, data and msg.
 	static int Connect(const uint8_t **map, const uint8_t **data, q3s_region_msg *msg)
 	{
@@ -562,10 +586,14 @@ private:
 				pushed = skipped = 0;
 				age_sum = 0;
 			}
-			// The bridge never writes after the first message: input or a hang-up means it is gone.
+			// After the region, the bridge writes only presence messages: anything else, or a hang-up, means it
+			// is gone.
 			pollfd pf = { sock, POLLIN, 0 };
-			if (poll(&pf, 1, 0) == 1) {
+			if (poll(&pf, 1, 0) == 1 && ReadPresence(sock, pf.revents))
+				continue;
+			if (pf.revents) {
 				Log("q3s: the bridge closed its connection; head region released\n");
+				SetWorn(true);
 				munmap((void *)map, msg.map_size);
 				close(sock);
 				sock = -1;
@@ -639,6 +667,7 @@ private:
 	bool timing_failed_ = false;
 	uint32_t id_ = k_unTrackedDeviceIndexInvalid;
 	VRInputComponentHandle_t proximity_ = k_ulInvalidInputComponentHandle;
+	bool worn_ = true;   // /proximity as last reported
 	Display display_;
 };
 
