@@ -171,6 +171,10 @@ done
 install -m 644 "$SRC/systemd/q3s-bluetooth.service" "$R/etc/systemd/system/"
 # No Bluetooth device exists before it runs, so bluetooth.target cannot pull it in: multi-user.target does.
 ln -sf /etc/systemd/system/q3s-bluetooth.service "$R/etc/systemd/system/multi-user.target.wants/q3s-bluetooth.service"
+# The clock offset from the hardware clock, for the init to set the time at boot (systemd/q3s-rtc-offset.service).
+install -m 755 "$SRC/rtc/q3s-rtc-offset" "$R/usr/lib/q3s/"
+install -m 644 "$SRC/systemd/q3s-rtc-offset.service" "$SRC/systemd/q3s-rtc-offset.path" "$R/etc/systemd/system/"
+ln -sf /etc/systemd/system/q3s-rtc-offset.path "$R/etc/systemd/system/multi-user.target.wants/q3s-rtc-offset.path"
 # BlueZ's pairings in the home (systemd/var-lib-bluetooth.mount), as SteamOS offloads /root and /srv.
 install -m 644 "$SRC/systemd/var-lib-bluetooth.mount" "$R/etc/systemd/system/"
 printf 'd /home/.steamos/offload/var/lib/bluetooth 0755 root root -\n' > "$R/etc/tmpfiles.d/q3s-offload.conf"

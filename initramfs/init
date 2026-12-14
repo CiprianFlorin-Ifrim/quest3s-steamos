@@ -348,6 +348,14 @@ mount_home() {
   mkdir -p "$r/home/.q3s/journal" "$r/var/log/journal"
   if mount --bind "$r/home/.q3s/journal" "$r/var/log/journal"; then log "home: journal kept in /home/.q3s/journal"
   else log "home: journal bind failed, the journal stays in RAM"; fi
+  # The time: the Quest 3S's hardware clock keeps counting on the battery but cannot be set, so SteamOS keeps the offset
+  # of the NTP time from it in the home (q3s-rtc-offset.service). Setting the time here, before systemd and Steam start,
+  # keeps TLS (Steam's downloads) working from the first second instead of after NTP synchronizes.
+  if [ -s "$r/home/.q3s/rtc-offset" ] && [ -r /sys/class/rtc/rtc0/since_epoch ]; then
+    off=$(cat "$r/home/.q3s/rtc-offset"); rtc=$(cat /sys/class/rtc/rtc0/since_epoch)
+    if date -u -s "@$((rtc + off))" > /dev/null 2>&1; then log "home: time set from the hardware clock and the saved offset"
+    else log "home: setting the time failed"; fi
+  fi
 }
 
 ROOT_SPEC=$(sed -n 's/.*q3s\.root=nbd:\([^ ]*\).*/\1/p' /proc/cmdline)

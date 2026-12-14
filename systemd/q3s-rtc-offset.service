@@ -1,0 +1,13 @@
+# Keep the time across boots (the Quest 3S has no settable battery-backed clock): save the offset of the NTP time from
+# the hardware clock once NTP has synchronized (q3s-rtc-offset.path starts this) and again at shutdown
+# (rtc/q3s-rtc-offset); the init sets the time from it at boot. Without it each boot started at the image's date, and
+# Steam's downloads failed until NTP synchronized.
+[Unit]
+Description=Quest 3S clock offset from the hardware clock
+RequiresMountsFor=/home
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/q3s/q3s-rtc-offset save
+ExecStop=/usr/lib/q3s/q3s-rtc-offset save

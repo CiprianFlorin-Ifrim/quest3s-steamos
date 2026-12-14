@@ -1,0 +1,10 @@
+# Save the clock offset (q3s-rtc-offset.service) as soon as systemd-timesyncd has synchronized the clock with NTP: it
+# creates /run/systemd/timesync/synchronized then.
+[Unit]
+Description=Quest 3S clock offset, once NTP has synchronized the clock
+
+[Path]
+PathExists=/run/systemd/timesync/synchronized
+
+[Install]
+WantedBy=multi-user.target

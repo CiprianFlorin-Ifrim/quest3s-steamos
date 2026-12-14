@@ -1,0 +1,13 @@
+#!/bin/sh
+# Save the system clock's offset from the Quest 3S's hardware clock (the PMIC RTC, which keeps counting on the battery
+# but cannot be set: Android keeps such an offset the same way) in the home, for the init to set the time from at the
+# next boot, before systemd and Steam start. Saved only while the clock is synchronized by NTP (systemd-timesyncd's
+# flag), so a boot without internet cannot spoil the offset.
+# Usage: q3s-rtc-offset save
+[ "$1" = save ] || { echo "usage: q3s-rtc-offset save" >&2; exit 2; }
+[ -e /run/systemd/timesync/synchronized ] || { echo "q3s-rtc-offset: clock not synchronized, offset kept"; exit 0; }
+rtc=$(cat /sys/class/rtc/rtc0/since_epoch) || exit 1
+now=$(date +%s)
+mkdir -p /home/.q3s
+echo $((now - rtc)) > /home/.q3s/rtc-offset.new && mv /home/.q3s/rtc-offset.new /home/.q3s/rtc-offset
+echo "q3s-rtc-offset: offset saved"
