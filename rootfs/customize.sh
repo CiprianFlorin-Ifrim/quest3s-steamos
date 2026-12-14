@@ -7,11 +7,12 @@
 # tools that could change boot or partition state. Everything here is static; the init only does boot-time work.
 #
 # Environment: Q3SGPU_TAR (q3sgpu, our Mesa), Q3S_BASE (androidbase/build.sh output), Q3S_DRIVER
-# (steamvr/driver_q3s/build.sh output), Q3S_VERSION (the repository's version, written to /etc/q3s-release).
+# (steamvr/driver_q3s/build.sh output), Q3S_MODULES (kernel/build-v4l2loopback.sh output), Q3S_VERSION (the
+# repository's version, written to /etc/q3s-release).
 set -euo pipefail
 R="${1:?usage: customize.sh <mounted root>}"
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
-: "${Q3SGPU_TAR:?}" "${Q3S_BASE:?}" "${Q3S_DRIVER:?}" "${Q3S_VERSION:?}"
+: "${Q3SGPU_TAR:?}" "${Q3S_BASE:?}" "${Q3S_DRIVER:?}" "${Q3S_MODULES:?}" "${Q3S_VERSION:?}"
 log() { echo "customize: $*"; }
 remove_unit() {   # a system unit, its drop-in folder and every link to it
   rm -rf "$R/usr/lib/systemd/system/$1" "$R/usr/lib/systemd/system/$1.d" "$R/etc/systemd/system/$1" "$R/etc/systemd/system/$1.d"
@@ -188,6 +189,22 @@ mkdir -p "$R/var/lib/systemd/linger" && touch "$R/var/lib/systemd/linger/steamos
 log "q3sgpu and the tracking stack installed"
 
 # --- 5. The Quest's devices and display ------------------------------------------------------------------------
+# Kernel modules for our kernel. Meta's own modules load from the vendor partition; this tree holds what the Frame's
+# units load with modprobe: v4l2loopback for steamvr-v4l2loopback.service (/dev/video99, the SteamVR headset view
+# camera that steamvr-v4l2cam.service writes). The Frame's module package went with its kernel in step 1. With
+# modules.builtin in the tree, modprobe also treats the drivers built into our kernel as present.
+mods=("$Q3S_MODULES"/lib/modules/*)
+if [ "${#mods[@]}" -ne 1 ] || [ ! -f "${mods[0]}/extra/v4l2loopback.ko" ] || [ ! -f "${mods[0]}/modules.builtin" ]; then
+  echo "Q3S_MODULES must hold one lib/modules/<release> with extra/v4l2loopback.ko and modules.builtin" >&2; exit 1
+fi
+krel="${mods[0]##*/}"
+mkdir -p "$R/usr/lib/modules"
+rm -rf "$R/usr/lib/modules/$krel" && cp -R "${mods[0]}" "$R/usr/lib/modules/$krel"
+chown -R 0:0 "$R/usr/lib/modules/$krel" && chmod -R go-w "$R/usr/lib/modules/$krel"
+chroot "$R" depmod "$krel"
+chroot "$R" modinfo -k "$krel" -F version v4l2loopback >/dev/null
+log "kernel modules for $krel: $(cd "$R/usr/lib/modules/$krel" && find . -name '*.ko' | sed 's|^\./||' | tr '\n' ' ')"
+
 # Device access for the VR stack (user steamos), with the modes of Meta's vendor/etc/ueventd.rc: /dev/kgsl-3d0 0666 and
 # every dma-buf heap 0444 (Turnip on KGSL allocates its exportable memory from /dev/dma_heap/system, read only). The
 # backlight rule follows the Frame's 99-backlight.rules (brightness writable by group video).
