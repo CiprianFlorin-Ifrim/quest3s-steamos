@@ -273,6 +273,13 @@ ln -sf /usr/lib/systemd/system/systemd-networkd.service "$R/etc/systemd/system/m
 printf '[main]\nno-auto-default=interface-name:usb0\n' > "$R/etc/NetworkManager/conf.d/90-q3s-usb0.conf"
 # NetworkManager's 85-nm-unmanaged.rules leaves every USB gadget interface unmanaged; usb0 is one.
 printf 'SUBSYSTEM=="net", KERNEL=="usb0", ENV{DEVTYPE}=="gadget", ENV{NM_UNMANAGED}="0"\n' > "$R/etc/udev/rules.d/86-q3s-usb0-nm.rules"
+# The firewall: firewalld with the Frame's zones (public: SSH, DHCPv6 and the ports from 1024 up), on its iptables
+# backend, since the kernel has xtables but no nftables (kernel/steamos-4.config). The USB link to the Mac is the
+# development link: the trusted zone, so the init's DHCP server and rescue shell on it keep working.
+sed -i 's/^FirewallBackend=.*/FirewallBackend=iptables/' "$R/etc/firewalld/firewalld.conf"
+grep -q '^FirewallBackend=iptables$' "$R/etc/firewalld/firewalld.conf" || { echo "customize: firewalld backend not set" >&2; exit 1; }
+mkdir -p "$R/etc/firewalld/zones"
+printf '<?xml version="1.0" encoding="utf-8"?>\n<zone target="ACCEPT">\n  <short>Trusted</short>\n  <description>The USB link to the development host.</description>\n  <interface name="usb0"/>\n</zone>\n' > "$R/etc/firewalld/zones/trusted.xml"
 # SSH as root on the USB link only, with the key the init copies from its ramdisk to /etc/ssh/q3s_authorized_keys
 # (SteamOS bind-mounts /root from the home, which would hide a key in /root/.ssh).
 mkdir -p "$R/etc/ssh/sshd_config.d"
