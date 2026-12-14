@@ -389,8 +389,8 @@ if [ -n "$ROOT_SPEC" ] && [ "$usb_ok" = "1" ]; then
       mount_headset_parts /newroot
       log "stage 2: switching to systemd"
       led green blue
-      # Stop the initramfs services by PID. A "kill -9 -1" would also kill the NBD client, which
-      # serves the root file system.
+      # Stop the initramfs services by PID (the kernel holds the NBD connections; pd-mapper and the boot logo
+      # keep running).
       kill $SHELL_LOOP 2>/dev/null; killall telnetd udhcpd 2>/dev/null
       mount -t devtmpfs devtmpfs /newroot/dev
       # Rescue path in /run (tmpfs): busybox udhcpd and telnetd, chrooted into the new root, keep the

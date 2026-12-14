@@ -3,20 +3,23 @@
 //
 // Usage: q3s-nbd <host> <port> <export> <device>      e.g. q3s-nbd 10.42.0.2 10809 rootfs /dev/nbd0
 //
-// The process forks. The child stays in NBD_DO_IT for as long as the device is in use; the parent
-// exits 0 once the device is set up. The export is attached read only when the server says so.
+// The socket goes to the kernel through the NBD driver's generic netlink interface (NBD_CMD_CONNECT), as nbd-client
+// does it, and the program exits: the kernel holds the connection, and no process has to stay. The old ioctl way kept
+// a process in NBD_DO_IT, and any signal to it ended the connection: systemd's shutdown stops every process with
+// kill(-1, SIGSTOP) before it spares the storage daemons, so the home lost its connection with writes pending and its
+// journal aborted. The export is attached read only when the server says so (the kernel reads the server flags).
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/fs.h>
-#include <linux/nbd.h>
+#include <linux/genetlink.h>
+#include <linux/nbd-netlink.h>
+#include <linux/netlink.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -55,6 +58,97 @@ static uint64_t be64(const uint8_t *b) {
   uint64_t v = 0;
   for (int i = 0; i < 8; i++) v = (v << 8) | b[i];
   return v;
+}
+
+// Generic netlink: one request and its answer on a NETLINK_GENERIC socket. Attributes are built in place.
+struct nlreq {
+  struct nlmsghdr n;
+  struct genlmsghdr g;
+  uint8_t buf[256];
+};
+
+static struct nlattr *nla_put(struct nlreq *r, uint16_t type, const void *data, uint16_t len) {
+  struct nlattr *a = (struct nlattr *)((uint8_t *)r + NLMSG_ALIGN(r->n.nlmsg_len));
+  a->nla_type = type;
+  a->nla_len = (uint16_t)(NLA_HDRLEN + len);
+  if (len) memcpy((uint8_t *)a + NLA_HDRLEN, data, len);
+  r->n.nlmsg_len = NLMSG_ALIGN(r->n.nlmsg_len) + NLA_ALIGN(a->nla_len);
+  return a;
+}
+
+static void nla_end(struct nlreq *r, struct nlattr *nest) {
+  nest->nla_len = (uint16_t)((uint8_t *)r + r->n.nlmsg_len - (uint8_t *)nest);
+}
+
+// Send the request; on success copy the answer into ans (when given) and return its length, else -1.
+static int nl_talk(int fd, struct nlreq *r, uint8_t *ans, size_t anslen) {
+  static uint32_t seq;
+  r->n.nlmsg_seq = ++seq;
+  if (send(fd, r, r->n.nlmsg_len, 0) < 0) { perror("q3s-nbd: netlink send"); return -1; }
+  uint8_t buf[4096];
+  ssize_t n = recv(fd, buf, sizeof(buf), 0);
+  if (n < (ssize_t)sizeof(struct nlmsghdr)) { perror("q3s-nbd: netlink recv"); return -1; }
+  struct nlmsghdr *h = (struct nlmsghdr *)buf;
+  if (h->nlmsg_type == NLMSG_ERROR) {
+    struct nlmsgerr *e = NLMSG_DATA(h);
+    if (e->error == 0) return 0;
+    fprintf(stderr, "q3s-nbd: netlink: %s\n", strerror(-e->error));
+    return -1;
+  }
+  if (ans) memcpy(ans, buf, (size_t)n < anslen ? (size_t)n : anslen);
+  return (int)n;
+}
+
+// The NBD driver's generic netlink family id, or -1.
+static int nbd_family(int fd) {
+  struct nlreq r = {0};
+  r.n.nlmsg_len = NLMSG_LENGTH(GENL_HDRLEN);
+  r.n.nlmsg_type = GENL_ID_CTRL;
+  r.n.nlmsg_flags = NLM_F_REQUEST;
+  r.g.cmd = CTRL_CMD_GETFAMILY;
+  r.g.version = 1;
+  nla_put(&r, CTRL_ATTR_FAMILY_NAME, NBD_GENL_FAMILY_NAME, sizeof(NBD_GENL_FAMILY_NAME));
+  uint8_t ans[4096];
+  int n = nl_talk(fd, &r, ans, sizeof(ans));
+  if (n <= 0) return -1;
+  struct nlmsghdr *h = (struct nlmsghdr *)ans;
+  int off = NLMSG_LENGTH(GENL_HDRLEN);
+  while (off + NLA_HDRLEN <= (int)h->nlmsg_len && off + NLA_HDRLEN <= n) {
+    struct nlattr *a = (struct nlattr *)(ans + off);
+    if (a->nla_len < NLA_HDRLEN) break;
+    if ((a->nla_type & NLA_TYPE_MASK) == CTRL_ATTR_FAMILY_ID) return *(uint16_t *)((uint8_t *)a + NLA_HDRLEN);
+    off += NLA_ALIGN(a->nla_len);
+  }
+  return -1;
+}
+
+// Hand the socket to the kernel as /dev/nbd<index>: NBD_CMD_CONNECT with the size, the block size, the server's
+// transmission flags and the socket. Returns 0 on success.
+static int nbd_connect(uint32_t index, int sock, uint64_t size, uint64_t server_flags) {
+  int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_GENERIC);
+  if (fd < 0) { perror("q3s-nbd: netlink socket"); return -1; }
+  int family = nbd_family(fd);
+  if (family < 0) { fprintf(stderr, "q3s-nbd: no nbd netlink family (is the nbd driver loaded?)\n"); close(fd); return -1; }
+  struct nlreq r = {0};
+  r.n.nlmsg_len = NLMSG_LENGTH(GENL_HDRLEN);
+  r.n.nlmsg_type = (uint16_t)family;
+  r.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  r.g.cmd = NBD_CMD_CONNECT;
+  r.g.version = NBD_GENL_VERSION;
+  uint64_t bs = 4096, sz = size - size % 4096;
+  uint32_t sfd = (uint32_t)sock;
+  nla_put(&r, NBD_ATTR_INDEX, &index, sizeof(index));
+  nla_put(&r, NBD_ATTR_SIZE_BYTES, &sz, sizeof(sz));
+  nla_put(&r, NBD_ATTR_BLOCK_SIZE_BYTES, &bs, sizeof(bs));
+  nla_put(&r, NBD_ATTR_SERVER_FLAGS, &server_flags, sizeof(server_flags));
+  struct nlattr *socks = nla_put(&r, NBD_ATTR_SOCKETS | NLA_F_NESTED, NULL, 0);
+  struct nlattr *item = nla_put(&r, NBD_SOCK_ITEM | NLA_F_NESTED, NULL, 0);
+  nla_put(&r, NBD_SOCK_FD, &sfd, sizeof(sfd));
+  nla_end(&r, item);
+  nla_end(&r, socks);
+  int ret = nl_talk(fd, &r, NULL, 0);
+  close(fd);
+  return ret < 0 ? -1 : 0;
 }
 
 int main(int argc, char **argv) {
@@ -114,32 +208,11 @@ int main(int argc, char **argv) {
   struct timeval no_timeout = {0};
   setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &no_timeout, sizeof(no_timeout));
   setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &no_timeout, sizeof(no_timeout));
-  int nbd = open(device, O_RDWR);
-  if (nbd < 0) { perror("q3s-nbd: open device"); return 1; }
-  ioctl(nbd, NBD_CLEAR_SOCK);
-  if (ioctl(nbd, NBD_SET_BLKSIZE, 4096UL) < 0 || ioctl(nbd, NBD_SET_SIZE_BLOCKS, (unsigned long)(size / 4096)) < 0 ||
-      ioctl(nbd, NBD_SET_FLAGS, (unsigned long)tflags) < 0 || ioctl(nbd, NBD_SET_SOCK, (unsigned long)sock) < 0) {
-    perror("q3s-nbd: ioctl");
-    return 1;
-  }
-  if (tflags & NBD_FLAG_READ_ONLY_TX) {
-    int ro = 1;
-    ioctl(nbd, BLKROSET, &ro);
-  }
-
-  pid_t pid = fork();
-  if (pid < 0) { perror("q3s-nbd: fork"); return 1; }
-  if (pid == 0) {
-    // A storage daemon started from the initramfs: systemd's shutdown spares processes whose argv[0] starts with
-    // '@' (systemd.io/ROOT_STORAGE_DAEMONS), so the root and a writable home keep their server until the end.
-    argv[0][0] = '@';
-    // The kernel serves the device from this call until the connection or the device goes away.
-    if (ioctl(nbd, NBD_DO_IT) < 0) fprintf(stderr, "q3s-nbd: NBD_DO_IT ended: %s\n", strerror(errno));
-    ioctl(nbd, NBD_CLEAR_QUE);
-    ioctl(nbd, NBD_CLEAR_SOCK);
-    _exit(0);
-  }
-  sleep(1);
-  fprintf(stderr, "q3s-nbd: %s attached, served by pid %d\n", device, pid);
+  // /dev/nbd<index>
+  const char *digits = device + strcspn(device, "0123456789");
+  if (*digits == 0) { fprintf(stderr, "q3s-nbd: device must be /dev/nbd<N>\n"); return 1; }
+  uint32_t index = (uint32_t)strtoul(digits, NULL, 10);
+  if (nbd_connect(index, sock, size, tflags) != 0) return 1;
+  fprintf(stderr, "q3s-nbd: %s attached (the kernel holds the connection)\n", device);
   return 0;
 }
