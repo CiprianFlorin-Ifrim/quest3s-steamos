@@ -13,7 +13,11 @@
 //       every other UID. Watches are accepted; nothing changes, so no callback ever fires.
 //   oculus.internal.power.IVrPowerManager/default
 //       Meta's VR power manager (system server). A registered client is told STANDBY (1), then RUNNING (2).
-//       Locks and idle notices are accepted; the power state never changes after that.
+//       Locks are accepted; the power state never changes after that. Idle notices (trackingservice's activity
+//       monitor: notifyDeviceIdle when the headset lies still, notifyDeviceNotIdle when it moves again) are how
+//       Horizon tells on the Quest 3S that the headset was taken off or put on (the MCU's proximity is not armed
+//       on this device). They are passed to the bridge (q3s-trackbridge, abstract socket @q3s-activity), which
+//       reports presence to the SteamVR driver.
 //   vrfocus (oculus.internal.IVrFocusService)
 //       Meta's VR focus service (system server). trackingservice gives its shared memory only to the client that
 //       has VR focus. Focus is reported for one process only: our bridge (/postinstall/q3s-trackbridge).
@@ -41,8 +45,11 @@
 #include <pthread.h>
 #include <fcntl.h>
 #include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -283,6 +290,21 @@ static void *power_announce(void *arg)
 	return NULL;
 }
 
+// An idle notice to the bridge: one byte, '0' idle, '1' active. Datagrams, so a bridge that is not (yet) running
+// loses nothing but this notice; the bridge assumes active until told.
+static void activity_send(int active)
+{
+	static int sock = -1;
+	if (sock < 0) sock = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (sock < 0) return;
+	struct sockaddr_un a = { .sun_family = AF_UNIX };
+	static const char name[] = "q3s-activity";   // abstract: sun_path[0] = 0
+	memcpy(a.sun_path + 1, name, sizeof(name) - 1);
+	const char c = active ? '1' : '0';
+	if (sendto(sock, &c, 1, MSG_NOSIGNAL, (struct sockaddr *)&a, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + sizeof(name) - 1)) != 1)
+		printf("q3s-standins: activity notice not delivered to the bridge\n");
+}
+
 static binder_status_t power_tx(AIBinder *b, transaction_code_t code, const AParcel *in, AParcel *out)
 {
 	(void)b;
@@ -300,10 +322,17 @@ static binder_status_t power_tx(AIBinder *b, transaction_code_t code, const APar
 		return reply_ok(out);
 	case PM_IS_LOCKED:
 		return reply_bool(out, false);
-	case PM_UNREGISTER_CLIENT:
 	case PM_NOTIFY_ALMOST_IDLE:
+		printf("q3s-standins: IVrPowerManager.notifyDeviceAlmostIdle\n");
+		fflush(stdout);
+		return reply_ok(out);
 	case PM_NOTIFY_IDLE:
 	case PM_NOTIFY_NOT_IDLE:
+		printf("q3s-standins: IVrPowerManager.notifyDevice%s\n", code == PM_NOTIFY_IDLE ? "Idle" : "NotIdle");
+		fflush(stdout);
+		activity_send(code == PM_NOTIFY_NOT_IDLE);
+		return reply_ok(out);
+	case PM_UNREGISTER_CLIENT:
 	case PM_ACQUIRE_LOCK:
 	case PM_RELEASE_LOCK:
 		return reply_ok(out);

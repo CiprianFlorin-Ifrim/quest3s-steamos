@@ -13,6 +13,14 @@
 // dies, the region goes with it: the bridge exits, the supervisor starts it again, and the driver's connection
 // closes, so it connects again for the new region.
 //
+// It also tells the driver whether the headset is worn. Meta's sensors HAL reads the proximity sensor (through
+// SyncBoss) and reports PROX_ON and PROX_OFF to callbacks registered on vendor.oculus.hardware.sensors_java@1.0::
+// IPowerstate/default (HIDL), as Meta's framework does (oculus.internal.MountEventNotifier). The bridge registers one
+// over hwbinder (q3s-hidl.h) and sends each change to the connected drivers (q3s_presence_msg). IPowerstate methods:
+// 1 registerPowerstateCallback, 2 unregisterPowerstateCallback, 3 isMounted, 4 setBackoff, 5 setEnabled; the
+// callback's method 1 is notifyPowerstateEvent(int32), one way. A new callback first gets the current state. The
+// HAL passes events on only after a client calls setEnabled(true), which the bridge does first.
+//
 // It runs inside the Android base (bionic, Meta's libbinder_ndk), as user system.
 // Usage: q3s-trackbridge                 serve the region
 //        q3s-trackbridge --print <s>     print the newest state twice a second for <s> seconds (check T3), then exit
@@ -20,6 +28,8 @@
 //                                        first bytes of its data, then exit (to learn a region before using it)
 //        q3s-trackbridge --fidelity <feature> <level> [s]  ask Meta's tracking fidelity service for a feature at a
 //                                        fidelity level (setFeatureFidelity), hold it for <s> seconds, then exit
+//        q3s-trackbridge --powerstate <s>  print isMounted and the powerstate events for <s> seconds, then exit
+//        q3s-trackbridge --probe-env     dump the tracking environment's shared memory (read only), then exit
 #include <android/binder_ibinder.h>
 #include <android/binder_parcel.h>
 #include <android/binder_status.h>
@@ -41,6 +51,7 @@
 #include <unistd.h>
 
 #include "q3s_headregion.h"
+#include "q3s-hidl.h"
 
 #define BROKER_NAME "oculus.internal.tracking.IMemoryBrokerService/default"
 #define BROKER_DESCRIPTOR "oculus.internal.tracking.IMemoryBrokerService"
@@ -52,6 +63,14 @@
 #define REGION_HEAD_TRACKER 7
 #define ASHMEM_GET_SIZE _IO(0x77, 4)   // the broker's regions are ashmem: fstat gives no size
 #define MAX_PEERS 8
+#define POWERSTATE_FQNAME "vendor.oculus.hardware.sensors_java@1.0::IPowerstate"
+#define POWERSTATE_CALLBACK "vendor.oculus.hardware.sensors_java@1.0::IPowerstateCallback"
+#define POWERSTATE_REGISTER 1
+#define POWERSTATE_IS_MOUNTED 3
+#define POWERSTATE_SET_ENABLED 5
+#define POWERSTATE_NOTIFY 1   // IPowerstateCallback::notifyPowerstateEvent
+#define POWERSTATE_PROX_ON 2
+#define POWERSTATE_PROX_OFF 3
 
 static AIBinder *(*sm_wait)(const char *);
 
@@ -160,6 +179,160 @@ static int print_mode(const uint8_t *data, double seconds)
 	return 0;
 }
 
+// Powerstate events, from Meta's framework (PowerstateEventNotifier); 9 and 10 are not named there.
+static const char *powerstate_name(int32_t e)
+{
+	static const char *const names[] = { "SYSTEM_UP", "SYSTEM_DOWN", "PROX_ON", "PROX_OFF", "GENERIC_WAKE", "BUTTONS",
+		"IMU_MOTION", "HMD_CONNECT", "PAIRING", "?", "?", "HMD_DISCONNECT", "STANDBY", "PAIRED", "UNPAIRED" };
+	return e >= 0 && e < (int32_t)(sizeof(names) / sizeof(names[0])) ? names[e] : "?";
+}
+
+static struct hidl_conn ps_conn = { .fd = -1 };
+// Presence, as Horizon decides it on the Quest 3S (VrPowerManagerService): the proximity state from Meta's sensor
+// service (PROX_ON / PROX_OFF; on this device only the PROX_ON every client gets at registration, the MCU's
+// proximity is not armed), and the activity monitor's idle notices (the headset lies still: taken off; it moves
+// again: put on), which reach q3s-standins as IVrPowerManager calls and come here on @q3s-activity. Worn unless
+// proximity says off or the headset is idle.
+static int ps_prox = -1;          // -1 until the sensor service says, then 0 or 1
+static int ps_active = 1;         // 0 after notifyDeviceIdle, 1 after notifyDeviceNotIdle (and until told)
+static int ps_activity_known;     // an idle notice has arrived
+static int ps_worn = -1;          // what the drivers were last told; -1 before anything is known
+static int ps_peers[MAX_PEERS];   // the drivers to tell (serve's connections)
+static int ps_npeers;
+
+static int send_presence(int peer)
+{
+	struct q3s_presence_msg m = { Q3S_PRESENCE_MAGIC, (uint32_t)ps_worn, 0 };
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	m.time = (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+	return send(peer, &m, sizeof(m), MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)sizeof(m) ? 0 : -1;
+}
+
+// Recompute presence from both sources and tell the drivers if it changed (as Meta's MountEventNotifier, changes
+// only). Nothing is said before either source is known.
+static void update_presence(const char *why)
+{
+	if (ps_prox < 0 && !ps_activity_known) return;
+	const int worn = ps_prox == 0 ? 0 : ps_active;
+	if (worn == ps_worn) return;
+	ps_worn = worn;
+	printf("q3s-trackbridge: the headset is %s (%s)\n", worn ? "worn" : "not worn", why);
+	fflush(stdout);
+	for (int i = 0; i < ps_npeers; i++) send_presence(ps_peers[i]);
+}
+
+// The activity socket, for q3s-standins' idle notices: one byte per datagram, '0' idle, '1' active. Only root and
+// system (uid 0, 1000) are listened to, so no other process can make the headset look taken off.
+static int activity_open(void)
+{
+	int s = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	struct sockaddr_un a = { .sun_family = AF_UNIX };
+	static const char name[] = "q3s-activity";
+	memcpy(a.sun_path + 1, name, sizeof(name) - 1);
+	const int on = 1;
+	if (s < 0 || setsockopt(s, SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) < 0 ||
+	    bind(s, (struct sockaddr *)&a, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + sizeof(name) - 1)) < 0) {
+		fprintf(stderr, "q3s-trackbridge: socket @%s: %s; idle notices are not used\n", name, strerror(errno));
+		if (s >= 0) close(s);
+		return -1;
+	}
+	return s;
+}
+
+static void activity_read(int s)
+{
+	for (;;) {
+		char c;
+		union { struct cmsghdr h; char buf[CMSG_SPACE(sizeof(struct ucred))]; } u;
+		struct iovec v = { &c, 1 };
+		struct msghdr msg = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = u.buf, .msg_controllen = sizeof(u.buf) };
+		if (recvmsg(s, &msg, MSG_DONTWAIT) != 1) return;
+		const struct ucred *cr = NULL;
+		for (struct cmsghdr *h = CMSG_FIRSTHDR(&msg); h; h = CMSG_NXTHDR(&msg, h))
+			if (h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_CREDENTIALS) cr = (const struct ucred *)CMSG_DATA(h);
+		if (!cr || (cr->uid != 0 && cr->uid != 1000) || (c != '0' && c != '1')) {
+			fprintf(stderr, "q3s-trackbridge: ignored an activity notice (pid %d, uid %d)\n", cr ? cr->pid : -1, cr ? (int)cr->uid : -1);
+			continue;
+		}
+		ps_active = c == '1';
+		ps_activity_known = 1;
+		update_presence(ps_active ? "moving again" : "lying still");
+	}
+}
+
+static int on_powerstate(void *ctx, uint32_t code, const uint8_t *data, size_t len)
+{
+	(void)ctx;
+	int32_t e;
+	if (code != POWERSTATE_NOTIFY || len < 4) return -1;
+	memcpy(&e, data, 4);
+	printf("q3s-trackbridge: powerstate event %d (%s)\n", e, powerstate_name(e));
+	if (e != POWERSTATE_PROX_ON && e != POWERSTATE_PROX_OFF) return 0;
+	ps_prox = e == POWERSTATE_PROX_ON;
+	update_presence("proximity");
+	return 0;
+}
+
+static void on_powerstate_death(void *ctx, uint64_t cookie)
+{
+	(void)ctx; (void)cookie;
+	fprintf(stderr, "q3s-trackbridge: the sensors HAL died; exiting so that the callback is registered again\n");
+	_exit(1);
+}
+
+// Register the powerstate callback. Returns the hwbinder descriptor to poll, or -1 (then nobody is told about
+// presence, and the driver keeps the headset worn).
+static int powerstate_start(void)
+{
+	ps_conn.cb_descriptor = POWERSTATE_CALLBACK;
+	ps_conn.on_call = on_powerstate;
+	ps_conn.on_death = on_powerstate_death;
+	if (hidl_open(&ps_conn) < 0) { fprintf(stderr, "q3s-trackbridge: /dev/hwbinder: %s\n", strerror(errno)); return -1; }
+	uint32_t ps = 0;
+	for (int attempt = 0; attempt < 10 && !ps; attempt++) {
+		ps = hidl_get_service(&ps_conn, POWERSTATE_FQNAME, "default");
+		if (!ps) sleep(1);
+	}
+	if (!ps) { fprintf(stderr, "q3s-trackbridge: no %s/default\n", POWERSTATE_FQNAME); return -1; }
+	struct hidl_parcel p = { 0 };
+	hidl_token(&p, POWERSTATE_FQNAME);
+	uint8_t out[16];
+	size_t n = sizeof(out);
+	int32_t mounted = -1;
+	if (hidl_call(&ps_conn, ps, POWERSTATE_IS_MOUNTED, &p, 0, out, &n) == 0 && n >= 8) memcpy(&mounted, out + 4, 4);
+	printf("q3s-trackbridge: IPowerstate isMounted: %d\n", mounted);
+	// The HAL's reader thread drops every SyncBoss powerstate event, and keeps isMounted at its start value,
+	// until a client enables them (setEnabled sets that one flag, nothing more; seen in the HAL's code).
+	memset(&p, 0, sizeof(p));
+	hidl_token(&p, POWERSTATE_FQNAME);
+	hidl_i32(&p, 1);
+	int r = hidl_call(&ps_conn, ps, POWERSTATE_SET_ENABLED, &p, 0, NULL, NULL);
+	if (r < 0) { fprintf(stderr, "q3s-trackbridge: IPowerstate setEnabled failed: %d\n", r); return -1; }
+	memset(&p, 0, sizeof(p));
+	hidl_token(&p, POWERSTATE_FQNAME);
+	hidl_local_binder(&p);
+	r = hidl_call(&ps_conn, ps, POWERSTATE_REGISTER, &p, 0, NULL, NULL);
+	if (r < 0) { fprintf(stderr, "q3s-trackbridge: registerPowerstateCallback failed: %d\n", r); return -1; }
+	hidl_link_to_death(&ps_conn, ps, 1);
+	printf("q3s-trackbridge: powerstate callback registered\n");
+	struct pollfd pf = { ps_conn.fd, POLLIN, 0 };
+	if (poll(&pf, 1, 500) == 1) hidl_run(&ps_conn, NULL);   // the current state, which the sensor service sends at once
+	return ps_conn.fd;
+}
+
+static int powerstate_mode(double seconds)
+{
+	int fd = powerstate_start();
+	if (fd < 0) return 1;
+	double end = clock_s(CLOCK_MONOTONIC) + seconds;
+	for (double now; (now = clock_s(CLOCK_MONOTONIC)) < end;) {
+		struct pollfd pf = { fd, POLLIN, 0 };
+		if (poll(&pf, 1, (int)((end - now) * 1000) + 1) == 1) hidl_run(&ps_conn, NULL);
+	}
+	return 0;
+}
+
 static int send_region(int peer, int fd, const struct q3s_region_msg *m)
 {
 	struct iovec iov = { (void *)m, sizeof(*m) };
@@ -189,19 +362,29 @@ static int serve(int fd, const struct q3s_region_msg *m)
 	}
 	printf("q3s-trackbridge: serving the head region on @%s\n", Q3S_REGION_SOCKET);
 	fflush(stdout);
-	struct pollfd pf[1 + MAX_PEERS];
+	int hb = powerstate_start();
+	int act = activity_open();
+	// pf[0]: new drivers; pf[1]: hwbinder, pf[2]: idle notices (each ignored when -1); pf[3...]: the drivers.
+	enum { kFirstPeer = 3 };
+	struct pollfd pf[kFirstPeer + MAX_PEERS];
 	int npeers = 0;
 	for (;;) {
 		pf[0] = (struct pollfd){ ls, POLLIN, 0 };
-		if (poll(pf, (nfds_t)(1 + npeers), -1) < 0) { if (errno == EINTR) continue; return 1; }
-		for (int i = npeers; i >= 1; i--) {
+		pf[1] = (struct pollfd){ hb, POLLIN, 0 };
+		pf[2] = (struct pollfd){ act, POLLIN, 0 };
+		if (poll(pf, (nfds_t)(kFirstPeer + npeers), -1) < 0) { if (errno == EINTR) continue; return 1; }
+		for (int i = kFirstPeer + npeers - 1; i >= kFirstPeer; i--) {
 			if (!(pf[i].revents & (POLLHUP | POLLERR | POLLIN))) continue;
 			char b[16];
 			if ((pf[i].revents & POLLIN) && recv(pf[i].fd, b, sizeof(b), MSG_DONTWAIT) > 0) continue;   // nothing is expected
 			close(pf[i].fd);
-			pf[i] = pf[npeers--];
+			pf[i] = pf[kFirstPeer + --npeers];
 			printf("q3s-trackbridge: a client left (%d connected)\n", npeers);
 		}
+		ps_npeers = npeers;
+		for (int i = 0; i < npeers; i++) ps_peers[i] = pf[kFirstPeer + i].fd;
+		if (pf[1].revents & POLLIN) hidl_run(&ps_conn, NULL);
+		if (pf[2].revents & POLLIN) activity_read(act);
 		if (!(pf[0].revents & POLLIN)) continue;
 		int p = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
 		if (p < 0) continue;
@@ -217,7 +400,10 @@ static int serve(int fd, const struct q3s_region_msg *m)
 			close(p);
 			continue;
 		}
-		pf[1 + npeers++] = (struct pollfd){ p, POLLIN, 0 };
+		pf[kFirstPeer + npeers++] = (struct pollfd){ p, POLLIN, 0 };
+		ps_peers[npeers - 1] = p;
+		ps_npeers = npeers;
+		if (ps_worn >= 0) send_presence(p);
 		printf("q3s-trackbridge: gave the head region to pid %d, uid %d (%d connected)\n", cr.pid, (int)cr.uid, npeers);
 		fflush(stdout);
 	}
@@ -251,6 +437,49 @@ static int probe_mode(AIBinder *broker, AIBinder *client, int type)
 		}
 	}
 	printf("q3s-trackbridge: %d nonzero 16-byte rows in %d data bytes\n", nonzero, fields[1]);
+	return 0;
+}
+
+// --probe-env: the tracking environment's shared memory (oculus.internal.ITrackingEnvironment, service
+// "TrackingEnvironment", getSharedMemory = transaction 1, from Meta's proxy in libossdk.oculus.so; 2 and 3 are the
+// orientation-only mode, never called here). Maps it read only and prints its size and the nonzero 16-byte rows, to
+// learn its layout (task 45: the tracker's floor estimate).
+static int probe_env_mode(void)
+{
+	AIBinder_Class *cls = AIBinder_Class_define("oculus.internal.ITrackingEnvironment", on_create, on_destroy, no_tx);
+	AIBinder *env = sm_wait("TrackingEnvironment");
+	if (!env || !AIBinder_associateClass(env, cls)) { fprintf(stderr, "q3s-trackbridge: no TrackingEnvironment\n"); return 1; }
+	AParcel *in = NULL, *out = NULL;
+	if (AIBinder_prepareTransaction(env, &in) != STATUS_OK) return 1;
+	binder_status_t r = AIBinder_transact(env, 1, &in, &out, 0);
+	if (r != STATUS_OK) { fprintf(stderr, "q3s-trackbridge: transact failed: %d\n", r); return 1; }
+	AStatus *st = NULL;
+	if (AParcel_readStatusHeader(out, &st) != STATUS_OK || !AStatus_isOk(st)) {
+		fprintf(stderr, "q3s-trackbridge: refused: %s\n", st ? AStatus_getDescription(st) : "?");
+		return 1;
+	}
+	int fd = -1;
+	if (AParcel_readParcelFileDescriptor(out, &fd) != STATUS_OK || fd < 0) { fprintf(stderr, "q3s-trackbridge: no descriptor\n"); return 1; }
+	int size = ioctl(fd, ASHMEM_GET_SIZE, 0);
+	if (size <= 0) { struct stat sb; size = fstat(fd, &sb) == 0 ? (int)sb.st_size : 0; }
+	printf("q3s-trackbridge: environment region is %d bytes\n", size);
+	if (size <= 0) return 1;
+	const uint8_t *m = mmap(NULL, (size_t)size, PROT_READ, MAP_SHARED, fd, 0);
+	if (m == MAP_FAILED) { fprintf(stderr, "q3s-trackbridge: mmap: %s\n", strerror(errno)); return 1; }
+	int rows = 0;
+	for (int off = 0; off + 16 <= size && rows < 160; off += 16) {
+		int z = 1;
+		for (int i = 0; i < 16; i++) z &= m[off + i] == 0;
+		if (z) continue;
+		rows++;
+		float f[4];
+		memcpy(f, m + off, 16);
+		printf("%06x:", off);
+		for (int i = 0; i < 16; i++) printf(" %02x", m[off + i]);
+		printf("  | %g %g %g %g\n", f[0], f[1], f[2], f[3]);
+	}
+	AStatus_delete(st);
+	AParcel_delete(out);
 	return 0;
 }
 
@@ -288,6 +517,17 @@ int main(int argc, char **argv)
 		if (!sm_wait) return 1;
 		AIBinder_Class *cls = AIBinder_Class_define(FIDELITY_DESCRIPTOR, on_create, on_destroy, no_tx);
 		return fidelity_mode(cls, atoi(argv[2]), atoi(argv[3]), argc > 4 ? atoi(argv[4]) : 0);
+	}
+	if (argc > 2 && !strcmp(argv[1], "--powerstate")) {
+		setvbuf(stdout, NULL, _IOLBF, 0);
+		return powerstate_mode(atof(argv[2]));
+	}
+	if (argc > 1 && !strcmp(argv[1], "--probe-env")) {
+		setvbuf(stdout, NULL, _IOLBF, 0);
+		void *hb = dlopen("libbinder_ndk.so", RTLD_NOW);
+		sm_wait = hb ? (AIBinder *(*)(const char *))dlsym(hb, "AServiceManager_waitForService") : NULL;
+		if (!sm_wait) return 1;
+		return probe_env_mode();
 	}
 	int probe_type = argc > 2 && !strcmp(argv[1], "--probe") ? atoi(argv[2]) : -1;
 	double print_seconds = argc > 2 && !strcmp(argv[1], "--print") ? atof(argv[2]) : 0;

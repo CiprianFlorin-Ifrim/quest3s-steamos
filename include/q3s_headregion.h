@@ -7,6 +7,12 @@
  * or Meta's tracker stopped), and the driver connects again for a new descriptor. The driver maps the region read
  * only. Nothing copies poses: Meta's tracker writes them into the region, and the driver reads them there.
  *
+ * Presence: after the region message, the bridge sends struct q3s_presence_msg (no descriptor) each time the
+ * headset is put on or taken off, as Horizon decides it on the Quest 3S: Meta's sensor service's proximity state
+ * (PROX_ON and PROX_OFF) and Meta's activity monitor (idle when the headset lies still, active when it moves
+ * again), and once at connect when the state is known. The driver sets SteamVR's /proximity from it. Without a presence
+ * message (no sensor service, or the bridge is gone) the driver reports the headset as worn.
+ *
  * Region layout, from Meta's reader libheadtracker.oculus.so (HEAD_TRACKER, 5552 bytes of data at offset 16 of
  * an ashmem region of 5568 bytes on firmware v71); offsets from the data start:
  *   0x0000  u32 sequence, u32 sequence copy        seqlock of the newest state
@@ -45,6 +51,14 @@ struct q3s_region_msg {
 	uint32_t data_size;   /* 5552 for HEAD_TRACKER */
 	int32_t clock_id;     /* the clock of the state times: CLOCK_MONOTONIC (1) or CLOCK_BOOTTIME (7) */
 	uint32_t reserved;
+};
+
+#define Q3S_PRESENCE_MAGIC 0x50533351u      /* "Q3SP" */
+
+struct q3s_presence_msg {
+	uint32_t magic; /* Q3S_PRESENCE_MAGIC */
+	uint32_t worn;  /* 1 when the headset is worn, 0 when it is not */
+	int64_t time;   /* CLOCK_MONOTONIC (ns) when the bridge received the event */
 };
 
 #define Q3S_HEAD_DATA_SIZE 5552u
