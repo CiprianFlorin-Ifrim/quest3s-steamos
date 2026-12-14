@@ -1,0 +1,2 @@
+# Quest 3S: the stepping time service (systemd/q3s-timesync.service), ahead of systemd-timesyncd (masked).
+q3s-timesync.service

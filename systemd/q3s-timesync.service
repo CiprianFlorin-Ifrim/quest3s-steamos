@@ -1,0 +1,47 @@
+# Network time for the Quest 3S (timesync/q3s-timesync.c): steps the wall clock as Android does and never changes the
+# clock's rate, so that Meta's SyncBoss time sync keeps working (systemd-timesyncd's slewing trips it and Meta's
+# sensors HAL aborts). Takes systemd-timesyncd's place: same user, capability, folders and ordering, listed in
+# ntp-units.d so that timedated (Steam's "set time automatically") turns it on and off.
+[Unit]
+Description=Network Time Synchronization (stepping, Quest 3S)
+ConditionCapability=CAP_SYS_TIME
+DefaultDependencies=no
+After=systemd-sysusers.service
+Before=time-set.target sysinit.target shutdown.target
+Conflicts=shutdown.target systemd-timesyncd.service
+Wants=time-set.target
+
+[Service]
+ExecStart=/usr/lib/q3s/q3s-timesync 50
+User=systemd-timesync
+AmbientCapabilities=CAP_SYS_TIME
+CapabilityBoundingSet=CAP_SYS_TIME
+Environment=SYSTEMD_NSS_RESOLVE_VALIDATE=0
+RuntimeDirectory=systemd/timesync
+RuntimeDirectoryPreserve=yes
+StateDirectory=systemd/timesync
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectProc=invisible
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallErrorNumber=EPERM
+SystemCallFilter=@system-service @clock
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=sysinit.target

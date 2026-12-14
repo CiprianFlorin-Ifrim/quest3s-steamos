@@ -219,6 +219,17 @@ ln -sf /etc/systemd/system/q3s-bluetooth.service "$R/etc/systemd/system/multi-us
 install -m 755 "$SRC/rtc/q3s-rtc-offset" "$R/usr/lib/q3s/"
 install -m 644 "$SRC/systemd/q3s-rtc-offset.service" "$SRC/systemd/q3s-rtc-offset.path" "$R/etc/systemd/system/"
 ln -sf /etc/systemd/system/q3s-rtc-offset.path "$R/etc/systemd/system/multi-user.target.wants/q3s-rtc-offset.path"
+# Network time by stepping the wall clock, as Android keeps it (timesync/q3s-timesync.c): systemd-timesyncd slews
+# CLOCK_MONOTONIC after each sync, which trips Meta's SyncBoss time sync and makes Meta's sensors HAL abort.
+# q3s-timesync takes timesyncd's place: listed first in ntp-units.d (timedated, Steam's automatic time), timesyncd
+# masked. Linked against the system's glibc (2.39, as the build container's), for getaddrinfo's NSS modules.
+gcc -O2 -Wall -Wextra -o "$R/usr/lib/q3s/q3s-timesync" "$SRC/timesync/q3s-timesync.c"
+install -m 644 "$SRC/systemd/q3s-timesync.service" "$R/etc/systemd/system/"
+install -m 644 "$SRC/systemd/50-q3s-timesync.list" "$R/usr/lib/systemd/ntp-units.d/"
+mkdir -p "$R/etc/systemd/system/sysinit.target.wants"
+ln -sf /etc/systemd/system/q3s-timesync.service "$R/etc/systemd/system/sysinit.target.wants/q3s-timesync.service"
+rm -f "$R/etc/systemd/system/sysinit.target.wants/systemd-timesyncd.service" "$R/etc/systemd/system/dbus-org.freedesktop.timesync1.service"
+ln -sf /dev/null "$R/etc/systemd/system/systemd-timesyncd.service"
 # Wi-Fi (task 15): Meta's driver from vendor_dlkm (systemd/q3s-wlan.service); NetworkManager as on the Frame.
 install -m 644 "$SRC/systemd/q3s-wlan.service" "$R/etc/systemd/system/"
 ln -sf /etc/systemd/system/q3s-wlan.service "$R/etc/systemd/system/multi-user.target.wants/q3s-wlan.service"
