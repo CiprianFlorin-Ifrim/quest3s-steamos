@@ -192,3 +192,8 @@ From the headset (task 18.4): `trackingservice` uses the VR focus monitor ("Memo
 3. The stand-ins the sensors service needs and the sensors service; check T2 (done 2026-12-13, IMU stream left for T3).
 4. `trackingservice` and `q3s-trackbridge`; check T3 (done 2026-12-13: 3DoF and 6DoF, confirmed by the user's motion tests).
 5. The driver change and the systemd units; check T4 (done 2026-12-13).
+
+
+## Result, calibration and mixed reality services (2026-12-14)
+
+Meta's calibration server (`calibration_svr`, service `HMDCalibration`) was missing from the base. Without it mrsystemservice exited about every 100 s ("Failed to get factory calibration") until the supervisor stopped it after 20 restarts, the tracker could not publish its online calibration ("Failed to obtain a CalibrationProducer instance"), and its hand client logged connection errors without end. The base now runs it (persist stays read-only, so its online calibration saves fail without harm). mrsystemservice then needed Qualcomm's synx fence device, which the base's `/dev` now has with Meta's ueventd mode. After a fresh boot (root image 32): all three services stay up, the errors stop after startup, head tracking about 780 states a second.
