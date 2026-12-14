@@ -94,7 +94,26 @@ SteamOS boots from memory with `fastboot boot`, with its root file system and ho
 | Audio | In progress: the DSP's audio framework starts; the sound card waits for Meta's sensor lock driver |
 | Controllers, hands, IPD, proximity, sleep | Not yet |
 
-## 6. Limitations
+## 6. Running
+
+Build, on a Mac with Docker (Colima) and a case-sensitive volume for the kernel tree:
+
+    kernel/build-v71.sh                 # Meta's kernel with kernel/patches and kernel/steamos-*.config (inside docker/kernel-build)
+    initramfs/build.sh <ramdisk.cpio>   # the init, the NBD client, the boot logo tool and the domain mapper
+    tools/build-rootfs.sh <Frame root image> <root image>
+    tools/make-home-image.sh <home image>
+
+The kernel and the ramdisk go into a boot image made from the headset's own boot image (its header and command line, with `hci_uart.qca_soc=wcn6855` added). Run, with the headset on USB:
+
+    tools/serve-rootfs.sh <root image>          # keep running; never stop it while SteamOS runs from it
+    tools/serve-home.sh <home image>            # keep running
+    tools/reboot-to-steamos.py <boot image>     # optional: SteamOS reboots come back to SteamOS
+    tools/usb-internet.sh on                    # optional: the Mac's internet over the USB link
+    fastboot boot <boot image>                  # from the bootloader (adb reboot bootloader)
+
+To return to Android, reboot without `reboot-to-steamos.py` running, or power the headset off.
+
+## 7. Limitations
 
 | Limitation | Reason |
 |---|---|
