@@ -30,6 +30,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <linux/input.h>
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -219,6 +220,18 @@ public:
 		Log("q3s: HMD activated as device %u, display %ux%u at %.0f Hz\n", id_, kPanelWidth, kPanelHeight, kRefreshHz);
 		running_ = true;
 		thread_ = std::thread([this] { TrackingThread(); });
+		// The Action button, as Horizon OS uses the Meta button: a tap toggles the dashboard (and toggles room view on
+		// a double tap, and clicks with the head-gaze laser, as the Steam Frame's headset button), a hold recenters
+		// without touching the dashboard. SteamVR's binding modes cannot tell a tap from a hold on one input, so the
+		// driver does (ButtonThread): /input/system gets the taps, /input/recenter follows the button while it is held
+		// and SteamVR's quickrecenter long press (1 s, with its progress indicator) is bound to it (resources/input).
+		VRProperties()->SetStringProperty(c, Prop_ControllerType_String, "q3s_hmd");
+		VRProperties()->SetStringProperty(c, Prop_InputProfilePath_String, "{q3s}/input/q3s_hmd_profile.json");
+		if (VRDriverInput()->CreateBooleanComponent(c, "/input/system/click", &system_) == VRInputError_None &&
+		    VRDriverInput()->CreateBooleanComponent(c, "/input/recenter/click", &recenter_) == VRInputError_None)
+			button_thread_ = std::thread([this] { ButtonThread(); });
+		else
+			Log("q3s: could not create the Action button's inputs\n");
 		return VRInitError_None;
 	}
 
@@ -312,8 +325,59 @@ private:
 		running_ = false;
 		if (thread_.joinable())
 			thread_.join();
+		if (button_thread_.joinable())
+			button_thread_.join();
 	}
 
+	// The headset's Action button: KEY_SWITCHVIDEOMODE (227, "mr_toggle" in Meta's device tree) on the gpio-keys
+	// input device. Read only, never grabbed, so other readers still see it.
+	void ButtonThread()
+	{
+		int fd = -1;
+		for (int n = 0; n < 32 && fd < 0; n++) {
+			char path[64], name[64] = "";
+			snprintf(path, sizeof(path), "/sys/class/input/event%d/device/name", n);
+			FILE *f = fopen(path, "re");
+			if (!f)
+				continue;
+			if (fgets(name, sizeof(name), f) && !strncmp(name, "gpio-keys", 9) && (name[9] == '\n' || !name[9])) {
+				snprintf(path, sizeof(path), "/dev/input/event%d", n);
+				fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+				if (fd < 0)
+					Log("q3s: %s: %s; the Action button is not available\n", path, strerror(errno));
+			}
+			fclose(f);
+		}
+		if (fd < 0) {
+			Log("q3s: no gpio-keys input device; the Action button is not available\n");
+			return;
+		}
+		Log("q3s: Action button ready (gpio-keys, key %d)\n", kActionKey);
+		double pressed_at = 0;
+		while (running_) {
+			pollfd pf = { fd, POLLIN, 0 };
+			if (poll(&pf, 1, 200) != 1)
+				continue;
+			input_event ev;
+			while (read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+				if (ev.type != EV_KEY || ev.code != kActionKey || ev.value == 2)   // 2: autorepeat
+					continue;
+				const double t = ev.input_event_sec + ev.input_event_usec * 1e-6;
+				if (ev.value == 1) {
+					pressed_at = t;
+					VRDriverInput()->UpdateBooleanComponent(recenter_, true, 0.0);
+				} else {
+					VRDriverInput()->UpdateBooleanComponent(recenter_, false, 0.0);
+					if (t - pressed_at < kTapSeconds) {   // a tap: one press and release of /input/system
+						VRDriverInput()->UpdateBooleanComponent(system_, true, 0.0);
+						usleep(30 * 1000);
+						VRDriverInput()->UpdateBooleanComponent(system_, false, 0.0);
+					}
+				}
+			}
+		}
+		close(fd);
+	}
 
 	static double Now(clockid_t clock)
 	{
@@ -558,6 +622,10 @@ private:
 	}
 
 	std::atomic<bool> running_{false}, tracked_{false};
+	static constexpr int kActionKey = 227;   // KEY_SWITCHVIDEOMODE
+	static constexpr double kTapSeconds = 1.0;   // shorter than SteamVR's quickrecenter long press (1 s): a tap
+	VRInputComponentHandle_t system_ = k_ulInvalidInputComponentHandle, recenter_ = k_ulInvalidInputComponentHandle;
+	std::thread button_thread_;
 	std::thread thread_;
 	timing::Panel panel_ = {};       // the last panel timing given to SteamVR (vrserver's thread only)
 	double next_timing_ = 0, next_timing_log_ = 0;

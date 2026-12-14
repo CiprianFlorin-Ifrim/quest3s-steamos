@@ -1,0 +1,79 @@
+{
+	"action_manifest_version": 0,
+	"alias_info": {},
+	"app_key": "openvr.component.vrcompositor",
+	"bindings": {
+		"/actions/lasermouse": {
+			"poses": [
+				{
+					"output": "/actions/lasermouse/in/pointer",
+					"path": "/user/head/pose/raw"
+				}
+			],
+			"sources": [
+				{
+					"inputs": {
+						"click": {
+							"output": "/actions/lasermouse/in/leftclick"
+						}
+					},
+					"mode": "button",
+					"path": "/user/head/input/system"
+				}
+			]
+		},
+		"/actions/lasermouse_secondary": {
+			"poses": [],
+			"sources": [
+				{
+					"inputs": {
+						"click": {
+							"output": "/actions/lasermouse_secondary/in/SwitchLaserHand"
+						}
+					},
+					"mode": "button",
+					"path": "/user/head/input/system"
+				}
+			]
+		},
+		"/actions/system": {
+			"sources": [
+				{
+					"inputs": {
+						"click": {
+							"output": "/actions/system/in/ToggleDashboard"
+						},
+						"double": {
+							"output": "/actions/system/in/ToggleRoomView"
+						}
+					},
+					"mode": "button",
+					"path": "/user/head/input/system"
+				}
+			]
+		},
+		"/actions/quickrecenter": {
+			"sources": [
+				{
+					"inputs": {
+						"long": {
+							"output": "/actions/quickrecenter/in/Recenter"
+						}
+					},
+					"parameters": {
+						"long_press_delay": 1.0,
+						"long_press_expiry": 3.0
+					},
+					"mode": "button",
+					"path": "/user/head/input/recenter"
+				}
+			]
+		}
+	},
+	"category": "steamvr_input",
+	"controller_type": "q3s_hmd",
+	"description": "The Quest 3S's Action button as Horizon OS uses the Meta button. The driver tells a tap from a hold: a tap (released within 1 s) is /input/system, which toggles the dashboard, toggles room view on a double tap and clicks with the head-gaze laser, as the Steam Frame's headset button; a hold is /input/recenter, held 1 s for SteamVR's quickrecenter, so recentering does not toggle the dashboard.",
+	"name": "Default SteamVR Dashboard bindings for the Quest 3S headset",
+	"options": {},
+	"simulated_actions": []
+}

@@ -1,0 +1,26 @@
+{
+	"jsonid": "input_profile",
+	"controller_type": "q3s_hmd",
+	"input_bindingui_mode": "hmd",
+	"input_source": {
+		"/input/system": {
+			"type": "button",
+			"order": 1,
+			"click": true
+		},
+		"/input/recenter": {
+			"type": "button",
+			"order": 2,
+			"click": true
+		},
+		"/pose/raw": {
+			"type": "pose"
+		}
+	},
+	"default_bindings": [
+		{
+			"app_key": "openvr.component.vrcompositor",
+			"binding_url": "vrcompositor_bindings_q3s_hmd.json"
+		}
+	]
+}
