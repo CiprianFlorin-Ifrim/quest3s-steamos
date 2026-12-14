@@ -141,6 +141,11 @@ done
 install -m 644 "$SRC/systemd/q3s-bluetooth.service" "$R/etc/systemd/system/"
 # No Bluetooth device exists before it runs, so bluetooth.target cannot pull it in: multi-user.target does.
 ln -sf /etc/systemd/system/q3s-bluetooth.service "$R/etc/systemd/system/multi-user.target.wants/q3s-bluetooth.service"
+# BlueZ's pairings in the home (systemd/var-lib-bluetooth.mount), as SteamOS offloads /root and /srv.
+install -m 644 "$SRC/systemd/var-lib-bluetooth.mount" "$R/etc/systemd/system/"
+printf 'd /home/.steamos/offload/var/lib/bluetooth 0755 root root -\n' > "$R/etc/tmpfiles.d/q3s-offload.conf"
+mkdir -p "$R/etc/systemd/system/bluetooth.service.wants"
+ln -sf /etc/systemd/system/var-lib-bluetooth.mount "$R/etc/systemd/system/bluetooth.service.wants/var-lib-bluetooth.mount"
 # Real-time priority for the display kernel threads, in place of the Frame's set_kernel_thread_priorities.sh (which
 # knows only the Frame's thread names): SDE's crtc_event and crtc_commit threads run the Quest's commits, and a commit
 # that waits behind ordinary threads misses its vblank.

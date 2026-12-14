@@ -1,0 +1,19 @@
+# BlueZ keeps its pairings and link keys in /var/lib/bluetooth. On the Frame /var is a partition of its own; on the
+# Quest 3S the root's upper layer is RAM, so the folder is kept in the home, as SteamOS keeps /root and /srv there
+# (steamos-offload.target, /home/.steamos/offload). tmpfiles (q3s-offload.conf) makes the folder; SteamOS's own
+# offload mounts come before tmpfiles (local-fs.target), so this one is ordered by hand: after tmpfiles, before BlueZ.
+[Unit]
+Description=Quest 3S Offload - /var/lib/bluetooth
+DefaultDependencies=no
+After=systemd-tmpfiles-setup.service
+Before=bluetooth.service umount.target
+Conflicts=umount.target
+
+[Mount]
+What=/home/.steamos/offload/var/lib/bluetooth
+Where=/var/lib/bluetooth
+Type=none
+Options=bind
+
+[Install]
+WantedBy=bluetooth.service
