@@ -13,6 +13,12 @@ SteamVR places the dashboard, Steam's windows and the environment relative to th
 - **The Steam Frame** (driver_cv) keeps one SteamVR chaperone universe per relocalized map of its own SLAM service ("persistent_map_from_map", "CurUniverseIsRelocalized", states for half and full chaperone, "save standing"), and restores the floor and bounds when the map is recognised.
 - **The reference ports** wrote a default universe into `chaperone_info.vrchap` before vrserver starts and set the HMD properties 11003 (`Prop_SupportsInHMDRoomSetup_Bool`) and 11004 (`Prop_VRLinkClientHMDSupportsRoomSetupRequests_Bool`) for SteamVR's playspace menu (recenter, adjust floor height, set up playspace); a driver-provided chaperone JSON broke saving.
 
+## The tracker's own floor estimate (2026-12-14, later)
+
+- Guardian (`/system_ext/priv-app/Guardian`, native `libguardian.so`) runs on Meta's OpenXR runtime with internal extensions (`xrCreateGuardianFreespaceFeatureMETAI`, `xrSaveSpaceFB`, `xrDiscoverSpacesMETA`, `xrGetSpaceRoomLayoutFB`, ...), so it cannot run without Meta's VR runtime. It reads a floor from the tracker: `slamFloorHeight`, `isSlamFloorHeightValid`, "Max Auto Floor Height (SLAM)" (Horizon's automatic floor). Map persistence on Horizon goes through the same runtime (`xrSaveSpaceFB`, `SpatialPersistenceService`).
+- `ITrackingEnvironment.getSharedMemory` (transaction 1; 2 and 3 are the orientation-only mode) returns a 32-byte region, double-buffered in pairs: a sequence number, a state (2), a counter (15635) and a float pair that reads NaN with the headset lying on the desk. `libtrackingengines.so` is the only producer of `slamFloorHeight`, so the NaN pair is most likely the tracker's floor estimate, not yet valid (`q3s-trackbridge --probe-env`).
+- If it is: the bridge hands the floor to driver_q3s, which reports poses floor-based (or gives SteamVR the standing transform), so every session gets the floor automatically, as Horizon's auto floor, independent of map persistence. To confirm: read the region while the user wears the headset and walks a few steps.
+
 ## Why a quick fix is wrong
 
 A floor or play space stored in SteamVR's file is valid only while the tracking origin stays where it was: after the next boot Meta's origin is elsewhere (and the head height at start differs between sitting, standing and the desk), so a stored floor would be wrong, possibly by a metre. A default eye height (Meta's SDK uses 1.675 m when no floor is known) fails in the common case here, a boot with the headset on the desk.
