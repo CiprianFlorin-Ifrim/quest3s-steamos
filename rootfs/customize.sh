@@ -229,6 +229,12 @@ ln -sf /etc/systemd/system/q3s-wlan.service "$R/etc/systemd/system/multi-user.ta
 # and iwd does not: a WPA3-only network needs Steam's wpa_supplicant setting; WPA2 and WPA2/WPA3 networks work with both.
 mkdir -p "$R/etc/iwd"
 printf '[DriverQuirks]\nDefaultInterface=cnss_pci\n' > "$R/etc/iwd/main.conf"
+# A reboot of SteamOS comes back to SteamOS when the Mac runs tools/reboot-to-steamos.py (Steam restarts the system
+# after a client update); without it the reboot lands in Android as before.
+install -m 755 "$SRC/reboot/q3s-reboot-to-steamos" "$R/usr/lib/q3s/"
+install -m 644 "$SRC/systemd/q3s-reboot-to-steamos.service" "$R/etc/systemd/system/"
+mkdir -p "$R/etc/systemd/system/reboot.target.wants"
+ln -sf /etc/systemd/system/q3s-reboot-to-steamos.service "$R/etc/systemd/system/reboot.target.wants/q3s-reboot-to-steamos.service"
 # BlueZ's pairings in the home (systemd/var-lib-bluetooth.mount), as SteamOS offloads /root and /srv.
 install -m 644 "$SRC/systemd/var-lib-bluetooth.mount" "$R/etc/systemd/system/"
 printf 'd /home/.steamos/offload/var/lib/bluetooth 0755 root root -\n' > "$R/etc/tmpfiles.d/q3s-offload.conf"

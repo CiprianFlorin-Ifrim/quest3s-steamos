@@ -1,0 +1,13 @@
+#!/bin/bash
+# q3s-reboot-to-steamos: make a reboot of SteamOS come back to SteamOS. The headset boots SteamOS from RAM (fastboot
+# boot from the Mac), so a plain reboot lands in Android. When tools/reboot-to-steamos.py runs on the Mac, it answers
+# this request and boots SteamOS again as soon as the headset is in fastboot; this script then sets the reboot reason
+# "bootloader" (systemd passes /run/systemd/reboot-param to the kernel), which stops in fastboot. Without an answer
+# within 3 s, the reboot stays a plain one and Android starts, as before.
+reply=$(timeout 3 bash -c 'exec 3<>/dev/tcp/10.42.0.2/10811 && printf "reboot-to-steamos\n" >&3 && read -r r <&3 && echo "$r"' 2>/dev/null)
+if [ "$reply" = ok ]; then
+  echo bootloader > /run/systemd/reboot-param
+  echo "q3s-reboot-to-steamos: the Mac boots SteamOS again after this reboot"
+else
+  echo "q3s-reboot-to-steamos: no answer from the Mac, plain reboot (Android)"
+fi

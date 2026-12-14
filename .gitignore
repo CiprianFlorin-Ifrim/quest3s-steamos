@@ -1,3 +1,4 @@
 # Working documents, kept out of the repository (task-list specification, section 9)
 TASKS.md
 WORK.md
+__pycache__/

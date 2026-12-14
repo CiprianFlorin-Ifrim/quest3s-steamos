@@ -1,0 +1,13 @@
+# A reboot of SteamOS comes back to SteamOS when the Mac's tools/reboot-to-steamos.py runs (reboot/q3s-reboot-to-steamos).
+# reboot.target pulls it in, so it runs at the start of a reboot only, while the USB link is up; never at power off.
+[Unit]
+Description=Quest 3S: come back to SteamOS after a reboot, through the Mac
+DefaultDependencies=no
+Before=systemd-reboot.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/q3s/q3s-reboot-to-steamos
+
+[Install]
+WantedBy=reboot.target
