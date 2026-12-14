@@ -1,0 +1,33 @@
+Subject: DQBUF output: check for an empty list, print the buffer index
+
+vidioc_dqbuf() took dev->outbufs_list.prev without a check. With no output buffers the list head itself
+was used as a buffer. Return -EFAULT for an empty list, as upstream commit 55a74ae (Safer list access in
+DQBUF) does on later code.
+
+The OUTPUT debug message printed the local 'index', which is not set on that path (clang -Wuninitialized,
+fatal with the Quest 3S kernel's -Werror). Print the buffer's own index.
+---
+diff --git a/v4l2loopback.c b/v4l2loopback.c
+index 25cb1be..061daf2 100644
+--- a/v4l2loopback.c
++++ b/v4l2loopback.c
+@@ -1880,6 +1880,10 @@ static int vidioc_dqbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
+ 	case V4L2_BUF_TYPE_VIDEO_OUTPUT:
+ 		spin_lock_bh(&dev->list_lock);
+ 
++		if (list_empty(&dev->outbufs_list)) {
++			spin_unlock_bh(&dev->list_lock);
++			return -EFAULT;
++		}
+ 		b = list_entry(dev->outbufs_list.prev, struct v4l2l_buffer,
+ 			       list_head);
+ 		list_move_tail(&b->list_head, &dev->outbufs_list);
+@@ -1891,7 +1895,7 @@ static int vidioc_dqbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
+ 		buf->type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+ 		dprintkrw(
+ 			"dqbuf(OUTPUT)#%d: buffer#%d @ %p type=%d bytesused=%d length=%d flags=%x field=%d timestamp=%lld.%06ld sequence=%d\n",
+-			index, buf->index, buf, buf->type, buf->bytesused,
++			b->buffer.index, buf->index, buf, buf->type, buf->bytesused,
+ 			buf->length, buf->flags, buf->field,
+ 			(long long)buf->timestamp.tv_sec,
+ 			(long int)buf->timestamp.tv_usec, buf->sequence);
