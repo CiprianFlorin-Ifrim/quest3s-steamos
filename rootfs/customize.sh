@@ -171,11 +171,16 @@ install -m 755 "$SRC/rootfs/vrdevice_path" "$R/usr/bin/vrdevice_path"
 
 # --- 6. The USB link (development) -----------------------------------------------------------------------------
 # The init brings usb0 up at 10.42.0.1; SteamOS keeps it, with a default route through the Mac (tools/usb-internet.sh;
-# metric 1024, so Wi-Fi at NetworkManager's 600 wins once it is up). NetworkManager leaves usb0 alone.
+# metric 1024, so Wi-Fi at NetworkManager's 600 wins once it is up). NetworkManager only observes usb0: Steam reads the
+# network state from NetworkManager (its setup's network step), so usb0 is managed but gets no profile and no
+# automatic "Wired connection" (no-auto-default). NetworkManager then shows the link as connected (externally) and does
+# not change its addresses; the root and the home run over it.
 mkdir -p "$R/etc/systemd/network" "$R/etc/NetworkManager/conf.d"
 printf '[Match]\nName=usb0\n[Link]\nRequiredForOnline=no\n[Network]\nAddress=10.42.0.1/24\nLinkLocalAddressing=no\nConfigureWithoutCarrier=yes\nKeepConfiguration=static\n[Route]\nGateway=10.42.0.2\nMetric=1024\n' > "$R/etc/systemd/network/10-q3s-usb0.network"
 ln -sf /usr/lib/systemd/system/systemd-networkd.service "$R/etc/systemd/system/multi-user.target.wants/systemd-networkd.service"
-printf '[keyfile]\nunmanaged-devices=interface-name:usb0\n' > "$R/etc/NetworkManager/conf.d/90-q3s-usb0.conf"
+printf '[main]\nno-auto-default=interface-name:usb0\n' > "$R/etc/NetworkManager/conf.d/90-q3s-usb0.conf"
+# NetworkManager's 85-nm-unmanaged.rules leaves every USB gadget interface unmanaged; usb0 is one.
+printf 'SUBSYSTEM=="net", KERNEL=="usb0", ENV{DEVTYPE}=="gadget", ENV{NM_UNMANAGED}="0"\n' > "$R/etc/udev/rules.d/86-q3s-usb0-nm.rules"
 # SSH as root on the USB link only, with the key the init copies from its ramdisk to /etc/ssh/q3s_authorized_keys
 # (SteamOS bind-mounts /root from the home, which would hide a key in /root/.ssh).
 mkdir -p "$R/etc/ssh/sshd_config.d"
