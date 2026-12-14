@@ -16,6 +16,8 @@
 // It runs inside the Android base (bionic, Meta's libbinder_ndk), as user system.
 // Usage: q3s-trackbridge                 serve the region
 //        q3s-trackbridge --print <s>     print the newest state twice a second for <s> seconds (check T3), then exit
+//        q3s-trackbridge --probe <type>  ask for any region (CONTROLLER 3, HAND_TRACKER 6, ...), print its sizes and the
+//                                        first bytes of its data, then exit (to learn a region before using it)
 #include <android/binder_ibinder.h>
 #include <android/binder_parcel.h>
 #include <android/binder_status.h>
@@ -216,8 +218,40 @@ static int serve(int fd, const struct q3s_region_msg *m)
 	}
 }
 
+// --probe: the sizes of one region and a hex dump of the start of its data, with the offsets of nonzero 16-byte rows.
+static int probe_mode(AIBinder *broker, AIBinder *client, int type)
+{
+	int32_t fields[3] = { 0 };
+	int fd = -1;
+	for (int attempt = 0; attempt < 5 && fd < 0; attempt++) {
+		fd = get_region(broker, client, (int8_t)type, fields);
+		if (fd < 0) sleep(1);
+	}
+	if (fd < 0) return 1;
+	int size = ioctl(fd, ASHMEM_GET_SIZE, 0);
+	printf("q3s-trackbridge: region %d is %d bytes\n", type, size);
+	if (size <= 0 || fields[2] < 0 || fields[2] + fields[1] > size) return 1;
+	const uint8_t *m = mmap(NULL, (size_t)size, PROT_READ, MAP_SHARED, fd, 0);
+	if (m == MAP_FAILED) { fprintf(stderr, "q3s-trackbridge: mmap: %s\n", strerror(errno)); return 1; }
+	const uint8_t *d = m + fields[2];
+	int nonzero = 0;
+	for (int off = 0; off + 16 <= fields[1]; off += 16) {
+		int z = 1;
+		for (int i = 0; i < 16; i++) z &= d[off + i] == 0;
+		if (z) continue;
+		if (nonzero++ < 48) {
+			printf("%06x:", off);
+			for (int i = 0; i < 16; i++) printf(" %02x", d[off + i]);
+			printf("\n");
+		}
+	}
+	printf("q3s-trackbridge: %d nonzero 16-byte rows in %d data bytes\n", nonzero, fields[1]);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
+	int probe_type = argc > 2 && !strcmp(argv[1], "--probe") ? atoi(argv[2]) : -1;
 	double print_seconds = argc > 2 && !strcmp(argv[1], "--print") ? atof(argv[2]) : 0;
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	void *h = dlopen("libbinder_ndk.so", RTLD_NOW);
@@ -233,6 +267,8 @@ int main(int argc, char **argv)
 	if (!broker || !AIBinder_associateClass(broker, broker_cls)) { fprintf(stderr, "q3s-trackbridge: no memory broker\n"); return 1; }
 	AIBinder_DeathRecipient *death = AIBinder_DeathRecipient_new(on_broker_death);
 	if (AIBinder_linkToDeath(broker, death, NULL) != STATUS_OK) { fprintf(stderr, "q3s-trackbridge: cannot watch trackingservice\n"); return 1; }
+
+	if (probe_type >= 0) return probe_mode(broker, client, probe_type);
 
 	int32_t fields[3] = { 0 };
 	int fd = -1;

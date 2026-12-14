@@ -26,4 +26,5 @@ SteamVR on the Quest 3S needs the headset's own controllers (Touch Plus, Meta's 
 
 ## Status (2026-12-14)
 
-Research only. Next step when the user wants it: C1, which needs no controllers.
+- C1, first part: `q3s-trackbridge --probe 3` (run in the base as the bridge, with VR focus) gets the `CONTROLLER` region from the broker: 14224 bytes, 14208 data bytes at offset 16; with no controllers every slot holds the empty marker (fields of 0xff). The same probe gets `HAND_TRACKER` (type 6, task 33): 7024 bytes, 7008 at offset 16, two hand blocks with identity values and invalid markers (no hand feature requested yet). Head tracking was not disturbed.
+- Next: the region's layout from `checkControllerTrackingStateValidV6` and the OS SDK's readers in the 3S binaries, then the driver's two disconnected devices (rest of C1).
