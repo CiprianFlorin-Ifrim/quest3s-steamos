@@ -392,6 +392,10 @@ if [ -n "$ROOT_SPEC" ] && [ "$usb_ok" = "1" ]; then
       # Stop the initramfs services by PID (the kernel holds the NBD connections; pd-mapper and the boot logo
       # keep running).
       kill $SHELL_LOOP 2>/dev/null; killall telnetd udhcpd 2>/dev/null
+      # odm and odm_dlkm served only the module loading; left mounted under the old root, their loop devices
+      # stayed busy and systemd's shutdown retried them.
+      for m in /odm_dlkm /odm; do umount "$m" 2>/dev/null; done
+      for l in /dev/loop2 /dev/loop3; do losetup -d "$l" 2>/dev/null; done
       mount -t devtmpfs devtmpfs /newroot/dev
       # Rescue path in /run (tmpfs): busybox udhcpd and telnetd, chrooted into the new root, keep the
       # USB link and a shell even when the network root stalls.
