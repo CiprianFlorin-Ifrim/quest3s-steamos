@@ -1,0 +1,50 @@
+# CPU and GPU performance levels (task 46)
+
+## Need
+
+SteamVR must hold its frame rate at Meta's full eye-buffer resolution in games, as Horizon OS holds its apps' rates, without running the chip hotter than Meta does. Today the GPU scales freely between 285 and 690 MHz under Qualcomm's `msm-adreno-tz` governor; during a frame-timing run it sat at 350 MHz and 80 percent busy, and dropped frames rose with it. SteamVR rated the GPU slow (GPU speed 450) partly for the same reason.
+
+## What Meta's Android does (measured on this headset, firmware v71, 2026-12-14)
+
+From Meta's power HAL configuration, `/vendor/etc/powerhint.cfg` (TOML, 943 lines), and adb readings in Android (logs/android-power-snapshot.txt in the work folder):
+
+- **VR levels:** `[clocks_cpu]` VR_MODE_0..5 = 691.2, 1094.4, 1382.4, 1651.2, 1920.0, 2054.4 MHz; `[clocks_gpu]` VR_MODE_0..7 = 285, 350, 456, 492, 545, 599, 640, 690 MHz. Meta's VR power manager (`vrpowermanager`, `oculus.internal.power.IVrPowerManager/default`, `vrdevice`) applies the level a VR app asks for.
+- **With Horizon's home active** (20 s after boot): the GPU pinned at one clock, minimum = maximum = 456 MHz (level 2); the little CPU cluster with a minimum of 1382.4 MHz (level 2); the big cluster raised too (boot boost); `idle_timer` 80, `bus_split` 1.
+- **Idle on the desk** (108 s, not worn): the GPU released to its full range (285 to 690, at 285); the little cluster pinned at 1382.4 MHz; the big cluster on schedutil over its full range.
+- **Scheduler:** `sched_swqueue` = 1 and WALT not loaded: Meta's `init.anorak.rc` loads `sched-walt` only with `vendor.scheduler.schedutil=false`; with `true` it keeps schedutil and turns on Meta's swqueue. This firmware runs the schedutil branch. The scheduler tunables equal powerhint.cfg's default block (latency 10 ms, minimum granularity 2.25 ms, wakeup granularity 2 ms, migration cost 0, util clamp min RT 0, energy aware 1). DDR's bandwidth monitor minimum 547.2 MHz.
+- **Also matched already:** C4 off on all six CPUs (task 44), msm_irqbalance (the display interrupt on CPU 5).
+
+## SteamOS on the Quest today (2026-12-14)
+
+| Setting | SteamOS here | Meta (powerhint.cfg default) |
+|---|---|---|
+| sched_swqueue | 0 | 1 |
+| sched_latency_ns | 18 ms | 10 ms |
+| sched_wakeup_granularity_ns | 3 ms | 2 ms |
+| sched_migration_cost_ns | 0.5 ms | 0 |
+| sched_util_clamp_min_rt_default | 1024 | 0 |
+| sched_pelt_multiplier | 1 | 2 |
+| sched_cfs_bandwidth_slice_us | 3000 (Valve's sysctl.d) | 5000 |
+
+`sched_util_clamp_min_rt_default` matters most: at 1024 every real-time thread (SteamVR's compositor at SCHED_RR 80) asks for the highest CPU clock; Meta sets 0 and instead gives VR its clock floors (the little cluster at 1382.4 MHz) and pins its timewarp thread to CPU 5 (`ro.ovr.timewarpCpuAffinity` 5). So the scheduler values go together with the VR levels (design 2), measured together; one of them (the CFS bandwidth slice) overrides a Valve choice and needs a reason to.
+
+## What the Steam Frame does
+
+steamos-manager's device file for the Frame (`/usr/share/steamos-manager/devices/steam-frame.toml`) gives CPU caps per performance profile (Performance, Balanced, Powersave) and a GPU devfreq range with `min_freq` 500 for Steam's manual GPU clock setting; the Frame's SteamVR settings name the profiles (`performanceSteamOSManagerCustomProfile`, `powersaveSteamOSManagerCustomProfile`). The Quest 3S has no device file yet (task 40), so Steam's performance settings do nothing.
+
+## Proposed design (to confirm with the user)
+
+1. **Scheduler as Meta runs it:** `sched_swqueue` 1 and powerhint.cfg's default scheduler tunables, at boot (they apply with or without VR).
+2. **VR levels while SteamVR runs and the headset is worn:** a GPU floor at Meta's home level (456 MHz, VR_MODE_2) with the governor free to go up to 690 MHz, and the little cluster's floor at 1382.4 MHz, as Meta applies for its home; released (Meta's idle state) when SteamVR stops or the headset is taken off (proximity, task 35). Unlike Meta's pinning, a floor lets the governor go higher for heavy games, which SteamVR cannot ask for (SteamVR offers no performance-level API: its runtime has XR_META_performance_metrics, not XR_EXT_performance_settings).
+3. **steamos-manager device file (task 40):** the Quest's CPU policies and GPU devfreq range in the Frame's format, with profiles from Meta's levels, so Steam's performance settings work.
+4. **Thermals:** Meta's thermal limits stay in force (the kernel's thermal zones and Meta's thermal configuration module); any floor is dropped when a thermal zone throttles.
+
+## Checks
+
+- Frame timing (tools/frametiming) in a game at 1680x1760 and 90 Hz: dropped frames and compositor GPU time, before and after.
+- Temperatures (thermal zones) over 30 minutes against the same run on Android.
+- The floor is released when SteamVR stops and when the headset is taken off.
+
+## Still to measure
+
+Meta's levels with the headset worn and an app running (the user wearing it in Android), to confirm what Horizon pins for apps and for the home.
