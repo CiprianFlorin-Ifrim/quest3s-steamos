@@ -14,7 +14,7 @@ SteamVR on the Quest 3S needs the headset's own controllers (Touch Plus, Meta's 
 
 ## Design
 
-1. **Bridge (q3s-trackbridge):** map the `CONTROLLER` region next to the head region, and read the inputs and the controller list through the OS SDK's interfaces (`createControllerInput`, `createInputHub`) or their binder services. The layouts come from the 3S binaries (the same method as the head state in prd-18 R4); the earlier ports' layouts for the Quest 1 and 2 are a starting point, not an answer.
+1. **Bridge (q3s-trackbridge):** map the `CONTROLLER` region next to the head region, and read the inputs and the controller list through the OS SDK's interfaces (`createControllerInput`, `createInputHub`) or their binder services. The layouts come from the 3S binaries, by the same method as the head state (prd-18, R4).
 2. **Driver (driver_q3s):** two controller devices (left and right) with an input profile for Touch Plus (buttons A/B/X/Y, menu, system, thumbstick with click and touch, trigger and grip as analog values with touch, thumb rest touch), poses with velocities and the pose age as the head has, and haptics back through `createHaptics`. The devices stay disconnected until the input hub lists a controller.
 3. **Pairing:** first, find out whether controllers paired in Horizon OS connect in our base without Android's `/data` (needs the controllers). If not, pairing from SteamOS needs Meta's pairing service (`OVRRemoteService`, which our stand-in answers today) and its calls to the sensors HAL; that is a separate step, with the user.
 
