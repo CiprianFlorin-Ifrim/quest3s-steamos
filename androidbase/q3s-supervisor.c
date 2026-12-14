@@ -8,7 +8,8 @@
 //   - Property service /dev/socket/property_service: sets properties; ro.* cannot change; ctl.start, ctl.stop
 //     and ctl.interface_start work only for the services on the allow list; every other control is refused.
 //   - Environment from /init.environ.rc, then linkerconfig, as init does before it starts services.
-//   - Services: the allow-listed names are looked up in the partitions' init scripts (etc/init/*.rc). Each one
+//   - Services: the allow-listed names are looked up in the init scripts, in init's order: init.rc and its imports
+//     (with them the device's /vendor/etc/init/hw/init.<ro.hardware>.rc), then etc/init/*.rc. Each one
 //     starts with the user, groups, capabilities, I/O priority and "oneshot" of its own entry, and the
 //     resource limits Android's init gives every process: nice 40 (init.rc: a process may lower its own threads'
 //     nice value down to -20, never a real-time priority), open files 32768 (init.rc), locked memory 64 MiB
@@ -51,6 +52,7 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/signalfd.h>
+#include <sys/system_properties.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -244,12 +246,40 @@ static struct svc *svc_by_name(const char *name)
 	return NULL;
 }
 
-// One init script: fill in the allow-listed services it defines. Returns the number found.
-static int parse_rc(const char *path)
+static int parse_rc(const char *path, int depth);
+
+// An import line's path with ${name} replaced by the property's value, as init expands it.
+static int expand_props(const char *in, char *out, size_t n)
+{
+	size_t o = 0;
+	while (*in) {
+		if (in[0] == '$' && in[1] == '{') {
+			const char *e = strchr(in, '}');
+			if (!e || e - in - 2 >= PROP_NAME_MAX) return -1;
+			char name[PROP_NAME_MAX], value[PROP_VALUE_MAX];
+			snprintf(name, sizeof(name), "%.*s", (int)(e - in - 2), in + 2);
+			if (__system_property_get(name, value) <= 0) return -1;
+			for (const char *v = value; *v && o + 1 < n; v++) out[o++] = *v;
+			in = e + 1;
+		} else if (o + 1 < n) {
+			out[o++] = *in++;
+		} else {
+			return -1;
+		}
+	}
+	out[o] = 0;
+	return 0;
+}
+
+// One init script: fill in the allow-listed services it defines, and follow its imports (after the script, as
+// init does). Returns the number found. The first definition of a service wins.
+static int parse_rc(const char *path, int depth)
 {
 	FILE *f = fopen(path, "re");
 	if (!f) return 0;
 	char line[1024];
+	char imports[8][256];
+	int nimports = 0;
 	struct svc *cur = NULL;
 	int found = 0;
 	while (fgets(line, sizeof(line), f)) {
@@ -263,6 +293,10 @@ static int parse_rc(const char *path)
 		if (!nt) continue;
 		if (!strcmp(tok[0], "service") || !strcmp(tok[0], "on") || !strcmp(tok[0], "import")) {
 			cur = NULL;
+			if (!strcmp(tok[0], "import") && nt > 1 && nimports < 8) {
+				if (expand_props(tok[1], imports[nimports], sizeof(imports[0])) == 0) nimports++;
+				else slog("%s: cannot expand import %s", path, tok[1]);
+			}
 			if (strcmp(tok[0], "service") || nt < 3) continue;
 			struct svc *s = svc_by_name(tok[1]);
 			if (!s || s->found) continue;
@@ -311,11 +345,18 @@ static int parse_rc(const char *path)
 		}
 	}
 	fclose(f);
+	for (int i = 0; i < nimports; i++) {
+		if (depth < 4) found += parse_rc(imports[i], depth + 1);
+		else slog("%s: imports nested too deep, %s skipped", path, imports[i]);
+	}
 	return found;
 }
 
+// As init: first /system/etc/init/hw/init.rc with its imports (they bring in the device's
+// /vendor/etc/init/hw/init.${ro.hardware}.rc, where Meta defines cnss-daemon), then the partitions' folders.
 static void parse_all_rc(void)
 {
+	parse_rc("/system/etc/init/hw/init.rc", 0);
 	static const char *dirs[] = { "/system/etc/init", "/system_ext/etc/init", "/vendor/etc/init", "/odm/etc/init", "/product/etc/init" };
 	for (size_t d = 0; d < sizeof(dirs) / sizeof(dirs[0]); d++) {
 		DIR *dir = opendir(dirs[d]);
@@ -326,7 +367,7 @@ static void parse_all_rc(void)
 			if (l < 4 || strcmp(e->d_name + l - 3, ".rc")) continue;
 			char p[512];
 			snprintf(p, sizeof(p), "%s/%s", dirs[d], e->d_name);
-			parse_rc(p);
+			parse_rc(p, 0);
 		}
 		closedir(dir);
 	}
