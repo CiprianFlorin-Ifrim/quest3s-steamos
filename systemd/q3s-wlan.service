@@ -17,6 +17,12 @@ RemainAfterExit=yes
 ExecStart=/bin/sh -c 'echo 1 > /sys/kernel/cnss/recovery'
 ExecStart=/bin/sh -c 'echo 1 > /sys/kernel/cnss/fs_ready'
 ExecStart=/bin/sh -c 'grep -q "^wlan " /proc/modules || insmod /vendor_dlkm/lib/modules/wlan.ko country_code=0'
+# The firmware's first start after the driver load must not serve a connection: in it the AP never acknowledges the
+# station's frames on 2.4 and 5 GHz (qcacld "Auth TX: fail (3)", no ACK). On Android the framework turns Wi-Fi on seconds after init loads the driver, so the driver's idle
+# timer (gInterfaceChangeWait, 250 ms with no interface up) always powers that first start down, and wlan0 comes up on
+# the second start, which works (Android's log: first start 8.3 s, powered down 9.3 s, second start 13.7 s). NetworkManager would take wlan0 up about 0.3 s after the load, so wait here for that
+# idle power-down (its log line, then cnss2's QMI disconnect), at most 10 s; when the unit runs again in the same boot the lines are already there.
+ExecStart=/bin/sh -c 'n=0; until dmesg | grep -q "Psoc idle timeout elapsed" && dmesg | grep -q "QMI WLFW service disconnected"; do n=$((n+1)); [ $n -ge 50 ] && { echo "q3s-wlan: no idle power-down of the first firmware start in 10 s" >&2; exit 0; }; sleep 0.2; done; echo "q3s-wlan: first firmware start powered down after $((n*2/10)) s"'
 # cnss2 treats the notice as final (it stops recovery and firmware work for good), so only a system shutdown sends it,
 # as Meta's sys.shutdown.requested trigger does; NetworkManager has stopped by then (ordered after it).
 ExecStop=/bin/sh -c 'case "$(systemctl is-system-running)" in stopping) echo 1 > /sys/kernel/shutdown_wlan/shutdown ;; esac'
