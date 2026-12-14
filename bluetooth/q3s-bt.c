@@ -22,6 +22,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <dirent.h>
@@ -54,6 +55,22 @@ static int read_line(const char *path, char *buf, size_t size)
 	return 0;
 }
 
+// snprintf into a path buffer; returns 0 when the whole path fit, else reports it and returns 1, so that a path is
+// never used cut short.
+static int path_fmt(char *out, size_t size, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static int path_fmt(char *out, size_t size, const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(out, size, fmt, ap);
+	va_end(ap);
+	if (n < 0 || (size_t)n >= size) {
+		fprintf(stderr, "q3s-bt: path too long (format %s)\n", fmt);
+		return 1;
+	}
+	return 0;
+}
+
 // The sysfs directory of btpower's rfkill switch. Returns 0 on success.
 static int find_rfkill(char *dir, size_t size)
 {
@@ -68,11 +85,10 @@ static int find_rfkill(char *dir, size_t size)
 		char path[256], name[64];
 		if (strncmp(e->d_name, "rfkill", 6))
 			continue;
-		snprintf(path, sizeof(path), "%s/%s/name", RFKILL_DIR, e->d_name);
-		if (!read_line(path, name, sizeof(name)) && !strcmp(name, BT_RFKILL_NAME)) {
-			snprintf(dir, size, "%s/%s", RFKILL_DIR, e->d_name);
-			found = 1;
-		}
+		if (path_fmt(path, sizeof(path), "%s/%s/name", RFKILL_DIR, e->d_name))
+			continue;
+		if (!read_line(path, name, sizeof(name)) && !strcmp(name, BT_RFKILL_NAME))
+			found = !path_fmt(dir, size, "%s/%s", RFKILL_DIR, e->d_name);
 	}
 	closedir(d);
 	if (!found)
@@ -85,7 +101,8 @@ static int power(int on)
 	char dir[256], path[300], state[8] = "";
 	if (find_rfkill(dir, sizeof(dir)))
 		return 1;
-	snprintf(path, sizeof(path), "%s/state", dir);
+	if (path_fmt(path, sizeof(path), "%s/state", dir))
+		return 1;
 	int fd = open(path, O_WRONLY | O_CLOEXEC);
 	if (fd < 0 || write(fd, on ? "1" : "0", 1) != 1) {
 		fprintf(stderr, "q3s-bt: %s: %s\n", path, strerror(errno));
@@ -163,9 +180,9 @@ static int patch_nvm(const char *name, const uint8_t a[6])
 {
 	static uint8_t d[NVM_MAX];
 	char src[256], dst[256], tmp[256];
-	snprintf(src, sizeof(src), "%s/%s", NVM_SRC, name);
-	snprintf(dst, sizeof(dst), "%s/%s", NVM_DST, name);
-	snprintf(tmp, sizeof(tmp), "%s/.%s.new", NVM_DST, name);
+	if (path_fmt(src, sizeof(src), "%s/%s", NVM_SRC, name) || path_fmt(dst, sizeof(dst), "%s/%s", NVM_DST, name) ||
+	    path_fmt(tmp, sizeof(tmp), "%s/.%s.new", NVM_DST, name))
+		return 1;
 	ssize_t n = read_file(src, d, sizeof(d));
 	if (n < 4 || n == (ssize_t)sizeof(d)) {
 		fprintf(stderr, "q3s-bt: %s: cannot read it\n", src);
