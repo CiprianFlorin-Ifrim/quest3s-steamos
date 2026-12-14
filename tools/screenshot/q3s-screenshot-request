@@ -1,0 +1,16 @@
+#!/bin/sh
+# Run by q3s-screenshot@.service (root) for one request: take the screenshot, answer with its path, then show a
+# SteamVR notification in the headset as the session user (q3s-notify, from the driver package).
+notify() {
+  runuser -u steamos -- env XDG_RUNTIME_DIR=/run/user/1000 \
+    /usr/lib/q3s/steamvr/q3s/bin/linuxarm64/q3s-notify "$1" 3 >/dev/null 2>&1
+}
+# The tool's messages (a refused framebuffer, a possible tear) go to the journal; only the path is answered.
+if out=$(/usr/lib/q3s/q3s-screenshot) && [ -n "$out" ]; then
+  echo "${out%% (*}"
+  echo "q3s-screenshot: saved $out" >&2
+  notify "Screenshot saved"
+else
+  echo "failed"
+  notify "Screenshot failed"
+fi

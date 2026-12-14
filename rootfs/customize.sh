@@ -223,6 +223,15 @@ EOF
 # 100 % on a weak USB supply, as the gauge measures); UPower, which Steam reads, is kept from the charger's node.
 mkdir -p "$R/etc/systemd/system/upower.service.d"
 printf '[Service]\nInaccessiblePaths=-/sys/devices/platform/soc/soc:qcom,pmic_glink/soc:qcom,pmic_glink:qcom,battery_charger/power_supply/battery\n' > "$R/etc/systemd/system/upower.service.d/q3s-one-battery.conf"
+# Screenshots of both lenses (docs/design/prd-48-screenshots.md): q3s-screenshot reads the scanned-out framebuffer
+# (root, KMS), q3s-screenshot.socket serves the driver's Action + volume down. Linked against the system's zlib.
+gcc -O2 -Wall -Wextra -Werror -o "$R/usr/lib/q3s/q3s-screenshot" "$SRC/tools/screenshot/q3s-screenshot.c" -lz
+install -m 755 "$SRC/tools/screenshot/q3s-screenshot-request" "$R/usr/lib/q3s/"
+install -m 644 "$SRC/systemd/q3s-screenshot.socket" "$SRC/systemd/q3s-screenshot@.service" "$R/etc/systemd/system/"
+mkdir -p "$R/etc/systemd/system/sockets.target.wants"
+ln -sf /etc/systemd/system/q3s-screenshot.socket "$R/etc/systemd/system/sockets.target.wants/q3s-screenshot.socket"
+log "screenshots: q3s-screenshot.socket"
+
 # Bluetooth (task 37): the QCA6490 through Meta's btpower and BlueZ (systemd/q3s-bluetooth.service). q3s-bt is built
 # here for the headset (the build container is arm64, as the headset). The kernel finds Meta's Bluetooth firmware
 # through links to the vendor partition, so Meta's files stay on the headset.

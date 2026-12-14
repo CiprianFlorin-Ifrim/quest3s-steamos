@@ -1,0 +1,13 @@
+# One screenshot per connection to q3s-screenshot.socket: the PNG path (or "failed") goes back on the connection,
+# then a SteamVR notification tells the user.
+[Unit]
+Description=Quest 3S screenshot
+CollectMode=inactive-or-failed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/q3s/q3s-screenshot-request
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+TimeoutStartSec=20

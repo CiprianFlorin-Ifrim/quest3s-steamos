@@ -15,8 +15,9 @@ command -v g++ >/dev/null && command -v curl >/dev/null || {
 }
 INC="$OUT/include"
 mkdir -p "$INC"
-[ -f "$INC/openvr_driver.h" ] || curl -fsSL -o "$INC/openvr_driver.h" \
-  "https://raw.githubusercontent.com/ValveSoftware/openvr/$OPENVR_TAG/headers/openvr_driver.h"
+for h in openvr_driver.h openvr.h; do
+  [ -f "$INC/$h" ] || curl -fsSL -o "$INC/$h" "https://raw.githubusercontent.com/ValveSoftware/openvr/$OPENVR_TAG/headers/$h"
+done
 
 PKG="$OUT/q3s"
 mkdir -p "$PKG/bin/linuxarm64" "$PKG/resources/settings"
@@ -29,4 +30,8 @@ g++ -std=c++17 -O2 -Wall -Wextra -fPIC -shared -fvisibility=hidden -isystem "$IN
   -Wl,--version-script="$HERE/src/exports.map" -Wl,-z,defs \
   -o "$PKG/bin/linuxarm64/driver_q3s.so" "$HERE/src/driver_q3s.cpp"
 echo "built $PKG/bin/linuxarm64/driver_q3s.so"
+# q3s-notify (tools/q3s-notify.cpp): SteamVR notifications for our services (the screenshot service); it opens SteamVR's
+# own libopenvr_api.so at run time.
+g++ -std=c++17 -O2 -Wall -Wextra -isystem "$INC" -o "$PKG/bin/linuxarm64/q3s-notify" "$HERE/tools/q3s-notify.cpp" -ldl
+echo "built $PKG/bin/linuxarm64/q3s-notify"
 objdump -T "$PKG/bin/linuxarm64/driver_q3s.so" | grep -E "HmdDriverFactory|GLIBC_2\.[0-9]+" | grep -o "HmdDriverFactory\|GLIBC_2\.[0-9]*\|GLIBCXX_[0-9.]*" | sort -uV | tail -4
