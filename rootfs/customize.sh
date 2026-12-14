@@ -272,10 +272,14 @@ printf 'SUBSYSTEM=="net", KERNEL=="usb0", ENV{DEVTYPE}=="gadget", ENV{NM_UNMANAG
 mkdir -p "$R/etc/ssh/sshd_config.d"
 ln -sf /usr/lib/systemd/system/sshd.service "$R/etc/systemd/system/multi-user.target.wants/sshd.service"
 printf 'PermitRootLogin prohibit-password\nListenAddress 10.42.0.1\nAuthorizedKeysFile /etc/ssh/q3s_authorized_keys .ssh/authorized_keys\n' > "$R/etc/ssh/sshd_config.d/90-q3s.conf"
-# A root shell on the USB serial port from the first moments of systemd, even if the boot stalls later.
+# A root shell on the USB serial port from the first moments of systemd, even if the boot stalls later. Systemd's
+# debug shell keeps running through shutdown on purpose, and the shell ignores SIGTERM, so systemd's final stage
+# waited 90 s for it at every reboot; here it stops with the other units (SIGHUP, its kill signal). No terminal reset
+# or hangup at its stop: on the USB serial port nobody may be reading, and resetting the terminal then waits for the
+# output to drain, which blocked systemd itself at shutdown.
 mkdir -p "$R/etc/systemd/system/sysinit.target.wants" "$R/etc/systemd/system/debug-shell.service.d"
 ln -sf /usr/lib/systemd/system/debug-shell.service "$R/etc/systemd/system/sysinit.target.wants/debug-shell.service"
-printf '[Unit]\nConditionPathExists=\n[Service]\nEnvironment=TTY=/dev/ttyGS0\nTTYPath=/dev/ttyGS0\n' > "$R/etc/systemd/system/debug-shell.service.d/ttygs0.conf"
+printf '[Unit]\nConditionPathExists=\nConflicts=shutdown.target\nBefore=shutdown.target\n[Service]\nEnvironment=TTY=/dev/ttyGS0\nTTYPath=/dev/ttyGS0\nTTYReset=no\nTTYVHangup=no\n' > "$R/etc/systemd/system/debug-shell.service.d/ttygs0.conf"
 log "devices, display priorities and the USB link configured"
 
 # --- 7. The session ----------------------------------------------------------------------------------------------
