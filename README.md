@@ -91,6 +91,8 @@ SteamOS boots from memory with `fastboot boot`, with its root file system and ho
 | Wi-Fi | NetworkManager on Meta's WLAN driver, with the headset's own MAC address |
 | Network over USB | The Mac's internet connection, as an alternative to Wi-Fi |
 | Clock | Kept across boots from the hardware clock and an offset |
+| Firewall | firewalld with the Frame's zones, on its iptables backend |
+| Restart | A SteamOS restart comes back to SteamOS when the Mac runs `tools/reboot-to-steamos.py` |
 | Audio | In progress: the DSP's audio framework starts; the sound card waits for Meta's sensor lock driver |
 | Controllers, hands, IPD, proximity, sleep | Not yet |
 
