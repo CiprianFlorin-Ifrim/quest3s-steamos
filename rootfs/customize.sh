@@ -80,8 +80,7 @@ log "removed the Frame's SteamVR drivers, partition layout, USB device units and
 # --- 3. Guards on generic tools that could change boot or partition state ----------------------------------------
 # They stay installed for the Steam client and the session, but on the Quest they would act on partitions that do
 # not exist or that belong to Android: they log the call (tag q3s-guard) and fail.
-GUARDED=(usr/bin/steamos-update usr/bin/steamos-factory-reset-config
-  usr/bin/steamos-polkit-helpers/steamos-update usr/bin/steamos-polkit-helpers/steamos-factory-reset-config
+GUARDED=(usr/bin/steamos-factory-reset-config usr/bin/steamos-polkit-helpers/steamos-factory-reset-config
   usr/bin/steamos-polkit-helpers/steamos-reboot-other usr/bin/steamos-polkit-helpers/steamos-format-device
   usr/bin/steamos-polkit-helpers/steamos-format-sdcard usr/bin/steamos-polkit-helpers/jupiter-biosupdate)
 for p in "${GUARDED[@]}"; do
@@ -90,6 +89,35 @@ for p in "${GUARDED[@]}"; do
   printf '#!/bin/sh\necho "q3s: /%s is disabled on the Quest 3S" >&2\nlogger -t q3s-guard -- "/%s $*" 2>/dev/null\nexit 1\n' "$p" "$p" > "$R/$p"
   chmod 755 "$R/$p"
 done
+# The Frame's OS updates do not apply to this port, so there is never an OS update to install: steamos-update (and its
+# polkit helper, which Steam's setup and Steam's update check call) answers as the Frame's own steamos-update does when
+# there is none, "No update available" and exit 7. Exit 1 (the general guard) made Steam's setup fail its update step.
+for p in usr/bin/steamos-update usr/bin/steamos-polkit-helpers/steamos-update; do
+  rm -f "$R/$p"
+  printf '#!/bin/sh\necho "No update available"\nlogger -t q3s-guard -- "/%s $*" 2>/dev/null\nexit 7\n' "$p" > "$R/$p"
+  chmod 755 "$R/$p"
+done
+# steamos-select-branch wraps atomupd-manager, which went with steamos-atomupd-client; Steam calls "-c" on every start
+# and got 127. Answer from the image's own client.conf: the tracked branch is its first, stable ("rel" in this API),
+# and the list is its Branches; switching is refused, since OS updates do not apply here.
+cat > "$R/usr/bin/steamos-select-branch" <<'SSB'
+#!/bin/sh
+branches=$(sed -n 's/^Branches *= *//p' /etc/steamos-atomupd/client.conf 2>/dev/null | tr ';' ' ')
+case "$1" in
+  -c) echo rel ;;
+  -l) for b in ${branches:-stable}; do [ "$b" = stable ] && echo rel || echo "$b"; done ;;
+  *) echo "q3s: switching the SteamOS branch is disabled on the Quest 3S" >&2; logger -t q3s-guard -- "steamos-select-branch $*"; exit 1 ;;
+esac
+SSB
+chmod 755 "$R/usr/bin/steamos-select-branch"
+# Steam's first-run setup asks "jupiter-initial-firmware-update check" whether the one-time firmware step has run; the
+# Frame's tool went with its hardware packages. There is no such firmware on the Quest 3S: the step counts as done.
+printf '#!/bin/sh\n# Quest 3S: no one-time device firmware step; "check" reports it as done.\n[ "$1" = check ] && exit 0\nexit 1\n' > "$R/usr/bin/jupiter-initial-firmware-update"
+chmod 755 "$R/usr/bin/jupiter-initial-firmware-update"
+# The Frame's image is a factory first-boot image: /etc/steamos-oobe-image tells Steam so (IsDeckFactoryImage), and on
+# a factory image Steam never counts its first-run setup as finished and its update step always restarts the system,
+# so setup looped. A real Frame's factory flow removes the marker after setup; the Quest 3S image ships without it.
+rm -f "$R/etc/steamos-oobe-image"
 # systemd-repart would apply the Frame's partition layout (repart.d) to the Quest's disk; steamos-post-update belongs
 # to the Frame's OS update; the log submitter sends logs to Valve.
 for u in systemd-repart.service steamos-post-update.service steamos-log-submitter.service; do
