@@ -1,0 +1,269 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ciprian-Florin Ifrim
+ <94687473+CiprianFlorin-Ifrim@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 23:06:56 +0000
+Subject: [PATCH] Bluetooth: hci_qca: support the QCA6490 (WCN6855) as a line
+ discipline
+
+Backport the WCN6855 support of Linux 6.6 (firmware hpbtfw/hpnv, the GlobalFoundries NVM variant of 6.18, the firmware build info read) and let hci_uart.qca_soc=wcn6855 select the SoC for a controller attached with btattach, as on the Quest 3S, whose power driver (btpower) switches the chip on. The chip stays awake there: with in-band sleep it timed out the first commands after its setup.
+---
+ drivers/bluetooth/btqca.c   | 95 +++++++++++++++++++++++++++++++++++--
+ drivers/bluetooth/btqca.h   |  6 +++
+ drivers/bluetooth/hci_qca.c | 30 ++++++++++--
+ 3 files changed, 124 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/bluetooth/btqca.c b/drivers/bluetooth/btqca.c
+index 7551cac3fd..266277acdd 100644
+--- a/drivers/bluetooth/btqca.c
++++ b/drivers/bluetooth/btqca.c
+@@ -217,8 +217,15 @@ static void qca_tlv_check_data(struct qca_fw_config *config,
+ 				/* HCI transport layer parameters
+ 				 * enabling software inband sleep
+ 				 * onto controller side.
++				 * Not on the WCN6855/QCA6490 attached as a line
++				 * discipline (Quest 3S): asleep after its setup, it
++				 * timed out the first commands from userspace, so it
++				 * stays awake (hci_qca keeps in-band sleep off too).
+ 				 */
+-				tlv_nvm->data[0] |= 0x80;
++				if (soc_type == QCA_WCN6855)
++					tlv_nvm->data[0] &= ~0x80;
++				else
++					tlv_nvm->data[0] |= 0x80;
+ 
+ 				/* UART Baud Rate */
+ 				if (soc_type >= QCA_WCN3991)
+@@ -230,9 +237,13 @@ static void qca_tlv_check_data(struct qca_fw_config *config,
+ 
+ 			case EDL_TAG_ID_DEEP_SLEEP:
+ 				/* Sleep enable mask
+-				 * enabling deep sleep feature on controller.
++				 * enabling deep sleep feature on controller
++				 * (not on the WCN6855, see above).
+ 				 */
+-				tlv_nvm->data[0] |= 0x01;
++				if (soc_type == QCA_WCN6855)
++					tlv_nvm->data[0] &= ~0x01;
++				else
++					tlv_nvm->data[0] |= 0x01;
+ 
+ 				break;
+ 			}
+@@ -458,6 +469,68 @@ int qca_set_bdaddr_rome(struct hci_dev *hdev, const bdaddr_t *bdaddr)
+ }
+ EXPORT_SYMBOL_GPL(qca_set_bdaddr_rome);
+ 
++/* From Linux 6.6: read the firmware build label after the setup (WCN6855). */
++static int qca_read_fw_build_info(struct hci_dev *hdev)
++{
++	struct sk_buff *skb;
++	struct edl_event_hdr *edl;
++	char *build_label;
++	char cmd;
++	int build_lbl_len, err = 0;
++
++	bt_dev_dbg(hdev, "QCA read fw build info");
++
++	cmd = EDL_GET_BUILD_INFO_CMD;
++	skb = __hci_cmd_sync_ev(hdev, EDL_PATCH_CMD_OPCODE, EDL_PATCH_CMD_LEN,
++				&cmd, 0, HCI_INIT_TIMEOUT);
++	if (IS_ERR(skb)) {
++		err = PTR_ERR(skb);
++		bt_dev_err(hdev, "Reading QCA fw build info failed (%d)",
++			   err);
++		return err;
++	}
++
++	if (skb->len < sizeof(*edl)) {
++		err = -EILSEQ;
++		goto out;
++	}
++
++	edl = (struct edl_event_hdr *)(skb->data);
++	if (edl->cresp != EDL_CMD_REQ_RES_EVT ||
++	    edl->rtype != EDL_GET_BUILD_INFO_CMD) {
++		bt_dev_err(hdev, "QCA Wrong packet received %d %d", edl->cresp,
++			   edl->rtype);
++		err = -EIO;
++		goto out;
++	}
++
++	if (skb->len < sizeof(*edl) + 1) {
++		err = -EILSEQ;
++		goto out;
++	}
++
++	build_lbl_len = edl->data[0];
++
++	if (skb->len < sizeof(*edl) + 1 + build_lbl_len) {
++		err = -EILSEQ;
++		goto out;
++	}
++
++	build_label = kstrndup(&edl->data[1], build_lbl_len, GFP_KERNEL);
++	if (!build_label) {
++		err = -ENOMEM;
++		goto out;
++	}
++
++	bt_dev_info(hdev, "QCA firmware build: %s", build_label);
++	hci_set_fw_info(hdev, "%s", build_label);
++
++	kfree(build_label);
++out:
++	kfree_skb(skb);
++	return err;
++}
++
+ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
+ 		   enum qca_btsoc_type soc_type, u32 soc_ver,
+ 		   const char *firmware_name)
+@@ -485,6 +558,11 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
+ 			    (soc_ver & 0x0000000f);
+ 		snprintf(config.fwname, sizeof(config.fwname),
+ 			 "qca/htbtfw%02x.tlv", rom_ver);
++	} else if (soc_type == QCA_WCN6855) {
++		rom_ver = ((soc_ver & 0x00000f00) >> 0x04) |
++			    (soc_ver & 0x0000000f);
++		snprintf(config.fwname, sizeof(config.fwname),
++			 "qca/hpbtfw%02x.tlv", rom_ver);
+ 	} else {
+ 		snprintf(config.fwname, sizeof(config.fwname),
+ 			 "qca/rampatch_%08x.bin", soc_ver);
+@@ -510,6 +588,11 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
+ 	else if (soc_type == QCA_QCA6390)
+ 		snprintf(config.fwname, sizeof(config.fwname),
+ 			 "qca/htnv%02x.bin", rom_ver);
++	else if (soc_type == QCA_WCN6855)
++		/* soc_ver holds the low 16 bits of the SoC ID in its upper half */
++		snprintf(config.fwname, sizeof(config.fwname),
++			 "qca/hpnv%02x%s.bin", rom_ver,
++			 ((soc_ver >> 16) & QCA_HSP_GF_SOC_MASK) == QCA_HSP_GF_SOC_ID ? "g" : "");
+ 	else
+ 		snprintf(config.fwname, sizeof(config.fwname),
+ 			 "qca/nvm_%08x.bin", soc_ver);
+@@ -533,6 +616,12 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
+ 		return err;
+ 	}
+ 
++	if (soc_type == QCA_WCN6855) {
++		err = qca_read_fw_build_info(hdev);
++		if (err < 0)
++			return err;
++	}
++
+ 	bt_dev_info(hdev, "QCA setup on UART is completed");
+ 
+ 	return 0;
+diff --git a/drivers/bluetooth/btqca.h b/drivers/bluetooth/btqca.h
+index d81b74c408..ceb2af65ed 100644
+--- a/drivers/bluetooth/btqca.h
++++ b/drivers/bluetooth/btqca.h
+@@ -11,6 +11,7 @@
+ #define EDL_PATCH_CMD_LEN		(1)
+ #define EDL_PATCH_VER_REQ_CMD		(0x19)
+ #define EDL_PATCH_TLV_REQ_CMD		(0x1E)
++#define EDL_GET_BUILD_INFO_CMD		(0x20)
+ #define EDL_NVM_ACCESS_SET_REQ_CMD	(0x01)
+ #define MAX_SIZE_PER_TLV_SEGMENT	(243)
+ #define QCA_PRE_SHUTDOWN_CMD		(0xFC08)
+@@ -130,8 +131,13 @@ enum qca_btsoc_type {
+ 	QCA_WCN3998,
+ 	QCA_WCN3991,
+ 	QCA_QCA6390,
++	QCA_WCN6855,	/* QCA6490 and WCN6855; backported from Linux 6.6 */
+ };
+ 
++/* The upper byte of the SoC ID of a WCN6855/QCA6490 made by GlobalFoundries (Linux 6.18). */
++#define QCA_HSP_GF_SOC_ID		0x1200
++#define QCA_HSP_GF_SOC_MASK		0x0000ff00
++
+ #if IS_ENABLED(CONFIG_BT_QCA)
+ 
+ int qca_set_bdaddr_rome(struct hci_dev *hdev, const bdaddr_t *bdaddr);
+diff --git a/drivers/bluetooth/hci_qca.c b/drivers/bluetooth/hci_qca.c
+index bc0850d3f7..140f52198e 100644
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -233,6 +233,14 @@ static void qca_power_shutdown(struct hci_uart *hu);
+ static int qca_power_off(struct hci_dev *hdev);
+ static void qca_controller_memdump(struct work_struct *work);
+ 
++/* The SoC behind a line discipline (btattach, no device tree node): ROME unless the kernel command line
++ * says otherwise, as hci_uart.qca_soc=wcn6855 does for the Quest 3S's QCA6490, which its power driver
++ * (btpower) switches on.
++ */
++static char *qca_soc;
++module_param(qca_soc, charp, 0444);
++MODULE_PARM_DESC(qca_soc, "SoC for a QCA controller attached as a line discipline: rome (default) or wcn6855");
++
+ static enum qca_btsoc_type qca_soc_type(struct hci_uart *hu)
+ {
+ 	enum qca_btsoc_type soc_type;
+@@ -241,6 +249,8 @@ static enum qca_btsoc_type qca_soc_type(struct hci_uart *hu)
+ 		struct qca_serdev *qsd = serdev_device_get_drvdata(hu->serdev);
+ 
+ 		soc_type = qsd->btsoc_type;
++	} else if (qca_soc && !strcmp(qca_soc, "wcn6855")) {
++		soc_type = QCA_WCN6855;
+ 	} else {
+ 		soc_type = QCA_ROME;
+ 	}
+@@ -1074,7 +1084,7 @@ static void qca_controller_memdump(struct work_struct *work)
+ 		 * bits, so skip this checking for missing packet.
+ 		 */
+ 		while ((seq_no > qca_memdump->current_seq_no + 1) &&
+-		       (soc_type != QCA_QCA6390) &&
++		       (soc_type != QCA_QCA6390) && (soc_type != QCA_WCN6855) &&
+ 		       seq_no != QCA_LAST_SEQUENCE_NUM) {
+ 			bt_dev_err(hu->hdev, "QCA controller missed packet:%d",
+ 				   qca_memdump->current_seq_no);
+@@ -1679,7 +1689,8 @@ static int qca_setup(struct hci_uart *hu)
+ 	set_bit(HCI_QUIRK_SIMULTANEOUS_DISCOVERY, &hdev->quirks);
+ 
+ 	bt_dev_info(hdev, "setting up %s",
+-		qca_is_wcn399x(soc_type) ? "wcn399x" : "ROME/QCA6390");
++		qca_is_wcn399x(soc_type) ? "wcn399x" :
++		soc_type == QCA_WCN6855 ? "WCN6855/QCA6490" : "ROME/QCA6390");
+ 
+ 	qca->memdump_state = QCA_MEMDUMP_IDLE;
+ 
+@@ -1693,6 +1704,15 @@ static int qca_setup(struct hci_uart *hu)
+ 	if (qca_is_wcn399x(soc_type)) {
+ 		set_bit(HCI_QUIRK_USE_BDADDR_PROPERTY, &hdev->quirks);
+ 
++		ret = qca_read_soc_version(hdev, &soc_ver, soc_type);
++		if (ret)
++			return ret;
++	} else if (soc_type == QCA_WCN6855) {
++		/* As Linux 6.6: the version at the initial speed, before the speed change. The address
++		 * comes with the NVM (its BD_ADDR tag), which userspace fills in from the persist
++		 * partition before the download, as Meta's Bluetooth HAL does.
++		 */
++		qca_set_speed(hu, QCA_INIT_SPEED);
+ 		ret = qca_read_soc_version(hdev, &soc_ver, soc_type);
+ 		if (ret)
+ 			return ret;
+@@ -1710,7 +1730,7 @@ static int qca_setup(struct hci_uart *hu)
+ 		qca_baudrate = qca_get_baudrate_value(speed);
+ 	}
+ 
+-	if (!qca_is_wcn399x(soc_type)) {
++	if (!qca_is_wcn399x(soc_type) && soc_type != QCA_WCN6855) {
+ 		/* Get QCA version information */
+ 		ret = qca_read_soc_version(hdev, &soc_ver, soc_type);
+ 		if (ret)
+@@ -1722,7 +1742,9 @@ static int qca_setup(struct hci_uart *hu)
+ 	ret = qca_uart_setup(hdev, qca_baudrate, soc_type, soc_ver,
+ 			firmware_name);
+ 	if (!ret) {
+-		clear_bit(QCA_IBS_DISABLED, &qca->flags);
++		/* The WCN6855 stays awake (its NVM sleep bits are cleared in btqca) */
++		if (soc_type != QCA_WCN6855)
++			clear_bit(QCA_IBS_DISABLED, &qca->flags);
+ 		qca_debugfs_init(hdev);
+ 		hu->hdev->hw_error = qca_hw_error;
+ 		hu->hdev->cmd_timeout = qca_cmd_timeout;
+-- 
+2.50.1 (Apple Git-155)
+
