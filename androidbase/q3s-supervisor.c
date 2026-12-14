@@ -248,6 +248,29 @@ static struct svc *svc_by_name(const char *name)
 
 static int parse_rc(const char *path, int depth);
 
+// Split an init script line in place, as Android's init parser does: words separated by blanks, double quotes keep
+// blanks inside one word and are removed, a backslash takes the next character as it is, and "#" at the start of a
+// word starts a comment. Returns the number of words.
+static int rc_tokens(char *line, char **tok, int max)
+{
+	int n = 0;
+	char *r = line, *w = line;
+	for (;;) {
+		while (*r == ' ' || *r == '\t') r++;
+		if (!*r || *r == '#' || n == max) break;
+		tok[n++] = w;
+		int quoted = 0;
+		for (; *r && (quoted || (*r != ' ' && *r != '\t')); r++) {
+			if (*r == '"') { quoted = !quoted; continue; }
+			if (*r == '\\' && r[1]) r++;
+			*w++ = *r;
+		}
+		if (*r) r++;
+		*w++ = 0;
+	}
+	return n;
+}
+
 // An import line's path with ${name} replaced by the property's value, as init expands it.
 static int expand_props(const char *in, char *out, size_t n)
 {
@@ -285,11 +308,7 @@ static int parse_rc(const char *path, int depth)
 	while (fgets(line, sizeof(line), f)) {
 		line[strcspn(line, "\r\n")] = 0;
 		char *tok[MAX_ARGS + 2];
-		int nt = 0;
-		for (char *s = strtok(line, " \t"); s && nt < MAX_ARGS + 2; s = strtok(NULL, " \t")) {
-			if (*s == '#') break;
-			tok[nt++] = s;
-		}
+		int nt = rc_tokens(line, tok, MAX_ARGS + 2);
 		if (!nt) continue;
 		if (!strcmp(tok[0], "service") || !strcmp(tok[0], "on") || !strcmp(tok[0], "import")) {
 			cur = NULL;
