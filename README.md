@@ -78,11 +78,28 @@ The reference unit is a `panther` PVT1.2 board. The live device tree and the dri
 
 **Never commit a binary from Valve or Meta.** The Steam Frame image and the Horizon OS firmware are proprietary. Each user supplies their own copy.
 
-## 5. Limitations
+## 5. Status
+
+SteamOS boots from memory with `fastboot boot`, with its root file system and home served from a Mac over the USB link. The designs and results are in `docs/design/`.
+
+| Part | State |
+|---|---|
+| Display | SteamVR's compositor drives the panel in direct mode with Meta's lens model and the Frame's boot logo |
+| Head tracking | Full 6DoF from Meta's tracking stack, which runs from the headset's own partitions in an isolated Android base |
+| Steam | The Frame's session starts by itself; Steam's first-run setup finishes |
+| Bluetooth | BlueZ on the QCA6490; gamepads pair from Steam and reconnect after a reboot |
+| Wi-Fi | NetworkManager on Meta's WLAN driver, with the headset's own MAC address |
+| Network over USB | The Mac's internet connection, as an alternative to Wi-Fi |
+| Clock | Kept across boots from the hardware clock and an offset |
+| Audio | In progress: the DSP's audio framework starts; the sound card waits for Meta's sensor lock driver |
+| Controllers, hands, IPD, proximity, sleep | Not yet |
+
+## 6. Limitations
 
 | Limitation | Reason |
 |---|---|
 | Retail units are out of scope | A retail unit ships with a locked bootloader, and no public method unlocks it |
 | The Steam Frame kernel does not boot on the headset | It supports the SM8650 alone, and it does not include `ath11k` for the QCA6490 |
 | Head and controller tracking depend on Meta's software | Meta's tracking is closed software that runs in Horizon OS, and Meta does not publish its source |
-| This commit holds no kernel image or boot image | The port starts from the hardware survey above |
+| The repository holds no kernel, boot or root image | Each user builds them from their own copy of the Steam Frame image and the headset's firmware |
+| USB devices cannot be plugged into the headset yet | The USB-C port carries the link to the Mac that serves the root file system |
