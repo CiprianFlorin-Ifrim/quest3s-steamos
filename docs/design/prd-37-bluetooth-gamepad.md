@@ -7,10 +7,10 @@ SteamOS on the Quest 3S has no input device. Steam's first-run setup stops on it
 ## What the headset has
 
 - **Chip:** Qualcomm QCA6490 (Wi-Fi and Bluetooth), device tree node `bt_qca6490` (`compatible = "qcom,qca6490"`), with its reset, software control and power rails.
-- **Power:** Meta's `btpower` module (`drivers/bluetooth/btpower.c`, loaded from vendor_dlkm) owns those rails and pins and serves `/dev/btpower`. Its ioctl `BT_CMD_PWR_CTRL` (0xbfad) with argument 1 powers the chip on, 0 off.
+- **Power:** Meta's `btpower` module (`drivers/bluetooth/btpower.c`, loaded from vendor_dlkm) owns those rails and pins. It offers two ways in: an rfkill switch named `bt_power` (unblocked = on), and the ioctl `BT_CMD_PWR_CTRL` (0xbfad) on `/dev/btpower`. Each keeps its own power state, and neither knows the other's.
 - **UART:** `/dev/ttyHS0`, the port Meta's Bluetooth HAL (`android.hardware.bluetooth@1.0-impl-qti.so`) opens.
 - **Firmware:** `/vendor/bt_firmware/image/`: `hpbtfw20.tlv`, `hpbtfw21.tlv` (patches), `hpnv20.bin`, `hpnv20g.bin`, `hpnv21.bin`, `hpnv21g.bin` (NVM configuration, two variants per chip version: the `g` files are for the chips from a second foundry). These are the names mainline Linux uses for this chip generation.
-- **On Android**, Meta's HAL powers the chip through `btpower`, loads the patch and the NVM over the UART itself, and gives the HCI to Android's Bluetooth stack.
+- **On Android**, Meta's HAL powers the chip through the `bt_power` rfkill switch (`PowerManager::ControlRfkill`, which writes the switch's `state`), loads the patch and the NVM over the UART itself, and gives the HCI to Android's Bluetooth stack.
 
 ## What SteamOS has
 
@@ -26,7 +26,8 @@ SteamOS on the Quest 3S has no input device. Steam's first-run setup stops on it
    - the attach path without a device tree node (line discipline, `btattach`): `hci_qca` assumes the oldest chip (ROME) there. A parameter of the built-in driver, `hci_uart.qca_soc=wcn6855` on the kernel command line, selects the chip. Power stays with `btpower`;
    - in-band sleep and deep sleep off (the NVM's HCI tag 17 bit 7 and tag 27 bit 0 cleared, and no in-band sleep at the host): with them on, the chip timed out the first commands from BlueZ after its setup. The chip stays awake while the service runs. The UART must then stay awake too: the service sets its runtime power management to `on` (it suspended after 150 ms, and events from the chip were lost) and back to `auto` when it stops.
 2. **SteamOS: `q3s-bluetooth.service`**, before `bluetooth.service`:
-   - power the chip on through `/dev/btpower` (a small tool, `q3s-btpower on|off`), and off when the service stops;
+   - power the chip on through the `bt_power` rfkill switch, as Meta's HAL does (`q3s-bt power on|off` writes the switch's state and reads it back, because rfkill keeps the old state when the driver fails), and off when the service stops. The ioctl is never used: Steam runs `rfkill unblock bluetooth` whenever its Bluetooth setting is on, and with the chip powered through the ioctl that unblock powered it a second time; the second power on fails on the reset GPIO, and btpower's error path then frees the GPIO and turns the clock, the regulators and the shared ICNSS pins off under the running controller (the headset hung and reset about 75 s later);
+   - follow the switch when someone else changes it (`q3s-bt-rfkill`, run by udev on a change of `bt_power`): a block (airplane mode, `rfkill block bluetooth`) cuts the chip's power, so the service stops; an unblock starts the service again, which loads the firmware fresh. The service's own changes happen while it starts or stops and are ignored;
    - `btattach -B /dev/ttyHS0 -P qca -S 115200`; `hci_qca` then loads the firmware and switches the UART to 3 Mbit/s;
    - the headset's own address in the NVM, as Qualcomm's HAL does: `q3s-bt nvm` writes the address from `/persist/bluetooth/.bt_nv.bin` (read by Meta's libbtnv; one item, id 1, 6 bytes, in the NVM's byte order, checked against the address Android reports) into the BD_ADDR tag (2) of copies of Meta's NVM files, in place of the links, before the chip loads them. The copies are in the root's RAM layer. Without it the controller keeps the default address in Meta's NVM, the same on every headset. Setting the address later through the kernel's management interface would need the controller powered off and on again after its setup; the controller did not answer the management interface after that on this kernel.
    - The service is started by `multi-user.target`: `bluetooth.target` starts only when a Bluetooth device exists, which this service makes.
@@ -52,3 +53,7 @@ SteamOS on the Quest 3S has no input device. Steam's first-run setup stops on it
 
 Tried first and dropped: setting the address after the setup through the kernel's management interface (Set Public Address), with the controller held unconfigured. On this kernel the controller then needed a power off and on after its setup, and after that it did not answer.
 
+
+## Result, the resets (2026-12-14)
+
+The headset reset itself (PMIC: PS_HOLD, hard reset; pstore empty) about 75 s after Bluetooth was switched on from Steam. A bisect over the root image and the boot image (rounds with and without the clock step of v26) seemed to clear both, because none of its rounds ran an `rfkill unblock`. The hang logs showed the cause: Steam's `rfkill unblock bluetooth`, then `bt_configure_gpios: unable to request gpio 409 (-16)` and `bt_power gpio config failed`, then camera, SPI and I2C timeouts. The design above (power through the switch, follow the switch) fixed it (commit a9c98a3). Checked on the headset: Steam's unblock (seen five times) and one by hand change nothing; a block stops the service and an unblock brings `hci0` back with the firmware loaded in 1.2 s; BlueZ power on succeeds; a scan finds 19 devices; no GPIO failure and no bus timeout in 6 minutes.
