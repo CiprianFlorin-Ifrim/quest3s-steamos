@@ -175,6 +175,16 @@ ln -sf /etc/systemd/system/q3s-bluetooth.service "$R/etc/systemd/system/multi-us
 install -m 755 "$SRC/rtc/q3s-rtc-offset" "$R/usr/lib/q3s/"
 install -m 644 "$SRC/systemd/q3s-rtc-offset.service" "$SRC/systemd/q3s-rtc-offset.path" "$R/etc/systemd/system/"
 ln -sf /etc/systemd/system/q3s-rtc-offset.path "$R/etc/systemd/system/multi-user.target.wants/q3s-rtc-offset.path"
+# Wi-Fi (task 15): Meta's driver from vendor_dlkm (systemd/q3s-wlan.service); NetworkManager as on the Frame.
+install -m 644 "$SRC/systemd/q3s-wlan.service" "$R/etc/systemd/system/"
+ln -sf /etc/systemd/system/q3s-wlan.service "$R/etc/systemd/system/multi-user.target.wants/q3s-wlan.service"
+# NetworkManager's Wi-Fi backend stays Steam's choice, as on the Frame: iwd, unless Steam's developer setting "force WPA
+# Supplicant" is on (Steam sets it through steamos-manager at every start). iwd destroys the driver's wlan0 at start
+# and makes its own, which Qualcomm's driver does not make again when iwd stops: iwd keeps the driver's interface here.
+# Qualcomm's driver leaves SAE (WPA3) to the supplicant (nl80211 external authentication), which wpa_supplicant does
+# and iwd does not: a WPA3-only network needs Steam's wpa_supplicant setting; WPA2 and WPA2/WPA3 networks work with both.
+mkdir -p "$R/etc/iwd"
+printf '[DriverQuirks]\nDefaultInterface=cnss_pci\n' > "$R/etc/iwd/main.conf"
 # BlueZ's pairings in the home (systemd/var-lib-bluetooth.mount), as SteamOS offloads /root and /srv.
 install -m 644 "$SRC/systemd/var-lib-bluetooth.mount" "$R/etc/systemd/system/"
 printf 'd /home/.steamos/offload/var/lib/bluetooth 0755 root root -\n' > "$R/etc/tmpfiles.d/q3s-offload.conf"

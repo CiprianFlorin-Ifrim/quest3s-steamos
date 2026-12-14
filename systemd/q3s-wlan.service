@@ -1,0 +1,25 @@
+# Wi-Fi on the Quest 3S (task 15, docs/design/prd-15-wifi.md): the QCA6490's WLAN on PCIe, driven by Qualcomm's
+# qcacld driver from Meta's vendor_dlkm (wlan.ko, through cnss2, which the init loads with the other vendor modules).
+# The same steps as Meta's init.anorak.rc: the WLAN recovery and the "file system ready" signal to cnss2 (cold boot
+# calibration and firmware download from /vendor/firmware/qca6490), then the driver with country_code=0, then, at
+# shutdown only, cnss2's shutdown notice. The driver reads the headset's MAC address from persist
+# (/vendor/firmware/wlan/qca_cld/wlan_mac.bin). NetworkManager then drives wlan0, through iwd or wpa_supplicant as Steam chooses.
+[Unit]
+Description=Quest 3S Wi-Fi (QCA6490, Qualcomm's qcacld driver)
+ConditionPathExists=/sys/kernel/cnss/fs_ready
+ConditionPathExists=/vendor_dlkm/lib/modules/wlan.ko
+RequiresMountsFor=/vendor /persist
+Before=NetworkManager.service wpa_supplicant.service iwd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo 1 > /sys/kernel/cnss/recovery'
+ExecStart=/bin/sh -c 'echo 1 > /sys/kernel/cnss/fs_ready'
+ExecStart=/bin/sh -c 'grep -q "^wlan " /proc/modules || insmod /vendor_dlkm/lib/modules/wlan.ko country_code=0'
+# cnss2 treats the notice as final (it stops recovery and firmware work for good), so only a system shutdown sends it,
+# as Meta's sys.shutdown.requested trigger does; NetworkManager has stopped by then (ordered after it).
+ExecStop=/bin/sh -c 'case "$(systemctl is-system-running)" in stopping) echo 1 > /sys/kernel/shutdown_wlan/shutdown ;; esac'
+
+[Install]
+WantedBy=multi-user.target

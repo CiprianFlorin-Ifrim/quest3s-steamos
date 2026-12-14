@@ -310,6 +310,10 @@ mount_headset_parts() {
   r=$1
   mkdir -p "$r/vendor"
   if mount --move /vendor "$r/vendor"; then log "vendor_a moved to the new root"; else log "vendor_a move failed"; fi
+  # vendor_dlkm too, as on Android: Meta loads the Wi-Fi driver (wlan.ko, blocklisted for the boot-time pass) only
+  # later in boot, and SteamOS does the same from there (q3s-wlan.service).
+  mkdir -p "$r/vendor_dlkm"
+  if mount --move /vendor_dlkm "$r/vendor_dlkm"; then log "vendor_dlkm_a moved to the new root"; else log "vendor_dlkm_a move failed"; fi
   pdev=$(part_dev persist) || { log "persist not found"; return 0; }
   mkdir -p "$r/persist"
   if blockdev --setro "/dev/$pdev" && mount -t ext4 -o ro,noload "/dev/$pdev" "$r/persist"; then
