@@ -567,6 +567,12 @@ private:
 		double period = 1.0 / 800, last_new = 0;
 		uint8_t st[Q3S_HTS_SIZE] = {}, last[Q3S_HTS_SIZE] = {};
 		bool have_last = false, stale_reported = false;
+		// Waking from "not worn": Meta's activity monitor reports idle, but in our base no suspend and resume follows,
+		// so it reports no motion afterwards. While the headset counts as not worn, the pose is watched against the
+		// first one seen: a turn over kWakeDegrees or a move over kWakeMetres (picked up, not a bump on the desk)
+		// is told to the bridge, which decides presence for every driver.
+		bool wake_ref = false, wake_sent = false;
+		float ref_q[4] = {}, ref_p[3] = {};
 		// Statistics, logged after 10 s and then once a minute: states reported, states skipped, mean age.
 		uint64_t pushed = 0, skipped = 0;
 		double age_sum = 0, report_at = 0, report_start = 0;
@@ -611,6 +617,26 @@ private:
 				memcpy(&t, st + Q3S_HTS_TIME, sizeof(t));
 				const double age = now - t * 1e-9;
 				Push(TrackedPose(st, age < 0 ? 0 : age, true));
+				if (worn_) {
+					wake_ref = wake_sent = false;
+				} else if (!wake_ref) {
+					memcpy(ref_q, st + Q3S_HTS_ORIENTATION, sizeof(ref_q));
+					memcpy(ref_p, st + Q3S_HTS_POSITION, sizeof(ref_p));
+					wake_ref = true;
+				} else if (!wake_sent) {
+					float q[4], pos[3];
+					memcpy(q, st + Q3S_HTS_ORIENTATION, sizeof(q));
+					memcpy(pos, st + Q3S_HTS_POSITION, sizeof(pos));
+					const double dot = std::fabs((double)q[0] * ref_q[0] + (double)q[1] * ref_q[1] + (double)q[2] * ref_q[2] + (double)q[3] * ref_q[3]);
+					const double turn = 2.0 * std::acos(std::fmin(1.0, dot)) * 180.0 / M_PI;
+					const double dx = pos[0] - ref_p[0], dy = pos[1] - ref_p[1], dz = pos[2] - ref_p[2];
+					const double move = std::sqrt(dx * dx + dy * dy + dz * dz);
+					if (turn > kWakeDegrees || move > kWakeMetres) {
+						const char c = '1';
+						wake_sent = send(sock, &c, 1, MSG_NOSIGNAL | MSG_DONTWAIT) == 1;
+						Log("q3s: the headset moved (%.0f degrees, %.2f m) while not worn; told the bridge\n", turn, move);
+					}
+				}
 				if (last_seq)
 					skipped += seq - last_seq - 1;
 				pushed++;
@@ -657,6 +683,7 @@ private:
 
 	std::atomic<bool> running_{false}, tracked_{false};
 	static constexpr int kActionKey = 227;   // KEY_SWITCHVIDEOMODE
+	static constexpr double kWakeDegrees = 15.0, kWakeMetres = 0.10;   // picked up, see TrackingThread
 	static constexpr double kTapSeconds = 1.0;   // shorter than SteamVR's quickrecenter long press (1 s): a tap
 	VRInputComponentHandle_t system_ = k_ulInvalidInputComponentHandle, recenter_ = k_ulInvalidInputComponentHandle;
 	std::thread button_thread_;
