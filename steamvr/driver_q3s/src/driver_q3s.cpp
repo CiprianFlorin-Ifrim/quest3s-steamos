@@ -310,7 +310,13 @@ public:
 		const bool mode = p.sync != panel_.sync || p.active != panel_.active || p.porch != panel_.porch || p.hz != panel_.hz;
 		panel_ = p;
 		const timing::Photons t = timing::Compute(p);
-		VRProperties()->SetFloatProperty(c, Prop_SecondsFromVsyncToPhotons_Float, (float)t.mean);
+		// Each property change reaches every SteamVR client as an event. A new mode is sent at once; the drift of the
+		// flashes (about 2.3 us a line) only when it adds up to 50 us, which moves the predicted head pose by about
+		// 0.015 degrees even in a fast 300 degree-per-second turn.
+		if (mode || std::fabs(t.mean - photons_sent_) >= 50e-6) {
+			photons_sent_ = t.mean;
+			VRProperties()->SetFloatProperty(c, Prop_SecondsFromVsyncToPhotons_Float, (float)t.mean);
+		}
 		if (mode || now >= next_timing_log_) {
 			next_timing_log_ = now + 60.0;
 			Log("q3s: vsync to photons %.3f ms (right eye %.3f, left eye %.3f); panel %d,%d,%d@%d, backlight %d,%d,%d, "
@@ -627,7 +633,8 @@ private:
 	VRInputComponentHandle_t system_ = k_ulInvalidInputComponentHandle, recenter_ = k_ulInvalidInputComponentHandle;
 	std::thread button_thread_;
 	std::thread thread_;
-	timing::Panel panel_ = {};       // the last panel timing given to SteamVR (vrserver's thread only)
+	timing::Panel panel_ = {};       // the last panel timing read (vrserver's thread only)
+	double photons_sent_ = -1;       // the vsync-to-photons time last given to SteamVR, seconds
 	double next_timing_ = 0, next_timing_log_ = 0;
 	bool timing_failed_ = false;
 	uint32_t id_ = k_unTrackedDeviceIndexInvalid;
