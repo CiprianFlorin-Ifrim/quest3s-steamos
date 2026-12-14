@@ -1,0 +1,2 @@
+# Keep q3s-bluetooth.service in step with btpower's rfkill switch (task 37, bluetooth/q3s-bt-rfkill).
+ACTION=="change", SUBSYSTEM=="rfkill", ATTR{name}=="bt_power", RUN+="/usr/lib/q3s/q3s-bt-rfkill $attr{soft}"

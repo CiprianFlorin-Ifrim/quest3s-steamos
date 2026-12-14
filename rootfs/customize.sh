@@ -134,6 +134,8 @@ EOF
 # through links to the vendor partition, so Meta's files stay on the headset.
 [ "$(uname -m)" = aarch64 ] || { echo "customize: not on arm64, q3s-bt would not run on the headset" >&2; exit 1; }
 gcc -O2 -Wall -Wextra -static -o "$R/usr/lib/q3s/q3s-bt" "$SRC/bluetooth/q3s-bt.c"
+install -m 755 "$SRC/bluetooth/q3s-bt-rfkill" "$R/usr/lib/q3s/"
+install -m 644 "$SRC/bluetooth/87-q3s-bt-rfkill.rules" "$R/etc/udev/rules.d/"
 mkdir -p "$R/usr/lib/firmware/qca"
 for f in hpbtfw20.tlv hpbtfw21.tlv hpnv20.bin hpnv20g.bin hpnv21.bin hpnv21g.bin; do
   ln -sf "/vendor/bt_firmware/image/$f" "$R/usr/lib/firmware/qca/$f"

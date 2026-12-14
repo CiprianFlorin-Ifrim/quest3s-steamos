@@ -1,8 +1,13 @@
 // q3s-bt: the parts of Meta's Bluetooth HAL that BlueZ needs on the Quest 3S (task 37, docs/design/prd-37-bluetooth-gamepad.md).
 //
-//   q3s-bt power on|off   Switch the QCA6490's Bluetooth on or off through Meta's power driver (btpower,
-//                         /dev/btpower, ioctl BT_CMD_PWR_CTRL), as Meta's HAL (android.hardware.bluetooth@1.0-impl-qti)
-//                         does before it opens /dev/ttyHS0. btpower owns the chip's rails, reset and software control.
+//   q3s-bt power on|off   Switch the QCA6490's Bluetooth on or off through the rfkill switch of Meta's power driver
+//                         (btpower registers it as "bt_power"), as Meta's HAL (android.hardware.bluetooth@1.0-impl-qti,
+//                         PowerManager::ControlRfkill) does before it opens /dev/ttyHS0: it writes the switch's state.
+//                         btpower owns the chip's rails, reset and software control. Its ioctl (BT_CMD_PWR_CTRL) keeps
+//                         a second power state of its own: when both are used, an "rfkill unblock bluetooth" (Steam runs
+//                         one when its Bluetooth setting is on) powers the chip a second time, fails on the reset GPIO
+//                         and its error path frees that GPIO and turns the rails off under the running controller. So
+//                         the switch is the only way in.
 //   q3s-bt address        Print the headset's Bluetooth address, as BlueZ writes it (AA:BB:CC:DD:EE:FF), from Meta's NV
 //                         file /persist/bluetooth/.bt_nv.bin (read by Meta's libbtnv): a count of items, then for each an
 //                         item id, a length and the data; item 1 is the address, 6 bytes, lowest byte first (checked
@@ -19,11 +24,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/ioctl.h>
+#include <dirent.h>
 #include <unistd.h>
 
-#define BTPOWER_DEV "/dev/btpower"
-#define BT_CMD_PWR_CTRL 0xbfad   // include/linux/btpower.h in Meta's kernel
+#define RFKILL_DIR "/sys/class/rfkill"
+#define BT_RFKILL_NAME "bt_power"   // drivers/bluetooth/btpower.c in Meta's kernel
 #define BT_NV_FILE "/persist/bluetooth/.bt_nv.bin"
 #define NV_BD_ADDR 1
 #define NVM_SRC "/vendor/bt_firmware/image"
@@ -34,18 +39,64 @@
 
 static const char *const kNvmFiles[] = { "hpnv20.bin", "hpnv20g.bin", "hpnv21.bin", "hpnv21g.bin" };
 
-static int power(int on)
+// Read the first line of a small sysfs file into buf, without the newline. Returns 0 on success.
+static int read_line(const char *path, char *buf, size_t size)
 {
-	int fd = open(BTPOWER_DEV, O_RDWR | O_CLOEXEC);
-	if (fd < 0) {
-		fprintf(stderr, "q3s-bt: %s: %s\n", BTPOWER_DEV, strerror(errno));
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return 1;
+	ssize_t n = read(fd, buf, size - 1);
+	close(fd);
+	if (n <= 0)
+		return 1;
+	buf[n] = 0;
+	buf[strcspn(buf, "\n")] = 0;
+	return 0;
+}
+
+// The sysfs directory of btpower's rfkill switch. Returns 0 on success.
+static int find_rfkill(char *dir, size_t size)
+{
+	DIR *d = opendir(RFKILL_DIR);
+	if (!d) {
+		fprintf(stderr, "q3s-bt: %s: %s\n", RFKILL_DIR, strerror(errno));
 		return 1;
 	}
-	int r = ioctl(fd, BT_CMD_PWR_CTRL, (unsigned long)on);
-	int e = errno;
+	struct dirent *e;
+	int found = 0;
+	while (!found && (e = readdir(d))) {
+		char path[256], name[64];
+		if (strncmp(e->d_name, "rfkill", 6))
+			continue;
+		snprintf(path, sizeof(path), "%s/%s/name", RFKILL_DIR, e->d_name);
+		if (!read_line(path, name, sizeof(name)) && !strcmp(name, BT_RFKILL_NAME)) {
+			snprintf(dir, size, "%s/%s", RFKILL_DIR, e->d_name);
+			found = 1;
+		}
+	}
+	closedir(d);
+	if (!found)
+		fprintf(stderr, "q3s-bt: no rfkill switch named %s\n", BT_RFKILL_NAME);
+	return !found;
+}
+
+static int power(int on)
+{
+	char dir[256], path[300], state[8] = "";
+	if (find_rfkill(dir, sizeof(dir)))
+		return 1;
+	snprintf(path, sizeof(path), "%s/state", dir);
+	int fd = open(path, O_WRONLY | O_CLOEXEC);
+	if (fd < 0 || write(fd, on ? "1" : "0", 1) != 1) {
+		fprintf(stderr, "q3s-bt: %s: %s\n", path, strerror(errno));
+		if (fd >= 0)
+			close(fd);
+		return 1;
+	}
 	close(fd);
-	if (r < 0) {
-		fprintf(stderr, "q3s-bt: power %s: %s\n", on ? "on" : "off", strerror(e));
+	// rfkill does not pass the driver's error back to the writer: it keeps the old state. So read it back.
+	if (read_line(path, state, sizeof(state)) || strcmp(state, on ? "1" : "0")) {
+		fprintf(stderr, "q3s-bt: power %s: btpower refused it (state %s)\n", on ? "on" : "off", state);
 		return 1;
 	}
 	printf("q3s-bt: Bluetooth power %s\n", on ? "on" : "off");

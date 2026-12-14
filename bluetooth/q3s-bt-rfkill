@@ -1,0 +1,17 @@
+#!/bin/sh
+# q3s-bt-rfkill: keep the Bluetooth controller in step with btpower's rfkill switch (task 37,
+# docs/design/prd-37-bluetooth-gamepad.md). udev runs it (87-q3s-bt-rfkill.rules) when the switch "bt_power" changes;
+# $1 is its soft state (1 = blocked).
+#
+# Blocking the switch (rfkill block bluetooth, airplane mode) makes btpower cut the chip's power, as on Android, so the
+# controller on /dev/ttyHS0 is gone: stop q3s-bluetooth.service, which detaches it. Unblocking it again (Steam runs
+# "rfkill unblock bluetooth" when its Bluetooth setting is on) needs a fresh start, because the chip lost its firmware:
+# start the service, which loads it. The service itself changes the switch while it starts and stops; its state is then
+# activating or deactivating, so nothing is done.
+unit=q3s-bluetooth.service
+state=$(systemctl show -p ActiveState --value "$unit")
+case "$1:$state" in
+1:active) exec systemctl --no-block stop "$unit" ;;
+0:inactive | 0:failed) exec systemctl --no-block start "$unit" ;;
+esac
+exit 0
