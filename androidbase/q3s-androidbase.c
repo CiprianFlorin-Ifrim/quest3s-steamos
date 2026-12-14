@@ -9,7 +9,10 @@
 //                     read-only loop device; apex-info-list.xml
 //   /dev              a new tmpfs with only the device nodes the services need (ueventd's modes), and a private
 //                     binderfs (its own binder contexts, nodes 0666 as ueventd makes them)
-//   /data /vision /linkerconfig /mnt /metadata   new tmpfs folders (nothing is kept)
+//   /data /vision /linkerconfig /mnt /metadata   new tmpfs folders (nothing is kept), except:
+//   /data/vendor/wifi /home/.q3s/android/data/vendor/wifi, kept across boots as Android keeps /data: Qualcomm's
+//                     cnss-daemon stores what it learns there (the list of access points with power save
+//                     problems, calibration files when the firmware asks for them)
 //   /persist /mnt/vendor/persist                 SteamOS's /persist, which is mounted read only
 //   /vendor/firmware /odm/firmware /system/etc/firmware   filtered: no SyncBoss, controller or update images
 //   /system /vendor /odm etc/vintf/manifest   filtered: HALs the base never runs are not declared
@@ -68,6 +71,36 @@ static void do_mount(const char *src, const char *dst, const char *type, unsigne
 
 static void ro_ext4(const char *dev, const char *dst) { do_mount(dev, dst, "ext4", MS_RDONLY | MS_NODEV | MS_NOSUID, "noload"); }
 static void tmpfs(const char *dst, const char *mode) { do_mount("tmpfs", dst, "tmpfs", MS_NOSUID | MS_NODEV, mode); }
+
+// mkdir -p: every folder of path, each made with mode when it is missing.
+static void mkdir_p(const char *path, mode_t mode)
+{
+	char buf[256];
+	snprintf(buf, sizeof(buf), "%s", path);
+	for (char *q = buf + 1;; q++) {
+		char *slash = strchr(q, '/');
+		if (slash) *slash = 0;
+		if (mkdir(buf, mode) < 0 && errno != EEXIST) die(buf);
+		if (!slash) return;
+		*slash = '/';
+		q = slash;
+	}
+}
+
+// A folder of the Android root kept across boots in SteamOS's /home, which the init mounted before SteamOS
+// started. The folder in /home gets the owner and mode that Android gives the folder.
+#define PERSIST_HOME "/home/.q3s/android"
+static void persistent_dir(const char *path, mode_t mode, uid_t uid, gid_t gid)
+{
+	char host[256];
+	snprintf(host, sizeof(host), "%s%s", PERSIST_HOME, path);
+	mkdir_p(host, 0755);
+	if (chown(host, uid, gid) < 0 || chmod(host, mode) < 0) die(host);
+	mkdir_p(at(path), 0771);
+	if (chmod(at(path), mode) < 0) die(at(path));
+	do_mount(host, at(path), NULL, MS_BIND, NULL);
+	do_mount(NULL, at(path), NULL, MS_REMOUNT | MS_BIND | MS_NOSUID | MS_NODEV, NULL);
+}
 
 // ---- APEX: the payload is a stored (uncompressed) zip entry, so it can be mounted in place ----
 
@@ -552,6 +585,7 @@ int main(int argc, char **argv)
 
 	do_mount("tmpfs", at("/dev"), "tmpfs", MS_NOSUID, "mode=0755");
 	tmpfs(at("/data"), "mode=0771");
+	persistent_dir("/data/vendor/wifi", 0770, 1010, 1010);   // wifi:wifi 0770, as Meta's init.anorak.rc makes it
 	tmpfs(at("/vision"), "mode=0771");
 	tmpfs(at("/linkerconfig"), "mode=0755");
 	tmpfs(at("/mnt"), "mode=0755");
