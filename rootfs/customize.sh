@@ -7,12 +7,12 @@
 # tools that could change boot or partition state. Everything here is static; the init only does boot-time work.
 #
 # Environment: Q3SGPU_TAR (q3sgpu, our Mesa), Q3S_BASE (androidbase/build.sh output), Q3S_DRIVER
-# (steamvr/driver_q3s/build.sh output), Q3S_MODULES (kernel/build-v4l2loopback.sh output), Q3S_VERSION (the
-# repository's version, written to /etc/q3s-release).
+# (steamvr/driver_q3s/build.sh output), Q3S_MODULES (kernel/build-v4l2loopback.sh output), Q3S_WPA
+# (wifi/build-wpa-supplicant.sh output), Q3S_VERSION (the repository's version, written to /etc/q3s-release).
 set -euo pipefail
 R="${1:?usage: customize.sh <mounted root>}"
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
-: "${Q3SGPU_TAR:?}" "${Q3S_BASE:?}" "${Q3S_DRIVER:?}" "${Q3S_MODULES:?}" "${Q3S_VERSION:?}"
+: "${Q3SGPU_TAR:?}" "${Q3S_BASE:?}" "${Q3S_DRIVER:?}" "${Q3S_MODULES:?}" "${Q3S_WPA:?}" "${Q3S_VERSION:?}"
 log() { echo "customize: $*"; }
 remove_unit() {   # a system unit, its drop-in folder and every link to it
   rm -rf "$R/usr/lib/systemd/system/$1" "$R/usr/lib/systemd/system/$1.d" "$R/etc/systemd/system/$1" "$R/etc/systemd/system/$1.d"
@@ -223,6 +223,32 @@ EOF
 # 100 % on a weak USB supply, as the gauge measures); UPower, which Steam reads, is kept from the charger's node.
 mkdir -p "$R/etc/systemd/system/upower.service.d"
 printf '[Service]\nInaccessiblePaths=-/sys/devices/platform/soc/soc:qcom,pmic_glink/soc:qcom,pmic_glink:qcom,battery_charger/power_supply/battery\n' > "$R/etc/systemd/system/upower.service.d/q3s-one-battery.conf"
+# Wi-Fi (prd-15): WPA3 needs wpa_supplicant 2.11 or later. Meta's driver hands the SAE handshake to user space
+# (NL80211_CMD_EXTERNAL_AUTH): iwd cannot do that, and the image's wpa_supplicant 2.10 drops the request (wrong byte
+# order in its AKM check). Our build of 2.12 (wifi/build-wpa-supplicant.sh) is installed beside the package's, which
+# stays as pacman installed it, and wpa_supplicant.service (the unit NetworkManager's D-Bus activation names) runs it
+# with the unit's own options.
+grep -qx 'ExecStart=/usr/bin/wpa_supplicant -u -s -O /run/wpa_supplicant' "$R/usr/lib/systemd/system/wpa_supplicant.service" ||
+  { echo "wpa_supplicant.service: unexpected ExecStart, the drop-in would not match it" >&2; exit 1; }
+install -m 755 "$Q3S_WPA/wpa_supplicant" "$R/usr/lib/q3s/wpa_supplicant"
+mkdir -p "$R/etc/systemd/system/wpa_supplicant.service.d"
+printf '[Service]\nExecStart=\nExecStart=/usr/lib/q3s/wpa_supplicant -u -s -O /run/wpa_supplicant\n' \
+  > "$R/etc/systemd/system/wpa_supplicant.service.d/50-q3s.conf"
+# The backend is Steam's setting "Force WPA Supplicant" (SteamOS/WifiForceWPASupplicant): at each start Steam sets it
+# through steamos-manager, which writes /etc/NetworkManager/conf.d/99-valve-wifi-backend.conf. Steam shows that
+# switch only where steamos-manager has WifiDebug1 (the Steam Deck OLED), so here it is on by default: Steam's own key
+# in the new home's config.vdf (the init copies the image's /home into an empty home), and the same backend file in
+# the format steamos-manager writes, so a new /etc starts on wpa_supplicant and Steam has nothing to switch.
+ps=$(sed -n 's/^wifi\.powersave *= *//p' "$R/usr/lib/NetworkManager/conf.d/30-wifi-no-power-save.conf")
+[ -n "$ps" ] || { echo "30-wifi-no-power-save.conf: no wifi.powersave" >&2; exit 1; }
+mkdir -p "$R/etc/NetworkManager/conf.d"
+printf '[connection]\nwifi.powersave=%s\n[device]\nwifi.backend=wpa_supplicant\n' "$ps" > "$R/etc/NetworkManager/conf.d/99-valve-wifi-backend.conf"
+c="$R/home/steamos/.local/share/Steam/config"
+mkdir -p "$c"
+printf '"InstallConfigStore"\n{\n\t"SteamOS"\n\t{\n\t\t"WifiForceWPASupplicant"\t\t"1"\n\t}\n}\n' > "$c/config.vdf"
+chown -R 1000:1000 "$R/home/steamos/.local"
+log "Wi-Fi: our wpa_supplicant 2.12 runs as wpa_supplicant.service, and it is the default backend"
+
 # Screenshots of both lenses (docs/design/prd-48-screenshots.md): q3s-screenshot reads the scanned-out framebuffer
 # (root, KMS), q3s-screenshot.socket serves the driver's Action + volume down. Linked against the system's zlib.
 gcc -O2 -Wall -Wextra -Werror -o "$R/usr/lib/q3s/q3s-screenshot" "$SRC/tools/screenshot/q3s-screenshot.c" -lz
