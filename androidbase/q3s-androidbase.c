@@ -236,6 +236,7 @@ static const struct { const char *pattern; mode_t mode; uid_t uid; gid_t gid; } 
 	{ "v4l-subdev*", 0660, 1000, 1006 },
 	{ "cvp*", 0666, 1000, 1006 },             // EVA computer vision engine
 	{ "kgsl-3d0", 0666, 1000, 1000 },
+	{ "synx_device", 0660, 0, 1006 },         // Qualcomm synx hardware fences (mrsystemservice; group camera)
 	{ "adsprpc-smd", 0664, 1000, 1000 },      // FastRPC to the DSPs
 	{ "adsprpc-smd-secure", 0644, 1000, 1000 },
 	{ "iio:device*", 0664, 1000, 1000 },
