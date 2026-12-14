@@ -1,0 +1,29 @@
+# Quest controllers (task 17)
+
+## Need
+
+SteamVR on the Quest 3S needs the headset's own controllers (Touch Plus, Meta's "Ruby"), with tracked poses, buttons, sticks, triggers, touch sensing and haptics, as Meta's Horizon OS gives them to apps. The user has no controllers at hand, so this design separates what can be checked without them from what needs them.
+
+## What the headset has
+
+- **Radio and microcontroller:** the controllers talk to SyncBoss (the nRF microcontroller behind the IMU and camera sync) over Meta's own 2.4 GHz link, not Bluetooth. Meta's sensors HAL (`vendor.oculus.sensors-hal-1-0`, `libsyncboss.so`) runs in our Android base for head tracking (task 18) and already serves `vendor.oculus.hardware.sensors@1.0::IControllerProvider`.
+- **Controller types** known to the 3S tracking service: `CONTROLLER_RUBY_LEFT/RIGHT` (Touch Plus, the 3S's own), `RUBYPRQ`, `JEDI` (Quest 2), `LCON` (Quest 1), `MPUT`. Controller tracking uses the cameras (the controllers' infrared LEDs, "constellation") plus the controllers' IMUs; the tracking service already loads its constellation configuration (`Constellation_RUBY_ICM42686.conf`).
+- **Data paths** in Meta's OS SDK client (`libossdk.oculus.so`): `createControllers` (poses, `ControllerTrackingStateV6`, validated by `checkControllerTrackingStateValidV6`), `createControllerInput` (buttons, axes, touch), `createInputHub` (the list of controllers), `createHaptics`, and `createMountSensor` (whether the headset is worn). The memory broker also serves a `CONTROLLER` shared memory region (type 3), as it serves the head region the bridge uses now.
+- **Pairing:** done in Horizon OS. During task 18 the sensors HAL found no paired controllers in our base. Android keeps its controller data in `/data` (encrypted); whether the microcontroller also keeps a pairing list (as the Quest 1's did) is open.
+- **The Frame side:** SteamVR's input profiles for the Frame's controllers and Valve's generic profiles; driver_q3s is the headset's driver and can add controller devices.
+
+## Design
+
+1. **Bridge (q3s-trackbridge):** map the `CONTROLLER` region next to the head region, and read the inputs and the controller list through the OS SDK's interfaces (`createControllerInput`, `createInputHub`) or their binder services. The layouts come from the 3S binaries (the same method as the head state in prd-18 R4); the earlier ports' layouts for the Quest 1 and 2 are a starting point, not an answer.
+2. **Driver (driver_q3s):** two controller devices (left and right) with an input profile for Touch Plus (buttons A/B/X/Y, menu, system, thumbstick with click and touch, trigger and grip as analog values with touch, thumb rest touch), poses with velocities and the pose age as the head has, and haptics back through `createHaptics`. The devices stay disconnected until the input hub lists a controller.
+3. **Pairing:** first, find out whether controllers paired in Horizon OS connect in our base without Android's `/data` (needs the controllers). If not, pairing from SteamOS needs Meta's pairing service (`OVRRemoteService`, which our stand-in answers today) and its calls to the sensors HAL; that is a separate step, with the user.
+
+## Verification
+
+- **C1, without controllers.** The bridge maps the `CONTROLLER` region and reads a valid empty state; SteamVR shows two controller devices as disconnected; nothing else changes (head tracking, frame timing).
+- **C2, with controllers (user).** The controllers connect after a button press; poses follow the hands; every input reaches SteamVR's input test; haptics work.
+- **C3, pairing (user).** A new pairing works, or the limit is documented.
+
+## Status (2026-12-14)
+
+Research only. Next step when the user wants it: C1, which needs no controllers.
