@@ -67,3 +67,10 @@ Findings:
 Design: `q3s-wlan.service` waits after the driver load, at most 10 s, until the idle timer has powered the first firmware start down (its log line, then cnss2's QMI disconnect); NetworkManager starts after the service and takes `wlan0` up on the second start.
 
 Checks: (C1) on a cold boot of the image the service logs the power-down, and NetworkManager joins the saved network by itself with `Auth TX: success`; (C2) the same after a second boot; (C3) Android's own boot shows the idle power-down before Wi-Fi comes up.
+
+Results: C1 and C2 passed on root image 42 (three cold boots): `q3s-wlan: first firmware start powered down after 1 s`, then NetworkManager joined the saved network by itself with `Auth TX: success`, 160 MHz HE-MCS 11 (2.4 Gbit/s), connectivity full. C3 passed (Android's log above).
+
+## Backend on a new home, and the network chosen at boot (2026-12-14)
+
+- New home: a new, empty home image served instead of the user's. The init copied the image's `/home` in, so `config.vdf` had `SteamOS/WifiForceWPASupplicant 1`. Steam started, wrote its own sections into the same file and kept the key, and logged `Set wifi force wpa supplicant: 1` twice. `99-valve-wifi-backend.conf` stayed `wifi.backend=wpa_supplicant`, NetworkManager started once (no backend switch), and iwd stayed inactive. Then the user's home was served again.
+- Network at boot: NetworkManager starts the autoconnect profile that was used last (all priorities 0), as on SteamOS. The tests had left the Wi-Fi 6 profile as the last used. The Wi-Fi 7 profile was joined again, and a profile with an earlier wrong password for the same network (it can never connect) was deleted. On the next cold boot the headset joined the Wi-Fi 7 network by itself on 6 GHz (2.4 Gbit/s, connectivity full).
