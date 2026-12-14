@@ -92,4 +92,49 @@ inline void Distort(int eye, float u, float v, float red[2], float green[2], flo
 	ToTexture(eye, cx + (px - cx) / kScaleRed, cy + (py - cy) / kScaleRed, red);
 	ToTexture(eye, cx + (px - cx) / kScaleBlue, cy + (py - cy) / kScaleBlue, blue);
 }
+// The visible area of the eye texture: what the panel shows through the lens, for any of the three colours. Seen
+// from the lens axis's texture point c, the area is star-shaped; its outline is sampled at kVisibleAngles directions
+// by mapping the panel's edge through the lens (red, green and blue, the widest of them), widened by one direction on
+// each side and by 1 percent so that the hidden area never covers a visible texel. radius[i] is the distance from c
+// along direction 2 pi i / kVisibleAngles (x right, y down, texture units), clipped to the texture's edge;
+// edge[i] is the distance to the texture's edge.
+constexpr int kVisibleAngles = 512;
+
+inline void VisibleArea(int eye, float c[2], float radius[kVisibleAngles], float edge[kVisibleAngles])
+{
+	const float cx = -(eye == kLeftEye ? -1.0f : 1.0f) * (kLensX - 0.5f * kStop.iad), cy = -kLensY;
+	ToTexture(eye, cx, cy, c);
+	float raw[kVisibleAngles];
+	for (int i = 0; i < kVisibleAngles; i++) raw[i] = 0.0f;
+	const int steps = 2048;   // samples along each side of the eye's panel
+	for (int side = 0; side < 4; side++) {
+		for (int k = 0; k <= steps; k++) {
+			const float t = (float)k / steps;
+			const float u = side == 0 ? t : side == 1 ? 1.0f : side == 2 ? 1.0f - t : 0.0f;
+			const float v = side == 0 ? 0.0f : side == 1 ? t : side == 2 ? 1.0f : 1.0f - t;
+			float rgb[3][2];
+			Distort(eye, u, v, rgb[0], rgb[1], rgb[2]);
+			for (int ch = 0; ch < 3; ch++) {
+				const float dx = rgb[ch][0] - c[0], dy = rgb[ch][1] - c[1];
+				float a = std::atan2(dy, dx);
+				if (a < 0) a += 2.0f * (float)M_PI;
+				const int bin = (int)(a / (2.0f * (float)M_PI) * kVisibleAngles) % kVisibleAngles;
+				const float r = std::sqrt(dx * dx + dy * dy);
+				if (r > raw[bin]) raw[bin] = r;
+			}
+		}
+	}
+	for (int i = 0; i < kVisibleAngles; i++) {
+		const float r = std::fmax(raw[(i + kVisibleAngles - 1) % kVisibleAngles], std::fmax(raw[i], raw[(i + 1) % kVisibleAngles]));
+		const float a = 2.0f * (float)M_PI * i / kVisibleAngles, dx = std::cos(a), dy = std::sin(a);
+		// The texture's edge along this direction: the nearest crossing of x = 0, x = 1, y = 0 or y = 1.
+		float e = 1e9f;
+		if (dx > 1e-6f) e = std::fmin(e, (1.0f - c[0]) / dx);
+		if (dx < -1e-6f) e = std::fmin(e, -c[0] / dx);
+		if (dy > 1e-6f) e = std::fmin(e, (1.0f - c[1]) / dy);
+		if (dy < -1e-6f) e = std::fmin(e, -c[1] / dy);
+		edge[i] = e;
+		radius[i] = std::fmin(r * 1.01f, e);
+	}
+}
 }  // namespace lens

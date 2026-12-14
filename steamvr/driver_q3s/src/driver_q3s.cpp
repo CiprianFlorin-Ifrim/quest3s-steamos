@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstring>
 #include <thread>
+#include <vector>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -210,6 +211,11 @@ public:
 		else
 			Log("q3s: could not create the /proximity input\n");
 		VRProperties()->SetBoolProperty(c, Prop_WillDriftInYaw_Bool, false);
+		// The panel's four modes (72, 80, 90 and 120 Hz, from Meta's panel driver), selectable in SteamVR's settings
+		// per app and in general, as the Frame offers its rates (driver_cv's display_multiframerate). vrcompositor
+		// lists the modes; the photon time follows the current mode (UpdateTiming).
+		VRProperties()->SetBoolProperty(c, Prop_DisplaySupportsMultipleFramerates_Bool, true);
+		SetHiddenAreas();
 		Log("q3s: HMD activated as device %u, display %ux%u at %.0f Hz\n", id_, kPanelWidth, kPanelHeight, kRefreshHz);
 		running_ = true;
 		thread_ = std::thread([this] { TrackingThread(); });
@@ -308,11 +314,46 @@ private:
 			thread_.join();
 	}
 
+
 	static double Now(clockid_t clock)
 	{
 		timespec t;
 		clock_gettime(clock, &t);
 		return t.tv_sec + t.tv_nsec * 1e-9;
+	}
+
+	// The hidden area of each eye texture, from Meta's lens model (lens::VisibleArea): what no panel pixel shows, so
+	// SteamVR and apps that use the mesh skip it, as Meta's runtime masks its eye buffers. Standard (hidden
+	// triangles), inverse (visible triangles) and the outline.
+	void SetHiddenAreas()
+	{
+		for (int eye = 0; eye < 2; eye++) {
+			float c[2], r[lens::kVisibleAngles], e[lens::kVisibleAngles];
+			lens::VisibleArea(eye, c, r, e);
+			std::vector<HmdVector2_t> hidden, visible, outline;
+			double hidden_area = 0;
+			for (int i = 0; i < lens::kVisibleAngles; i++) {
+				const int j = (i + 1) % lens::kVisibleAngles;
+				const double ai = 2 * M_PI * i / lens::kVisibleAngles, aj = 2 * M_PI * j / lens::kVisibleAngles;
+				const HmdVector2_t bi = { (float)(c[0] + r[i] * cos(ai)), (float)(c[1] + r[i] * sin(ai)) };
+				const HmdVector2_t bj = { (float)(c[0] + r[j] * cos(aj)), (float)(c[1] + r[j] * sin(aj)) };
+				const HmdVector2_t ei = { (float)(c[0] + e[i] * cos(ai)), (float)(c[1] + e[i] * sin(ai)) };
+				const HmdVector2_t ej = { (float)(c[0] + e[j] * cos(aj)), (float)(c[1] + e[j] * sin(aj)) };
+				outline.push_back(bi);
+				visible.insert(visible.end(), { { c[0], c[1] }, bi, bj });
+				if (r[i] >= e[i] && r[j] >= e[j])
+					continue;   // the visible area reaches the texture's edge here
+				hidden.insert(hidden.end(), { bi, ei, ej, bi, ej, bj });
+				hidden_area += 0.5 * fabs((ei.v[0] - bi.v[0]) * (ej.v[1] - bi.v[1]) - (ej.v[0] - bi.v[0]) * (ei.v[1] - bi.v[1]));
+				hidden_area += 0.5 * fabs((ej.v[0] - bi.v[0]) * (bj.v[1] - bi.v[1]) - (bj.v[0] - bi.v[0]) * (ej.v[1] - bi.v[1]));
+			}
+			const EVREye ev = eye == lens::kLeftEye ? Eye_Left : Eye_Right;
+			VRHiddenArea()->SetHiddenArea(ev, k_eHiddenAreaMesh_Standard, hidden.data(), (uint32_t)hidden.size());
+			VRHiddenArea()->SetHiddenArea(ev, k_eHiddenAreaMesh_Inverse, visible.data(), (uint32_t)visible.size());
+			VRHiddenArea()->SetHiddenArea(ev, k_eHiddenAreaMesh_LineLoop, outline.data(), (uint32_t)outline.size());
+			Log("q3s: %s eye hidden area %.1f%% of the texture (%zu triangles), lens axis at (%.3f, %.3f)\n",
+			    eye == lens::kLeftEye ? "left" : "right", hidden_area * 100.0, hidden.size() / 3, c[0], c[1]);
+		}
 	}
 
 	// Connect to the bridge and receive the region; returns the socket, or -1. Fills map, data and msg.
