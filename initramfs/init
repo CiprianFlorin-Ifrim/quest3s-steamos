@@ -289,8 +289,9 @@ log "serial shell on ttyGS0, usb_ok=$usb_ok"
 
 # Stage 2, only with q3s.root=nbd:<host>:<port>:<export> on the kernel command line:
 # the SteamOS root (our image, tools/build-rootfs.sh) comes from an NBD server on the USB Ethernet link, read only,
-# under a RAM overlay; /home can come from a writable server (mount_home). Run-time changes outside /home live in
-# RAM. On any failure the init stays here with the USB shell.
+# under a RAM overlay; /home can come from a writable server (mount_home), and with it /var and /etc are kept as
+# SteamOS keeps them (setup_var_etc). Other run-time changes live in RAM. On any failure the init stays here with
+# the USB shell.
 prepare_root() {
   r=$1
   # Everything static (Frame parts removed, guards, q3sgpu, the tracking stack, devices, the USB link, the session)
@@ -301,8 +302,73 @@ prepare_root() {
     cp /etc/q3s-authorized_keys "$r/etc/ssh/q3s_authorized_keys" && chmod 600 "$r/etc/ssh/q3s_authorized_keys"
   fi
   [ -f "$r/etc/q3s-release" ] || log "warning: the root has no /etc/q3s-release; it is not an image from tools/build-rootfs.sh"
-  # A copy of the init log for later reading.
-  mkdir -p "$r/var/log/q3s" && cp $LOGFILE "$r/var/log/q3s/init.log"
+}
+
+# /var and /etc as SteamOS has them. Its fstab says "Mounts of /var and /etc are handled by the initrd": its hook
+# etc_overlay mounts /var (a partition of its own) and then an overlay on /etc whose upper layer is in
+# /var/lib/overlays/etc, so saved networks, settings, the time zone and the services' state survive a reboot. On
+# the Quest 3S /var is a folder of the home, /home/.q3s/var, filled from the image's /var on first use, as SteamOS's
+# installer fills its var partition. The /etc overlay uses the hook's options. Runs after prepare_root, so that the
+# SSH key of this boot stays in the RAM layer below the overlay. Without a writable home both stay in RAM.
+setup_var_etc() {
+  r=$1
+  if ! grep -q " $r/home ext4 " /proc/mounts; then log "var: the home is in RAM, so /var and /etc stay in RAM"; return 0; fi
+  v=$r/home/.q3s/var
+  if [ ! -d "$v" ]; then
+    rm -rf "$v.new"
+    if mkdir -p "$v.new" && cp -a "$r/var/." "$v.new/" && mv "$v.new" "$v"; then
+      log "var: first use, the image's /var copied to /home/.q3s/var"
+      # BlueZ's pairings, kept in the home before /var was (the former var-lib-bluetooth.mount).
+      old=$r/home/.steamos/offload/var/lib/bluetooth
+      if [ -d "$old" ]; then
+        rm -rf "$v/lib/bluetooth" && mv "$old" "$v/lib/bluetooth" && log "var: BlueZ pairings moved in"
+        rmdir "$r/home/.steamos/offload/var/lib" "$r/home/.steamos/offload/var" 2>/dev/null
+      fi
+    else
+      rm -rf "$v.new"; log "var: filling /home/.q3s/var failed, so /var and /etc stay in RAM"; return 0
+    fi
+  fi
+  if ! mount --bind "$v" "$r/var"; then log "var: bind of /home/.q3s/var failed, so /var and /etc stay in RAM"; return 0; fi
+  o=$r/var/lib/overlays/etc
+  mkdir -p "$o/upper" "$o/work"
+  if mount -t overlay overlay -o "index=off,metacopy=off,lowerdir=$r/etc,upperdir=$o/upper,workdir=$o/work" "$r/etc"; then
+    log "var: /var from /home/.q3s/var, /etc overlay backed by /var/lib/overlays/etc"
+  else
+    log "var: /etc overlay failed, so /etc stays in RAM"
+  fi
+}
+
+# SteamOS's offload mounts (steamos-offload.target) bind folders of /home/.steamos/offload over /root, /srv, /var/log,
+# /var/tmp, /var/cache/pacman, /var/lib/flatpak and a few more. SteamOS's installer makes those folders in the home
+# partition; here the init makes any that a unit names and the home lacks, with the mode, owner and contents of the
+# folder it covers. The journal kept by earlier versions in /home/.q3s/journal moves to the offloaded /var/log.
+prepare_offload() {
+  r=$1
+  for u in "$r"/usr/lib/systemd/system/*.mount; do
+    w=$(sed -n 's/^What=\(\/home\/\.steamos\/offload\/.*\)$/\1/p' "$u"); [ -n "$w" ] || continue
+    [ -d "$r$w" ] && continue
+    where=$(sed -n 's/^Where=//p' "$u")
+    mkdir -p "$r$w" || continue
+    if [ -d "$r$where" ]; then
+      cp -a "$r$where/." "$r$w/" 2>/dev/null
+      chmod "$(stat -c %a "$r$where")" "$r$w"; chown "$(stat -c %u:%g "$r$where")" "$r$w"
+    fi
+    log "offload: made $w"
+  done
+  # The journal of earlier versions: each machine's folder moves in unless journald already has one there (the
+  # image's /var/log/journal brings only an empty "remote" folder). The init runs before journald, so on the first
+  # boot with the offloaded /var/log the folder moves whole.
+  j=$r/home/.steamos/offload/var/log/journal
+  if [ -d "$r/home/.q3s/journal" ] && [ -d "${j%/journal}" ]; then
+    mkdir -p "$j"
+    for m in "$r/home/.q3s/journal"/*; do
+      [ -d "$m" ] && [ ! -e "$j/${m##*/}" ] && mv "$m" "$j/" && log "offload: journal ${m##*/} moved from /home/.q3s/journal"
+    done
+    rmdir "$r/home/.q3s/journal" 2>/dev/null
+  fi
+  # A copy of the init log for later reading, where /var/log will be.
+  l=$r/var/log; [ -d "$r/home/.steamos/offload/var/log" ] && l=$r/home/.steamos/offload/var/log
+  mkdir -p "$l/q3s" && cp $LOGFILE "$l/q3s/init.log"
 }
 
 # Read-only partitions of the headset that SteamOS uses, mounted into the new root before switch_root:
@@ -352,11 +418,6 @@ mount_home() {
     else log "home: copy of the image's /home failed"; fi
   fi
   log "home: $h:$p export $e mounted at /home ($(df -h "$r/home" | awk 'NR==2 {print $3 " used of " $2}'))"
-  # The system journal goes to the home too, so that a shutdown or a hang leaves its record (journald stores it
-  # persistently when /var/log/journal exists; the root's /var is in RAM).
-  mkdir -p "$r/home/.q3s/journal" "$r/var/log/journal"
-  if mount --bind "$r/home/.q3s/journal" "$r/var/log/journal"; then log "home: journal kept in /home/.q3s/journal"
-  else log "home: journal bind failed, the journal stays in RAM"; fi
   # The time: the Quest 3S's hardware clock keeps counting on the battery but cannot be set, so SteamOS keeps the offset
   # of the NTP time from it in the home (q3s-rtc-offset.service). Setting the time here, before systemd and Steam start,
   # keeps TLS (Steam's downloads) working from the first second instead of after NTP synchronizes.
@@ -386,6 +447,8 @@ if [ -n "$ROOT_SPEC" ] && [ "$usb_ok" = "1" ]; then
        && [ -x /newroot/usr/lib/systemd/systemd ]; then
       mount_home /newroot
       prepare_root /newroot
+      setup_var_etc /newroot
+      prepare_offload /newroot
       mount_headset_parts /newroot
       log "stage 2: switching to systemd"
       led green blue
