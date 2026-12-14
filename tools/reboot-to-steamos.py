@@ -7,8 +7,9 @@ fastboot, and this script runs `fastboot boot <boot image>` once the headset sho
 nothing else: no flash and no other fastboot command. A headset that reboots without asking (Android, a crash) is left
 alone. Keep it running across headset reboots, like tools/serve-rootfs.sh.
 
-It runs with Apple's /usr/bin/python3: macOS's firewall lets Apple's signed programs accept connections, and it
-silently drops them for other Pythons (Homebrew's, for one) unless they are on its allow list.
+It runs with Apple's /usr/bin/python3. With macOS's firewall on, the first run asks once whether "Python.app" may
+accept incoming connections: answer Allow. Another Python (Homebrew's, for one) gets its connections dropped silently
+unless it is on the firewall's allow list.
 
 Usage: tools/reboot-to-steamos.py <boot image>
 """
