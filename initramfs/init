@@ -190,6 +190,11 @@ else
   log "vendor build.prop does not match v71, vendor_dlkm modules not loaded"
 fi
 
+# The protection domain mapper first, as Android starts Qualcomm's (vendor.pd_mapper, class core) before the DSPs:
+# while it boots, the ADSP looks up its domains (adspr.jsn, adspua.jsn, ... in /vendor/firmware) through it, and its
+# audio framework never starts without it (task 16). It keeps running after the switch to systemd.
+/bin/pd-mapper >> $LOGFILE 2>&1 &
+log "pd-mapper started (pid $!)"
 # Android starts the ADSP and the CDSP from userspace. The ADSP carries pmic_glink (USB-C,
 # power delivery, battery), and its firmware comes from /vendor/firmware.
 for r in /sys/class/remoteproc/*; do
