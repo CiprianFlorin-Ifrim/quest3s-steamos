@@ -160,9 +160,11 @@ rm -f "$R/etc/steamos-oobe-image"
 for u in systemd-repart.service steamos-post-update.service steamos-log-submitter.service; do
   ln -sf /dev/null "$R/etc/systemd/system/$u"
 done
-# udisks (Steam's library drives) leaves the headset's UFS partitions alone.
+# udisks (Steam's library drives) leaves the headset's internal storage alone (UFS: Android, its data and the firmware),
+# so Steam's storage settings and the desktop's file manager never offer to mount or format it. USB drives (also sd*)
+# stay visible.
 mkdir -p "$R/etc/udev/rules.d"
-printf 'SUBSYSTEM=="block", KERNEL=="sd*", ENV{UDISKS_IGNORE}="1"\n' > "$R/etc/udev/rules.d/60-q3s-udisks-ignore.rules"
+printf 'SUBSYSTEM=="block", ENV{ID_PATH}=="platform-1d84000.ufshc-*", ENV{UDISKS_IGNORE}="1"\n' > "$R/etc/udev/rules.d/60-q3s-udisks-ignore.rules"
 log "guards in place"
 
 # --- 4. Our GPU userspace and tracking stack ---------------------------------------------------------------------
