@@ -337,53 +337,119 @@ private:
 			button_thread_.join();
 	}
 
-	// The headset's Action button: KEY_SWITCHVIDEOMODE (227, "mr_toggle" in Meta's device tree) on the gpio-keys
-	// input device. Read only, never grabbed, so other readers still see it.
-	void ButtonThread()
+	// An input device by its name (/sys/class/input/eventN/device/name), opened read only and never grabbed, so other
+	// readers (the volume keys' users among them) still see every event. -1 if there is none.
+	static int OpenInput(const char *want, const char *what)
 	{
-		int fd = -1;
-		for (int n = 0; n < 32 && fd < 0; n++) {
+		for (int n = 0; n < 32; n++) {
 			char path[64], name[64] = "";
 			snprintf(path, sizeof(path), "/sys/class/input/event%d/device/name", n);
 			FILE *f = fopen(path, "re");
 			if (!f)
 				continue;
-			if (fgets(name, sizeof(name), f) && !strncmp(name, "gpio-keys", 9) && (name[9] == '\n' || !name[9])) {
-				snprintf(path, sizeof(path), "/dev/input/event%d", n);
-				fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-				if (fd < 0)
-					Log("q3s: %s: %s; the Action button is not available\n", path, strerror(errno));
-			}
+			const bool match = fgets(name, sizeof(name), f) && !strncmp(name, want, strlen(want)) &&
+			                   (name[strlen(want)] == '\n' || !name[strlen(want)]);
 			fclose(f);
+			if (!match)
+				continue;
+			snprintf(path, sizeof(path), "/dev/input/event%d", n);
+			const int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+			if (fd < 0)
+				Log("q3s: %s: %s; %s is not available\n", path, strerror(errno), what);
+			return fd;
 		}
-		if (fd < 0) {
-			Log("q3s: no gpio-keys input device; the Action button is not available\n");
+		Log("q3s: no %s input device; %s is not available\n", want, what);
+		return -1;
+	}
+
+	// A screenshot of both lenses (prd-48): q3s-screenshot.socket starts the root service, which answers with the
+	// file's path and shows a notification in the headset. Asked off this thread; one request at a time.
+	void RequestScreenshot()
+	{
+		if (screenshot_busy_.exchange(true))
 			return;
-		}
-		Log("q3s: Action button ready (gpio-keys, key %d)\n", kActionKey);
+		// The thread touches no member: the driver may be shut down before the answer comes.
+		std::thread([] {
+			const int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+			sockaddr_un a = {};
+			a.sun_family = AF_UNIX;
+			snprintf(a.sun_path, sizeof(a.sun_path), "%s", kScreenshotSocket);
+			char reply[512] = "";
+			if (s < 0 || connect(s, reinterpret_cast<sockaddr *>(&a), sizeof(a)) < 0) {
+				Log("q3s: screenshot: %s: %s\n", kScreenshotSocket, strerror(errno));
+			} else {
+				timeval tv = { 15, 0 };
+				setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+				size_t got = 0;
+				ssize_t n;
+				while (got + 1 < sizeof(reply) && (n = read(s, reply + got, sizeof(reply) - 1 - got)) > 0)
+					got += (size_t)n;
+				reply[got] = 0;
+				reply[strcspn(reply, "\n")] = 0;
+				Log("q3s: screenshot: %s\n", got ? reply : "no answer");
+			}
+			if (s >= 0)
+				close(s);
+			screenshot_busy_ = false;
+		}).detach();
+	}
+
+	// The headset's Action button: KEY_SWITCHVIDEOMODE (227, "mr_toggle" in Meta's device tree) on the gpio-keys
+	// input device, and volume down (KEY_VOLUMEDOWN on pmic_resin) for the screenshot combination: Action and volume
+	// down pressed together, in either order, take a screenshot; that press neither toggles the dashboard nor
+	// recenters (the recenter input is dropped at once; a hold of a second or more before volume down has already
+	// recentered, as SteamVR's long press fires at 1 s).
+	void ButtonThread()
+	{
+		const int fd = OpenInput("gpio-keys", "the Action button");
+		if (fd < 0)
+			return;
+		const int vol = OpenInput("pmic_resin", "the screenshot combination (volume down)");
+		Log("q3s: Action button ready (gpio-keys, key %d)%s\n", kActionKey,
+		    vol >= 0 ? "; Action + volume down takes a screenshot" : "");
 		double pressed_at = 0;
+		bool action_down = false, vol_down = false, combo = false;
 		while (running_) {
-			pollfd pf = { fd, POLLIN, 0 };
-			if (poll(&pf, 1, 200) != 1)
+			pollfd pf[2] = { { fd, POLLIN, 0 }, { vol, POLLIN, 0 } };
+			if (poll(pf, vol >= 0 ? 2 : 1, 200) < 1)
 				continue;
 			input_event ev;
+			while (vol >= 0 && read(vol, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+				if (ev.type != EV_KEY || ev.code != KEY_VOLUMEDOWN || ev.value == 2)
+					continue;
+				vol_down = ev.value == 1;
+				if (vol_down && action_down && !combo) {
+					combo = true;
+					VRDriverInput()->UpdateBooleanComponent(recenter_, false, 0.0);
+					RequestScreenshot();
+				}
+			}
 			while (read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
 				if (ev.type != EV_KEY || ev.code != kActionKey || ev.value == 2)   // 2: autorepeat
 					continue;
 				const double t = ev.input_event_sec + ev.input_event_usec * 1e-6;
 				if (ev.value == 1) {
 					pressed_at = t;
-					VRDriverInput()->UpdateBooleanComponent(recenter_, true, 0.0);
+					action_down = true;
+					combo = vol_down;
+					if (combo)
+						RequestScreenshot();
+					else
+						VRDriverInput()->UpdateBooleanComponent(recenter_, true, 0.0);
 				} else {
+					action_down = false;
 					VRDriverInput()->UpdateBooleanComponent(recenter_, false, 0.0);
-					if (t - pressed_at < kTapSeconds) {   // a tap: one press and release of /input/system
+					if (!combo && t - pressed_at < kTapSeconds) {   // a tap: one press and release of /input/system
 						VRDriverInput()->UpdateBooleanComponent(system_, true, 0.0);
 						usleep(30 * 1000);
 						VRDriverInput()->UpdateBooleanComponent(system_, false, 0.0);
 					}
+					combo = false;
 				}
 			}
 		}
+		if (vol >= 0)
+			close(vol);
 		close(fd);
 	}
 
@@ -683,6 +749,8 @@ private:
 
 	std::atomic<bool> running_{false}, tracked_{false};
 	static constexpr int kActionKey = 227;   // KEY_SWITCHVIDEOMODE
+	static constexpr const char *kScreenshotSocket = "/run/q3s-screenshot.sock";   // systemd/q3s-screenshot.socket
+	static inline std::atomic<bool> screenshot_busy_{false};
 	static constexpr double kWakeDegrees = 15.0, kWakeMetres = 0.10;   // picked up, see TrackingThread
 	static constexpr double kTapSeconds = 1.0;   // shorter than SteamVR's quickrecenter long press (1 s): a tap
 	VRInputComponentHandle_t system_ = k_ulInvalidInputComponentHandle, recenter_ = k_ulInvalidInputComponentHandle;
