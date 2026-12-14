@@ -235,6 +235,12 @@ install -m 755 "$SRC/reboot/q3s-reboot-to-steamos" "$R/usr/lib/q3s/"
 install -m 644 "$SRC/systemd/q3s-reboot-to-steamos.service" "$R/etc/systemd/system/"
 mkdir -p "$R/etc/systemd/system/reboot.target.wants"
 ln -sf /etc/systemd/system/q3s-reboot-to-steamos.service "$R/etc/systemd/system/reboot.target.wants/q3s-reboot-to-steamos.service"
+# Valve's BlueZ configuration turns on the kernel's experimental LL privacy (KernelExperimental 15c0a148-...). On the
+# Frame's 6.18 kernel that is harmless; on this 5.10 kernel it switches LE advertising off ("Enabling the experimental
+# LL Privacy support disables support for advertising"): no LEAdvertisingManager1, central role only, and Steam's BLE
+# login advertisement cannot register. Privacy = device stays, with the host's own random addresses.
+sed -i 's/^KernelExperimental = 15c0a148-c273-11ea-b3de-0242ac130004$/#&/' "$R/etc/bluetooth/main.conf"
+grep -q '^#KernelExperimental = 15c0a148' "$R/etc/bluetooth/main.conf" || { echo "customize: BlueZ LL privacy line not found" >&2; exit 1; }
 # BlueZ's pairings in the home (systemd/var-lib-bluetooth.mount), as SteamOS offloads /root and /srv.
 install -m 644 "$SRC/systemd/var-lib-bluetooth.mount" "$R/etc/systemd/system/"
 printf 'd /home/.steamos/offload/var/lib/bluetooth 0755 root root -\n' > "$R/etc/tmpfiles.d/q3s-offload.conf"
