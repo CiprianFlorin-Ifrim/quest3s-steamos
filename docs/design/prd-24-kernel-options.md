@@ -77,3 +77,9 @@ The user approved option A. Boot image v18 from RAM (commit 50513d6):
 - K4 passed: `echo b > /proc/sysrq-trigger`, Android booted (`sys.boot_completed` 1, slot a).
 
 Found on the way, not caused by the kernel: after a reboot the RAM overlay loses what was set up by hand. SteamVR needs the current q3sgpu Mesa (the v16 ramdisk carries a copy from before mesa patches 0003 to 0005; the compositor then fails with "WaitForPendingPresent"), its user settings with `drivers/cv` hidden (else the compositor stops at the Frame's SM8650 check), and linger for steamos (else SteamVR stops when the last session ends; now done by `tools/deploy-tracking.sh`). The Mesa and the settings go into the boot image with task 30.
+
+## Later sets (2026-12-14)
+
+- `kernel/steamos-3.config` (kernel s38, commit 8b8528f): the drivers the Frame's kernel has and Meta's lacks: CRYPTO_DES (iwd refuses to start without it), HID_STEAM, XPAD force feedback and LEDs, HID_PID, JOYDEV, HIDDEV, USB Ethernet (USBNET with CDC ECM and NCM, ASIX, LAN78xx, Realtek ECM), exFAT, ISO 9660, UDF, FAT UTF-8, WireGuard. The Frame's netfilter and nftables options stay off: CONFIG_NF_TABLES adds its state to struct net.
+- `kernel/steamos-4.config` (kernel s39, commit b60d89f): what firewalld's iptables backend needs: IPv6 NAT and masquerade (struct netns_ipv6 already holds the table's pointer), the IPv4 reverse path filter and ipset.
+- Both: the CRC gate shows 0 mismatches and 0 unresolved symbols over the 382 vendor modules; the kernel builds in docker with /Volumes/q3s-kernel mounted at its own path, because the kernel tree is a git worktree.
