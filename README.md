@@ -16,7 +16,7 @@ supervised:
 
 This repository ports the Steam Frame build of SteamOS to the Meta Quest 3S, whose board name is `panther`. The port targets the small number of Quest 3S units in circulation with an unlocked bootloader. Unfortunately, a retail unit ships with a locked bootloader, and the port, therefore, does not apply to it. Do note the work in this repo is done in part manually and in part through agentic workflows and coding agents.
 
-The usual way to play Steam games on a Quest is to stream them from a PC. This port runs SteamOS on the headset itself, with the same root file system as the Steam Frame. FEX translates x86 code to ARM64, Proton runs Windows games, and Mesa Turnip drives the Adreno 740 GPU. Earlier ports run the Steam Frame build on the Quest 1 and the Quest 2.
+The usual way to play Steam games on a Quest is to stream them from a PC. This port runs SteamOS on the headset itself, with the same root file system as the Steam Frame. FEX translates x86 code to ARM64, Proton runs Windows games, and Mesa Turnip drives the Adreno 740 GPU.
 
 The headset uses the Qualcomm XR2 Gen 2 chip, which Qualcomm names `anorak`. The nearest chip with mainline Linux support is the SM8550. Meta publishes the GPL kernel source for the Quest 3S, with the device trees for each board revision. Every write to the headset starts from a verified backup of every partition, and every new image boots from memory first.
 
