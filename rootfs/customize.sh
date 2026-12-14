@@ -193,6 +193,11 @@ log "q3sgpu and the tracking stack installed"
 # units load with modprobe: v4l2loopback for steamvr-v4l2loopback.service (/dev/video99, the SteamVR headset view
 # camera that steamvr-v4l2cam.service writes). The Frame's module package went with its kernel in step 1. With
 # modules.builtin in the tree, modprobe also treats the drivers built into our kernel as present.
+# The Frame's SM8650 has 8 CPUs and the XR2 Gen 2 has 6 (possible 0-5): the Frame's cpufreq-perms.conf also names
+# cpu6 and cpu7, which systemd-tmpfiles reports as missing on every boot. A file of the same name in /etc replaces it.
+mkdir -p "$R/etc/tmpfiles.d"
+grep -vE '/cpu[67]/' "$R/usr/lib/tmpfiles.d/cpufreq-perms.conf" > "$R/etc/tmpfiles.d/cpufreq-perms.conf"
+grep -q '/cpu5/' "$R/etc/tmpfiles.d/cpufreq-perms.conf" || { echo "cpufreq-perms.conf: unexpected content" >&2; exit 1; }
 mods=("$Q3S_MODULES"/lib/modules/*)
 if [ "${#mods[@]}" -ne 1 ] || [ ! -f "${mods[0]}/extra/v4l2loopback.ko" ] || [ ! -f "${mods[0]}/modules.builtin" ]; then
   echo "Q3S_MODULES must hold one lib/modules/<release> with extra/v4l2loopback.ko and modules.builtin" >&2; exit 1
