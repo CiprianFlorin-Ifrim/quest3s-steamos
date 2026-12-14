@@ -22,15 +22,17 @@ SteamOS on the Quest 3S has no input device. Steam's first-run setup stops on it
 
 1. **Kernel: backport this chip's support into `hci_qca` and `btqca`** (built in, so the vendor modules' interfaces do not change; the CRC gate must still pass), from mainline 6.6:
    - a soc type `QCA_WCN6855`, handled as `QCA_QCA6390` is in our 5.10 code, with mainline's three additions for it: read the firmware build info, turn the chip's logging off, an HCI reset after the NVM;
-   - the firmware names `qca/hpbtfw%02x.tlv` and `qca/hpnv%02x.bin`, and the `g` variant where the chip's soc id says so (as Meta's HAL chooses; see the open item);
-   - the attach path without a device tree node (line discipline, `btattach`): `hci_qca` assumes the oldest chip (ROME) there. A parameter of the built-in driver, `hci_uart.qca_soc=wcn6855` on the kernel command line, selects the chip. Power stays with `btpower`.
+   - the firmware names `qca/hpbtfw%02x.tlv` and `qca/hpnv%02x.bin`, and the `g` NVM when the SoC ID's upper byte is 0x12 (made by GlobalFoundries), as Linux 6.18 chooses (`qca_get_nvm_name_by_board`). Linux 6.18 also looks for a per-board NVM (`hpnv21g.bNN`) first; Meta ships none, so the backport takes the plain names;
+   - the attach path without a device tree node (line discipline, `btattach`): `hci_qca` assumes the oldest chip (ROME) there. A parameter of the built-in driver, `hci_uart.qca_soc=wcn6855` on the kernel command line, selects the chip. Power stays with `btpower`;
+   - in-band sleep and deep sleep off (the NVM's HCI tag 17 bit 7 and tag 27 bit 0 cleared, and no in-band sleep at the host): with them on, the chip timed out the first commands from BlueZ after its setup. The chip stays awake while the service runs. The UART must then stay awake too: the service sets its runtime power management to `on` (it suspended after 150 ms, and events from the chip were lost) and back to `auto` when it stops.
 2. **SteamOS: `q3s-bluetooth.service`**, before `bluetooth.service`:
    - power the chip on through `/dev/btpower` (a small tool, `q3s-btpower on|off`), and off when the service stops;
-   - `btattach -B /dev/ttyHS0 -P qca -S 115200`; `hci_qca` then loads the firmware and switches the UART to 3 Mbit/s.
+   - `btattach -B /dev/ttyHS0 -P qca -S 115200`; `hci_qca` then loads the firmware and switches the UART to 3 Mbit/s;
+   - the headset's own address in the NVM, as Qualcomm's HAL does: `q3s-bt nvm` writes the address from `/persist/bluetooth/.bt_nv.bin` (read by Meta's libbtnv; one item, id 1, 6 bytes, in the NVM's byte order, checked against the address Android reports) into the BD_ADDR tag (2) of copies of Meta's NVM files, in place of the links, before the chip loads them. The copies are in the root's RAM layer. Without it the controller keeps the default address in Meta's NVM, the same on every headset. Setting the address later through the kernel's management interface would need the controller powered off and on again after its setup; the controller did not answer the management interface after that on this kernel.
+   - The service is started by `multi-user.target`: `bluetooth.target` starts only when a Bluetooth device exists, which this service makes.
    - The firmware is found through links in the root image, `/usr/lib/firmware/qca/hp*` to `/vendor/bt_firmware/image/hp*`: Meta's files stay on the headset and are not copied into the image.
 3. **Pairing and use:** BlueZ and Steam as on the Frame: the gamepad is paired from Steam's Bluetooth settings (or `bluetoothctl`), and Steam Input reads it through hidraw and evdev.
 
-Open item, to settle before the kernel change: which NVM the chip takes (`hpnv21.bin` or `hpnv21g.bin`) and its soc id, from the log of Meta's HAL on Android.
 
 ## Verification
 
@@ -39,3 +41,14 @@ Open item, to settle before the kernel change: which NVM the chip takes (`hpnv21
 - **G3, scan and pair.** A scan lists nearby devices; the user's gamepad, in pairing mode, pairs and connects, and an input device appears for it.
 - **G4, Steam.** The gamepad moves through Steam's first-run setup on the headset. Only the user's confirmation counts.
 - **G5, no regression.** The boot time, the boot logo, the session and tracking are as before; the headset returns to Android, and Bluetooth still works on Android.
+
+## Result (2026-12-14)
+
+- G1: the CRC gate shows 0 mismatches over the 382 vendor modules; the kernel boots as before (boot image v25e, `hci_uart.qca_soc=wcn6855` on its command line).
+- G2: `hci0` comes up about 1.5 s after the service starts: SoC 0x400c0210, ROM 0x201, so `qca/hpbtfw21.tlv` and `qca/hpnv21.bin` (not the GlobalFoundries variant), firmware build BTFW.HSP.2.1.0, "QCA setup on UART is completed". The controller has the headset's own address (the same as in persist and on Android). Powering it off and on through BlueZ works.
+- G3: an 8 s scan finds 21 devices; the user's gamepad ("Pro Controller", class 0x2508) pairs, bonds and connects over BR/EDR with HID, and an input device and a hidraw node appear for it. Bonding works with the Frame's own BlueZ configuration (no `AlwaysPairable`).
+- G4: the gamepad moves through Steam's first-run setup on the headset (user).
+- Left for later: in-band sleep that works (less power while Bluetooth is on), and pairing from Steam's own Bluetooth settings.
+
+Tried first and dropped: setting the address after the setup through the kernel's management interface (Set Public Address), with the controller held unconfigured. On this kernel the controller then needed a power off and on after its setup, and after that it did not answer.
+
