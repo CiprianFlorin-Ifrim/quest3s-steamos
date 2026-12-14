@@ -45,6 +45,14 @@ steamos-manager's device file for the Frame (`/usr/share/steamos-manager/devices
 - Temperatures (thermal zones) over 30 minutes against the same run on Android.
 - The floor is released when SteamVR stops and when the headset is taken off.
 
-## Still to measure
+## Measured worn (2026-12-14, the user wearing it in Android)
 
-Meta's levels with the headset worn and an app running (the user wearing it in Android), to confirm what Horizon pins for apps and for the home.
+Sampled every 5 s through adb (sysfs: kgsl devfreq, cpufreq policy0 and policy2):
+
+| State (top activity) | GPU | Little cluster (policy0) | Big cluster (policy2) | GPU load |
+|---|---|---|---|---|
+| Unworn, idle | 285-690 MHz, governor free | pinned 1382.4 MHz | 691.2-2361.6 MHz | 0 % |
+| Lock screen (SensorLockActivity), just worn | pinned 456 MHz | 1382.4-2054.4 MHz | 2054.4-2361.6 MHz | 2-3 % |
+| Horizon home and the Store (ShellEnvActivity, StoreActivity) | pinned 545 MHz (min = max) | pinned 1920 MHz (min = max) | 1920-2361.6 MHz | 21-37 % |
+
+So while the headset is worn, Horizon pins the GPU and the little cluster at a fixed level per state instead of letting the governors move, and lifts the big cluster's floor. 545 MHz is between the 456 and 690 MHz steps seen idle; the levels follow the app state, not the load (load stayed under 40 %). This is the reference for the design above.
