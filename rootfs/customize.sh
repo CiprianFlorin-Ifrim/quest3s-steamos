@@ -196,6 +196,11 @@ KERNEL=="kgsl-3d0", MODE="0666"
 SUBSYSTEM=="dma_heap", MODE="0444"
 SUBSYSTEM=="backlight", KERNEL=="panel0-backlight", RUN+="/bin/chgrp video /sys%p/brightness", RUN+="/bin/chmod g+w /sys%p/brightness"
 EOF
+# One battery in Steam: the cell shows up twice, as the fuel gauge (bq27z561-0, which measures it) and as the PMIC
+# charger's view (battery, pmic_glink). Android's battery service reports the fuel gauge's (status discharging at
+# 100 % on a weak USB supply, as the gauge measures); UPower, which Steam reads, is kept from the charger's node.
+mkdir -p "$R/etc/systemd/system/upower.service.d"
+printf '[Service]\nInaccessiblePaths=-/sys/devices/platform/soc/soc:qcom,pmic_glink/soc:qcom,pmic_glink:qcom,battery_charger/power_supply/battery\n' > "$R/etc/systemd/system/upower.service.d/q3s-one-battery.conf"
 # Bluetooth (task 37): the QCA6490 through Meta's btpower and BlueZ (systemd/q3s-bluetooth.service). q3s-bt is built
 # here for the headset (the build container is arm64, as the headset). The kernel finds Meta's Bluetooth firmware
 # through links to the vendor partition, so Meta's files stay on the headset.
