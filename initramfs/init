@@ -336,6 +336,22 @@ setup_var_etc() {
     fi
   fi
   if ! mount --bind "$v" "$r/var"; then log "var: bind of /home/.q3s/var failed, so /var and /etc stay in RAM"; return 0; fi
+  # Our own state, kept in /home/.q3s before /var was kept, moves to /var/lib/q3s once (a rename on the same file
+  # system, so owners and modes stay). The clock offset: the newer file wins. The Android base's folders: moved only
+  # when /var/lib/q3s has none, else the old copy stays and is logged.
+  q=$r/var/lib/q3s
+  mkdir -p "$q"
+  if [ -e "$r/home/.q3s/rtc-offset" ]; then
+    if [ ! -e "$q/rtc-offset" ] || [ "$r/home/.q3s/rtc-offset" -nt "$q/rtc-offset" ]; then
+      mv -f "$r/home/.q3s/rtc-offset" "$q/rtc-offset" && log "var: clock offset moved to /var/lib/q3s"
+    else
+      rm -f "$r/home/.q3s/rtc-offset" && log "var: older clock offset in /home/.q3s removed"
+    fi
+  fi
+  if [ -d "$r/home/.q3s/android" ]; then
+    if [ ! -e "$q/android" ]; then mv "$r/home/.q3s/android" "$q/android" && log "var: Android base state moved to /var/lib/q3s"
+    else log "var: /home/.q3s/android left in place, /var/lib/q3s/android exists"; fi
+  fi
   o=$r/var/lib/overlays/etc
   mkdir -p "$o/upper" "$o/work"
   if mount -t overlay overlay -o "index=off,metacopy=off,lowerdir=$r/etc,upperdir=$o/upper,workdir=$o/work" "$r/etc"; then
@@ -426,10 +442,15 @@ mount_home() {
   fi
   log "home: $h:$p export $e mounted at /home ($(df -h "$r/home" | awk 'NR==2 {print $3 " used of " $2}'))"
   # The time: the Quest 3S's hardware clock keeps counting on the battery but cannot be set, so SteamOS keeps the offset
-  # of the NTP time from it in the home (q3s-rtc-offset.service). Setting the time here, before systemd and Steam start,
-  # keeps TLS (Steam's downloads) working from the first second instead of after NTP synchronizes.
-  if [ -s "$r/home/.q3s/rtc-offset" ] && [ -r /sys/class/rtc/rtc0/since_epoch ]; then
-    off=$(cat "$r/home/.q3s/rtc-offset"); rtc=$(cat /sys/class/rtc/rtc0/since_epoch)
+  # of the NTP time from it in /var/lib/q3s (q3s-rtc-offset.service). /var is not bound yet, so read it from the folder
+  # behind /var; a file from before the move (/home/.q3s) counts when it is the newer one. Setting the time here, before
+  # systemd and Steam start, keeps TLS (Steam's downloads) working from the first second instead of after NTP synchronizes.
+  offf=$r/home/.q3s/var/lib/q3s/rtc-offset
+  if [ -s "$r/home/.q3s/rtc-offset" ] && { [ ! -s "$offf" ] || [ "$r/home/.q3s/rtc-offset" -nt "$offf" ]; }; then
+    offf=$r/home/.q3s/rtc-offset
+  fi
+  if [ -s "$offf" ] && [ -r /sys/class/rtc/rtc0/since_epoch ]; then
+    off=$(cat "$offf"); rtc=$(cat /sys/class/rtc/rtc0/since_epoch)
     if date -u -s "@$((rtc + off))" > /dev/null 2>&1; then log "home: time set from the hardware clock and the saved offset"
     else log "home: setting the time failed"; fi
   fi

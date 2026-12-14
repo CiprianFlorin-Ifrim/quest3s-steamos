@@ -10,7 +10,7 @@
 //   /dev              a new tmpfs with only the device nodes the services need (ueventd's modes), and a private
 //                     binderfs (its own binder contexts, nodes 0666 as ueventd makes them)
 //   /data /vision /linkerconfig /mnt /metadata   new tmpfs folders (nothing is kept), except:
-//   /data/vendor/wifi /home/.q3s/android/data/vendor/wifi, kept across boots as Android keeps /data: Qualcomm's
+//   /data/vendor/wifi /var/lib/q3s/android/data/vendor/wifi, kept across boots as Android keeps /data: Qualcomm's
 //                     cnss-daemon stores what it learns there (the list of access points with power save
 //                     problems, calibration files when the firmware asks for them)
 //   /persist /mnt/vendor/persist                 SteamOS's /persist, which is mounted read only
@@ -87,9 +87,9 @@ static void mkdir_p(const char *path, mode_t mode)
 	}
 }
 
-// A folder of the Android root kept across boots in SteamOS's /home, which the init mounted before SteamOS
-// started. The folder in /home gets the owner and mode that Android gives the folder.
-#define PERSIST_HOME "/home/.q3s/android"
+// A folder of the Android root kept across boots in SteamOS's /var/lib/q3s (/var is kept, as on SteamOS; the init
+// bound it before SteamOS started). The folder there gets the owner and mode that Android gives the folder.
+#define PERSIST_HOME "/var/lib/q3s/android"
 static void persistent_dir(const char *path, mode_t mode, uid_t uid, gid_t gid)
 {
 	char host[256];

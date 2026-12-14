@@ -4,7 +4,7 @@
 # Steam's downloads failed until NTP synchronized.
 [Unit]
 Description=Quest 3S clock offset from the hardware clock
-RequiresMountsFor=/home
+RequiresMountsFor=/var
 
 [Service]
 Type=oneshot
