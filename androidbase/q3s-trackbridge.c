@@ -18,6 +18,8 @@
 //        q3s-trackbridge --print <s>     print the newest state twice a second for <s> seconds (check T3), then exit
 //        q3s-trackbridge --probe <type>  ask for any region (CONTROLLER 3, HAND_TRACKER 6, ...), print its sizes and the
 //                                        first bytes of its data, then exit (to learn a region before using it)
+//        q3s-trackbridge --fidelity <feature> <level> [s]  ask Meta's tracking fidelity service for a feature at a
+//                                        fidelity level (setFeatureFidelity), hold it for <s> seconds, then exit
 #include <android/binder_ibinder.h>
 #include <android/binder_parcel.h>
 #include <android/binder_status.h>
@@ -44,6 +46,9 @@
 #define BROKER_DESCRIPTOR "oculus.internal.tracking.IMemoryBrokerService"
 #define CLIENT_DESCRIPTOR "oculus.internal.tracking.ITrackingServiceClient"
 #define BROKER_GET_SHARED_MEMORY_FD 1
+#define FIDELITY_NAME "oculus.internal.ITrackingFidelityService/default"
+#define FIDELITY_DESCRIPTOR "oculus.internal.ITrackingFidelityService"
+#define FIDELITY_SET_FEATURE_FIDELITY 1   // setFeatureFidelity(int feature, int fidelity) -> bool, from libossdk's proxy
 #define REGION_HEAD_TRACKER 7
 #define ASHMEM_GET_SIZE _IO(0x77, 4)   // the broker's regions are ashmem: fstat gives no size
 #define MAX_PEERS 8
@@ -249,8 +254,41 @@ static int probe_mode(AIBinder *broker, AIBinder *client, int type)
 	return 0;
 }
 
+// --fidelity: one setFeatureFidelity request, held while this process lives.
+static int fidelity_mode(AIBinder_Class *cls, int feature, int level, int seconds)
+{
+	AIBinder *svc = sm_wait(FIDELITY_NAME);
+	if (!svc || !AIBinder_associateClass(svc, cls)) { fprintf(stderr, "q3s-trackbridge: no fidelity service\n"); return 1; }
+	AParcel *in = NULL, *out = NULL;
+	if (AIBinder_prepareTransaction(svc, &in) != STATUS_OK) return 1;
+	AParcel_writeInt32(in, feature);
+	AParcel_writeInt32(in, level);
+	binder_status_t r = AIBinder_transact(svc, FIDELITY_SET_FEATURE_FIDELITY, &in, &out, 0);
+	if (r != STATUS_OK) { fprintf(stderr, "q3s-trackbridge: transact failed: %d\n", r); return 1; }
+	AStatus *st = NULL;
+	bool ok = false;
+	if (AParcel_readStatusHeader(out, &st) != STATUS_OK || !AStatus_isOk(st)) {
+		fprintf(stderr, "q3s-trackbridge: fidelity service refused: %s\n", st ? AStatus_getDescription(st) : "?");
+		return 1;
+	}
+	AParcel_readBool(out, &ok);
+	printf("q3s-trackbridge: setFeatureFidelity(%d, %d) -> %d\n", feature, level, ok);
+	AStatus_delete(st);
+	AParcel_delete(out);
+	if (seconds > 0) sleep((unsigned)seconds);
+	return ok ? 0 : 2;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc > 3 && !strcmp(argv[1], "--fidelity")) {
+		setvbuf(stdout, NULL, _IOLBF, 0);
+		void *hb = dlopen("libbinder_ndk.so", RTLD_NOW);
+		sm_wait = hb ? (AIBinder *(*)(const char *))dlsym(hb, "AServiceManager_waitForService") : NULL;
+		if (!sm_wait) return 1;
+		AIBinder_Class *cls = AIBinder_Class_define(FIDELITY_DESCRIPTOR, on_create, on_destroy, no_tx);
+		return fidelity_mode(cls, atoi(argv[2]), atoi(argv[3]), argc > 4 ? atoi(argv[4]) : 0);
+	}
 	int probe_type = argc > 2 && !strcmp(argv[1], "--probe") ? atoi(argv[2]) : -1;
 	double print_seconds = argc > 2 && !strcmp(argv[1], "--print") ? atof(argv[2]) : 0;
 	setvbuf(stdout, NULL, _IOLBF, 0);
