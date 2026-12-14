@@ -222,6 +222,7 @@ static void update_presence(const char *why)
 	for (int i = 0; i < ps_npeers; i++) send_presence(ps_peers[i]);
 }
 
+// The drivers may also report motion on their connection (one byte '1'), see serve().
 // The activity socket, for q3s-standins' idle notices: one byte per datagram, '0' idle, '1' active. Only root and
 // system (uid 0, 1000) are listened to, so no other process can make the headset look taken off.
 static int activity_open(void)
@@ -376,7 +377,17 @@ static int serve(int fd, const struct q3s_region_msg *m)
 		for (int i = kFirstPeer + npeers - 1; i >= kFirstPeer; i--) {
 			if (!(pf[i].revents & (POLLHUP | POLLERR | POLLIN))) continue;
 			char b[16];
-			if ((pf[i].revents & POLLIN) && recv(pf[i].fd, b, sizeof(b), MSG_DONTWAIT) > 0) continue;   // nothing is expected
+			ssize_t n = (pf[i].revents & POLLIN) ? recv(pf[i].fd, b, sizeof(b), MSG_DONTWAIT) : 0;
+			if (n > 0) {
+				// A driver saw the headset move while it counted as not worn (the head pose: picked up). Meta's
+				// activity monitor reports no motion after its idle notice here, so this is the way back to worn.
+				if (memchr(b, '1', (size_t)n)) {
+					ps_active = 1;
+					ps_activity_known = 1;
+					update_presence("moving again, head pose");
+				}
+				continue;
+			}
 			close(pf[i].fd);
 			pf[i] = pf[kFirstPeer + --npeers];
 			printf("q3s-trackbridge: a client left (%d connected)\n", npeers);
