@@ -15,7 +15,7 @@ Of the Frame's 159 enabled systemd units, the Quest's image has all but 12, and 
 | `steamvr-set-kernel-thread-priorities` | knows only the Frame's display threads; `q3s-display-priorities` does it for the Quest's |
 | `systemd-timesyncd` | replaced by `q3s-timesync`, which steps the clock as Android does (prd-44) |
 
-Failing at start, by design until their feature exists: `steamvr-v4l2cam` and `steamvr-v4l2loopback` (passthrough cameras), `steamvr-proxmicmute` (needs the sound card).
+Failing at start, by design until their feature exists: `steamvr-proxmicmute` (needs the sound card).
 
 ## Features
 
@@ -31,6 +31,7 @@ Failing at start, by design until their feature exists: `steamvr-v4l2cam` and `s
 | Headset button | dashboard, room view, head-gaze click | the Action button, plus hold to recenter | done (commit 7afe7f7) |
 | Proximity | its sensor | Meta's sensor service read, events enabled | the user's wear test (prd-35) |
 | Passthrough, room view | its cameras through v4l2cam | none | the Quest's cameras through Meta's camera stack to SteamVR's camera interface (new task) |
+| Headset view camera | `steamvr-v4l2loopback` loads v4l2loopback (`/dev/video99`, "SteamVR"); `steamvr-v4l2cam` writes the headset view to it, so other programs can use what the wearer sees as a camera | both units active: v4l2loopback 0.13.2 built for our kernel (`kernel/build-v4l2loopback.sh`), the I/O model of the Frame's module; v4l2cam acquires the headset view and writes frames, but they are black | find why the headset view texture reads back empty through GL (task 47) |
 | Audio | its codec | blocked on Meta's microphone privacy lock | the user's decision (prd-16) |
 | Foveated rendering | eye-tracked FDM | SteamVR offers XR_FB_foveation and friends; Turnip has the FDM extensions | an end-to-end test with a foveated game |
 | Performance levels | steamos-manager profiles | the GPU scales freely | prd-46, a worn reference in Android, then floors |
@@ -40,4 +41,5 @@ Failing at start, by design until their feature exists: `steamvr-v4l2cam` and `s
 | Time | NTP | stepped as Android does | done (prd-44) |
 | Android apps (Lepton) | podman containers, binder | the kernel has user/PID/net namespaces, binder and binderfs, overlayfs, FUSE, veth, TUN, BPF; not nf_tables; the Frame names its binder devices `anbox-*`, here binderfs can make them | a test once Steam installs Lepton for an Android title |
 | PC VR streaming (VR Link) | the headset as a VR Link client over Wi-Fi | not tried; the client side is in SteamVR's own compositor and vrserver | a test with a PC running SteamVR |
+| Motion estimation (motion smoothing, frame extrapolation) | Qualcomm CVP/EVA through `libArcturusPerception.so` (in the Frame's `drivers/cv`) | off: vrcompositor logs "Could not load .../drivers/cv/bin/linuxarm64/libArcturusPerception.so" and "Failed to initialize motion estimation system!"; the library left with the Frame's tracking driver; the XR2 Gen 2 has the CVP (EVA) block, which Meta's tracker in the Android base also uses | research: whether the library runs on this CVP and can share it with Meta's tracker |
 | Sleep and power button | suspend and resume | the power button powers off | task 42 |
