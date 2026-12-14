@@ -184,6 +184,11 @@ ln -sf /etc/systemd/system/q3s-android.service "$R/etc/systemd/system/multi-user
 # SteamVR finds driver_q3s through openvrpaths.vrpath, which the Frame's steamvr_first_init.sh copies into a new home.
 sed -i 's|"external_drivers" : null|"external_drivers" : [ "/usr/lib/q3s/steamvr/q3s" ]|' "$R/usr/share/deckard/openvrpaths.vrpath"
 grep -q '/usr/lib/q3s/steamvr/q3s' "$R/usr/share/deckard/openvrpaths.vrpath"
+# SteamVR's IPD panel (dashboard systemui.js) shows the new IPD for 1 s and then fades out in 1 s: on the Quest's
+# three-stop slider that is too short to read. Here it stays 2.5 s; the panel and its fade are still SteamVR's own.
+f="$R/opt/steamvr/resources/webinterface/dashboard/systemui.js"
+[ "$(grep -o 'kFadeDelayMs=1e3' "$f" | wc -l)" -eq 1 ] || { echo "systemui.js: the IPD panel's delay was not found once" >&2; exit 1; }
+sed -i 's/kFadeDelayMs=1e3/kFadeDelayMs=2500/' "$f"
 # steamos's user manager also runs without the session (SSH work, a session restart).
 mkdir -p "$R/var/lib/systemd/linger" && touch "$R/var/lib/systemd/linger/steamos"
 log "q3sgpu and the tracking stack installed"
