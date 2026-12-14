@@ -68,12 +68,12 @@ rm -f "$R/etc/fw_env.config" "$R/usr/lib/modprobe.d/ath12k.conf" "$R/usr/local/s
 # The power button stays with logind (power off) until Steam's suspend works on the Quest (milestone 2); the Frame
 # hands it to steamos-powerbuttond, which already finds the Quest's key.
 rm -f "$R/etc/systemd/logind.conf.d/10-logind-no-powerbutton.conf"
-# The Frame's partitions and offload layout (steamos-customizations-deckard): its fstab lines, its /home on the home
-# partition with the /var bind mounts, its /etc overlay and its EFI partitions. On the Quest /home is the init's.
+# The Frame's partitions (steamos-customizations-deckard): its fstab lines, its /home on the home partition and its
+# EFI partitions. On the Quest the init mounts /home, /var and the /etc overlay (initramfs/init, setup_var_etc), as
+# the Frame's initrd mounts /var and /etc; etc.mount would mount the overlay a second time. SteamOS's offload mounts
+# into /home/.steamos/offload (/root, /srv, /var/log, /var/tmp, /var/cache/pacman, /var/lib/flatpak, ...) stay.
 sed -i -E '/^[^#].*[[:space:]](\/persist|\/efi|\/esp|\/home)[[:space:]]/d' "$R/etc/fstab"
-for u in home.mount efi.mount esp.mount etc.mount var-cache-pacman.mount var-lib-containers.mount \
-         var-lib-docker.mount var-lib-flatpak.mount var-lib-machines.mount \
-         'var-lib-steamos\x2dlog\x2dsubmitter.mount' var-lib-systemd-coredump.mount var-log.mount var-tmp.mount; do
+for u in home.mount efi.mount esp.mount etc.mount; do
   remove_unit "$u"
 done
 # The Frame's USB device personality: its adbd (android-platform-tools keeps adb and fastboot) and what its gadget
@@ -241,11 +241,6 @@ ln -sf /etc/systemd/system/q3s-reboot-to-steamos.service "$R/etc/systemd/system/
 # login advertisement cannot register. Privacy = device stays, with the host's own random addresses.
 sed -i 's/^KernelExperimental = 15c0a148-c273-11ea-b3de-0242ac130004$/#&/' "$R/etc/bluetooth/main.conf"
 grep -q '^#KernelExperimental = 15c0a148' "$R/etc/bluetooth/main.conf" || { echo "customize: BlueZ LL privacy line not found" >&2; exit 1; }
-# BlueZ's pairings in the home (systemd/var-lib-bluetooth.mount), as SteamOS offloads /root and /srv.
-install -m 644 "$SRC/systemd/var-lib-bluetooth.mount" "$R/etc/systemd/system/"
-printf 'd /home/.steamos/offload/var/lib/bluetooth 0755 root root -\n' > "$R/etc/tmpfiles.d/q3s-offload.conf"
-mkdir -p "$R/etc/systemd/system/bluetooth.service.wants"
-ln -sf /etc/systemd/system/var-lib-bluetooth.mount "$R/etc/systemd/system/bluetooth.service.wants/var-lib-bluetooth.mount"
 # Real-time priority for the display kernel threads, in place of the Frame's set_kernel_thread_priorities.sh (which
 # knows only the Frame's thread names): SDE's crtc_event and crtc_commit threads run the Quest's commits, and a commit
 # that waits behind ordinary threads misses its vblank.
