@@ -119,7 +119,8 @@ Photons Compute(const Panel &p)
 
 // Meta's tracking origin is where tracking started. Until the floor comes from Meta's map (later task), driver
 // space is raised by this height, so that a headset started on the head is at about standing height.
-constexpr double kOriginHeight = 1.6;
+constexpr double kOriginHeight = 1.6;   // until the tracker's floor arrives (task 45)
+constexpr double kFloorStep = 0.02;      // floor changes below this are left out
 constexpr double kStaleSeconds = 0.25;   // no new state for this long: tracking is reported out of range
 
 void Log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -266,7 +267,7 @@ public:
 		p.result = TrackingResult_Uninitialized;
 		p.deviceIsConnected = true;
 		p.qWorldFromDriverRotation.w = 1.0;
-		p.vecWorldFromDriverTranslation[1] = kOriginHeight;
+		p.vecWorldFromDriverTranslation[1] = origin_height_.load(std::memory_order_relaxed);
 		p.qDriverFromHeadRotation.w = 1.0;
 		p.qRotation.w = 1.0;
 		return p;
@@ -548,16 +549,41 @@ private:
 		}
 	}
 
-	// One presence message from the bridge; false when what is waiting is not one (the bridge is gone).
+	// The tracker's floor from the bridge: SteamVR's world origin goes onto the floor, so heights are above the floor
+	// as on the Frame. An estimate that goes away (the headset taken off) keeps the last floor, and changes below
+	// kFloorStep are left out so the world does not creep while the estimate settles.
+	void SetFloor(bool valid, float floor)
+	{
+		if (!valid)
+			return;
+		const double h = -(double)floor, cur = origin_height_.load();
+		if (have_floor_ && std::fabs(h - cur) < kFloorStep)
+			return;
+		origin_height_.store(h);
+		Log("q3s: floor from the tracker: the tracking origin is %.3f m above it (was %.3f m%s)\n", h, cur,
+		    have_floor_ ? "" : ", the default");
+		have_floor_ = true;
+	}
+
+	// One presence or floor message from the bridge; false when what is waiting is neither (the bridge is gone).
 	bool ReadPresence(int sock, short revents)
 	{
 		if (!(revents & POLLIN))
 			return false;
-		q3s_presence_msg pm;
-		if (recv(sock, &pm, sizeof(pm), MSG_DONTWAIT) != (ssize_t)sizeof(pm) || pm.magic != Q3S_PRESENCE_MAGIC || pm.worn > 1)
-			return false;
-		SetWorn(pm.worn == 1);
-		return true;
+		union {
+			q3s_presence_msg pm;
+			q3s_floor_msg fm;
+		} u;
+		const ssize_t n = recv(sock, &u, sizeof(u), MSG_DONTWAIT);
+		if (n == (ssize_t)sizeof(u.pm) && u.pm.magic == Q3S_PRESENCE_MAGIC && u.pm.worn <= 1) {
+			SetWorn(u.pm.worn == 1);
+			return true;
+		}
+		if (n == (ssize_t)sizeof(u.fm) && u.fm.magic == Q3S_FLOOR_MAGIC) {
+			SetFloor(u.fm.valid == 1, u.fm.floor);
+			return true;
+		}
+		return false;
 	}
 
 	// Connect to the bridge and receive the region; returns the socket, or -1. Fills map, data and msg.
@@ -629,7 +655,7 @@ private:
 		p.deviceIsConnected = true;
 		p.result = fresh ? TrackingResult_Running_OK : TrackingResult_Running_OutOfRange;
 		p.qWorldFromDriverRotation.w = 1.0;
-		p.vecWorldFromDriverTranslation[1] = kOriginHeight;
+		p.vecWorldFromDriverTranslation[1] = origin_height_.load(std::memory_order_relaxed);
 		p.qDriverFromHeadRotation.w = 1.0;
 		p.qRotation.w = q[3];
 		p.qRotation.x = q[0];
@@ -708,7 +734,7 @@ private:
 				pushed = skipped = 0;
 				age_sum = 0;
 			}
-			// After the region, the bridge writes only presence messages: anything else, or a hang-up, means it
+			// After the region, the bridge writes only presence and floor messages: anything else, or a hang-up, means it
 			// is gone.
 			pollfd pf = { sock, POLLIN, 0 };
 			if (poll(&pf, 1, 0) == 1 && ReadPresence(sock, pf.revents))
@@ -818,6 +844,8 @@ private:
 	uint32_t id_ = k_unTrackedDeviceIndexInvalid;
 	VRInputComponentHandle_t proximity_ = k_ulInvalidInputComponentHandle;
 	bool worn_ = true;   // /proximity as last reported
+	std::atomic<double> origin_height_{kOriginHeight};   // the tracking origin's height above the floor
+	bool have_floor_ = false;                             // origin_height_ comes from the tracker
 	int power_sock_ = -1, power_sent_ = -1;   // q3s-power link and the state last sent (tracking thread only)
 	time_t power_check_at_ = 0;
 	bool power_failed_logged_ = false;
