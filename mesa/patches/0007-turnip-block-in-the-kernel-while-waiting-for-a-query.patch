@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ciprian-Florin Ifrim
+ <94687473+CiprianFlorin-Ifrim@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 01:05:06 +0000
+Subject: [PATCH] turnip: block in the kernel while waiting for a query
+
+A real-time thread that busy polls longer than its RLIMIT_RTTIME is killed with SIGXCPU. SteamVR's compositor (render thread SCHED_RR, RLIMIT_RTTIME 100 ms) died this way in vkGetQueryPoolResults with VK_QUERY_RESULT_WAIT_BIT right after leaving standby, while the GPU first had to leave its power collapse.
+
+After a 50 us spin, wait_for_available now blocks in the kernel until each queue has reached its last submission, then looks again; only when no queue has submitted anything new and the bit is still clear (the query is not submitted yet) does it sleep, from 20 us up to 1 ms. This is the scheduler friendly wait that the MSM_IOVA_WAIT TODO asked for, built on tu_queue_wait_fence, which every kernel backend has.
+---
+ src/freedreno/vulkan/tu_query_pool.cc | 57 ++++++++++++++++++++++++---
+ 1 file changed, 51 insertions(+), 6 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_query_pool.cc b/src/freedreno/vulkan/tu_query_pool.cc
+index 86cdced..61872e3 100644
+--- a/src/freedreno/vulkan/tu_query_pool.cc
++++ b/src/freedreno/vulkan/tu_query_pool.cc
+@@ -613,20 +613,65 @@ emit_counter_barrier(struct tu_cs *cs)
+    }
+ }
+ 
+-/* Wait on the the availability status of a query up until a timeout. */
++/* Wait on the the availability status of a query up until a timeout.
++ *
++ * Busy polling the available bit for the whole wait burns a CPU core, and a
++ * real-time thread that busy polls for longer than its RLIMIT_RTTIME is
++ * killed with SIGXCPU (SteamVR's compositor: render thread at SCHED_RR with
++ * 100 ms, while the GPU first leaves its power collapse after an idle period).
++ *
++ * The available bit is written by work that the application has submitted to
++ * one of the device's queues. So after a short spin, which covers the usual
++ * case, block in the kernel until each queue has reached its last submission
++ * (the scheduler friendly wait that the MSM_IOVA_WAIT TODO asked for), and
++ * look again. If no queue has submitted anything new since the last look and
++ * the bit is still clear, the query has not been submitted yet: wait for that
++ * with short sleeps that grow up to 1 ms.
++ */
+ static VkResult
+ wait_for_available(struct tu_device *device, struct tu_query_pool *pool,
+                    uint32_t query)
+ {
+-   /* TODO: Use the MSM_IOVA_WAIT ioctl to wait on the available bit in a
+-    * scheduler friendly way instead of busy polling once the patch has landed
+-    * upstream. */
+    struct query_slot *slot = slot_address(pool, query);
+-   uint64_t abs_timeout = os_time_get_absolute_timeout(
++   const uint64_t start = os_time_get_nano();
++   const uint64_t abs_timeout = os_time_get_absolute_timeout(
+          WAIT_TIMEOUT * NSEC_PER_SEC);
+-   while(os_time_get_nano() < abs_timeout) {
++   int last_fence[TU_MAX_QUEUE_FAMILIES][8];
++   memset(last_fence, 0xff, sizeof(last_fence));
++   int64_t sleep_us = 20;
++
++   while (true) {
+       if (query_is_available(slot))
+          return VK_SUCCESS;
++      uint64_t now = os_time_get_nano();
++      if (now >= abs_timeout)
++         break;
++      if (now - start < 50 * 1000)
++         continue;
++
++      bool waited = false;
++      for (unsigned i = 0; i < TU_MAX_QUEUE_FAMILIES; i++) {
++         for (int q = 0; q < device->queue_count[i] && q < 8; q++) {
++            struct tu_queue *queue = &device->queues[i][q];
++            const int fence = p_atomic_read(&queue->fence);
++            if (fence < 0 || fence == last_fence[i][q])
++               continue;
++            last_fence[i][q] = fence;
++            now = os_time_get_nano();
++            if (now >= abs_timeout)
++               break;
++            /* A failed wait only means this queue has not finished yet when
++             * the time is up; the loop's own timeout decides. */
++            tu_queue_wait_fence(queue, fence, abs_timeout - now);
++            waited = true;
++         }
++      }
++
++      if (!waited) {
++         os_time_sleep(sleep_us);
++         if (sleep_us < 1000)
++            sleep_us *= 2;
++      }
+    }
+    return vk_error(device, VK_TIMEOUT);
+ }
+-- 
+2.50.1 (Apple Git-155)
+
