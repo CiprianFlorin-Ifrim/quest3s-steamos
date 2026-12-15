@@ -7,7 +7,9 @@
 // reference hand (resources/skeletons/vr_glove_<side>_skeleton.glb, read at run time), retargeted from Meta's hand
 // (33.3, option 3): each Meta bone's rotation relative to the wrist, against Meta's rest skeleton (the base's
 // defaultfbx_restSkeletons.msgpack, from the bridge on 'S'), is turned into SteamVR's frame and put onto the matching
-// bone of SteamVR's bind pose; SteamVR's bone lengths are kept. driver_q3s.handSkeleton "open" keeps the open pose.
+// bone of SteamVR's bind pose; SteamVR's bone lengths are kept. driver_q3s.handSkeleton selects the method: "retarget"
+// (the default), "angles" (option 1: each of Meta's joint angles turns its axis, from the rest skeleton's "joints",
+// after SteamVR's bind rotation of the matching bone) or "open" (the open pose).
 //
 // Frames: Meta's hand bones lie along x, flex about z and spread about y; its rest skeleton (in the base's
 // /system/etc/handtracking) has the left hand's fingers along +x with the index side at -z and the thumb at +y, and
@@ -308,9 +310,11 @@ struct MsgReader {
 
 constexpr int kMetaBones = 19;
 // Meta's rest hand: per bone the rotation relative to its parent (x, y, z, w); the left hand is entry 0, the right 1.
+constexpr int kJoints = 22;
 struct MetaRest {
 	float r[kMetaBones][4];
-	bool ok = false;
+	float axis[kJoints][3];   // the joint angles' axes, in the bone frames
+	bool ok = false, have_axes = false;
 };
 
 inline bool ParseRestSkeletons(const uint8_t *d, size_t n, MetaRest out[2])
@@ -324,6 +328,18 @@ inline bool ParseRestSkeletons(const uint8_t *d, size_t n, MetaRest out[2])
 			char key[16];
 			if (!m.Key(key, sizeof(key)))
 				return false;
+			if (!strcmp(key, "joints")) {
+				if (m.Array() != kJoints)
+					return false;
+				for (int j = 0; j < kJoints && m.ok; j++) {
+					if (m.Array() != 3)
+						return false;
+					for (int c = 0; c < 3; c++)
+						out[k].axis[j][c] = (float)m.Num();
+				}
+				out[k].have_axes = m.ok;
+				continue;
+			}
 			if (strcmp(key, "bones")) {
 				m.Skip();
 				continue;
@@ -360,6 +376,10 @@ constexpr int kOvrParent[26] = { -1, 0, 1, 2, 3, 4, 1, 6, 7, 8, 9, 1, 11, 12, 13
 // Meta's thumb metacarpal, and the index, middle and ring metacarpals have no Meta counterpart.
 constexpr int kDrive[26] = { -1, -1, 3, 4, 5, -1, -1, 6, 7, 8, -1, -1, 9, 10, 11, -1, -1, 12, 13, 14, -1, 15, 16, 17, 18, -1 };
 constexpr int kAuxOf[5] = { 4, 9, 14, 19, 24 };   // OpenVR's aux bones 26-30: the distal joints in root space
+// Option 1: the OpenVR bone each of Meta's 22 joint angles turns (-1: not used; 0 and 1 are the wrist, which the
+// wrist pose already carries). Thumb 2-5 to thumb 0, 0, 1, 2; per finger spread and first flexion to the proximal
+// joint, then the middle and distal joints.
+constexpr int kJointOvrBone[kJoints] = { -1, -1, 2, 2, 3, 4, 7, 7, 8, 9, 12, 12, 13, 14, 17, 17, 18, 19, 22, 22, 23, 24 };
 
 inline void QInv(const float q[4], float o[4])
 {
@@ -408,7 +428,8 @@ public:
 		char mode[32] = {};
 		EVRSettingsError serr = VRSettingsError_None;
 		VRSettings()->GetString("driver_q3s", "handSkeleton", mode, sizeof(mode), &serr);
-		open_only_ = serr == VRSettingsError_None && !strcmp(mode, "open");
+		mode_ = serr != VRSettingsError_None ? kRetarget : !strcmp(mode, "open") ? kOpen : !strcmp(mode, "angles") ? kAngles : kRetarget;
+		Log("q3s: %s hand skeleton mode %s\n", left_ ? "left" : "right", mode_ == kOpen ? "open" : mode_ == kAngles ? "angles" : "retarget");
 		if (have_reference_)
 			VRDriverInput()->CreateSkeletonComponent(c, left_ ? "/input/skeleton/left" : "/input/skeleton/right",
 			                                         left_ ? "/skeleton/hand/left" : "/skeleton/hand/right", "/pose/raw",
@@ -435,6 +456,10 @@ public:
 	// Meta's rest skeleton of this hand: its bone rotations relative to the wrist, the reference of the retarget.
 	void SetMetaRest(const MetaRest &m)
 	{
+		if (m.have_axes) {
+			memcpy(joint_axis_, m.axis, sizeof(joint_axis_));
+			have_axes_ = true;
+		}
 		for (int b = 0; b < kMetaBones; b++) {
 			const int p = kMetaParent[b];
 			if (p < 0)
@@ -506,8 +531,10 @@ private:
 			bones[i].position = { x.p[0], x.p[1], x.p[2], 1.0f };
 			bones[i].orientation = { x.q[3], x.q[0], x.q[1], x.q[2] };
 		}
-		if (have_meta_rest_ && !open_only_)
+		if (have_meta_rest_ && mode_ == kRetarget)
 			Retarget(h, bones);
+		else if (have_axes_ && mode_ == kAngles)
+			Angles(h, bones);
 		VRDriverInput()->UpdateSkeletonComponent(skeleton_, VRSkeletalMotionRange_WithoutController, bones, kBones);
 		VRDriverInput()->UpdateSkeletonComponent(skeleton_, VRSkeletalMotionRange_WithController, bones, kBones);
 	}
@@ -564,6 +591,49 @@ private:
 		}
 	}
 
+	// Option 1: SteamVR's bind rotation of each bone, then each joint angle about its axis (Meta's rest pose is angle 0);
+	// the aux bones from the resulting chain.
+	void Angles(const uint8_t *h, VRBoneTransform_t bones[kBones])
+	{
+		float ang[kJoints], local[26][4];
+		memcpy(ang, h + Q3S_HAND_JOINT_ANGLES, sizeof(ang));
+		for (int b = 0; b < 26; b++)
+			memcpy(local[b], reference_[b].q, sizeof(local[b]));
+		for (int j = 0; j < kJoints; j++) {
+			const int b = kJointOvrBone[j];
+			if (b < 0 || !std::isfinite(ang[j]) || ang[j] == 0)
+				continue;
+			const float *a = joint_axis_[j];
+			const float n = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+			if (n < 1e-6f)
+				continue;
+			const float s = std::sin(ang[j] / 2) / n, turn[4] = { a[0] * s, a[1] * s, a[2] * s, std::cos(ang[j] / 2) };
+			float o[4];
+			QMul(local[b], turn, o);
+			memcpy(local[b], o, sizeof(o));
+		}
+		float world[26][4], pos[26][3];
+		for (int b = 0; b < 26; b++) {
+			const int p = kOvrParent[b];
+			if (p < 0) {
+				memcpy(world[b], local[b], sizeof(world[b]));
+				memcpy(pos[b], reference_[b].p, sizeof(pos[b]));
+			} else {
+				float off[3];
+				QMul(world[p], local[b], world[b]);
+				QRot(world[p], reference_[b].p, off);
+				for (int c = 0; c < 3; c++)
+					pos[b][c] = pos[p][c] + off[c];
+			}
+			bones[b].orientation = { local[b][3], local[b][0], local[b][1], local[b][2] };
+		}
+		for (int a = 0; a < 5; a++) {
+			const int j = kAuxOf[a];
+			bones[26 + a].position = { pos[j][0], pos[j][1], pos[j][2], 1.0f };
+			bones[26 + a].orientation = { world[j][3], world[j][0], world[j][1], world[j][2] };
+		}
+	}
+
 	const bool left_;
 	uint32_t id_ = k_unTrackedDeviceIndexInvalid;
 	std::mutex mu_;
@@ -573,8 +643,9 @@ private:
 	VRInputComponentHandle_t grip_value_ = k_ulInvalidInputComponentHandle, grip_click_ = k_ulInvalidInputComponentHandle;
 	VRInputComponentHandle_t skeleton_ = k_ulInvalidInputComponentHandle;
 	Xf reference_[kBones];
-	float bind_world_[26][4] = {}, meta_rest_world_[kMetaBones][4] = {};
-	bool have_reference_ = false, have_meta_rest_ = false, open_only_ = false, tracked_ = false, pinched_ = false;
+	float bind_world_[26][4] = {}, meta_rest_world_[kMetaBones][4] = {}, joint_axis_[kJoints][3] = {};
+	enum Mode { kRetarget, kAngles, kOpen } mode_ = kRetarget;
+	bool have_reference_ = false, have_meta_rest_ = false, have_axes_ = false, tracked_ = false, pinched_ = false;
 	uint32_t status_ = 0;
 };
 
