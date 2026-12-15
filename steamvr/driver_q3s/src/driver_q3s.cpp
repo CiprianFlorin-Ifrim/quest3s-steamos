@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstddef>
@@ -288,6 +289,38 @@ public:
 	// The Touch Plus devices (task 17.2): the tracking thread asks the bridge for the controller region ('C').
 	void SetControllers(controllers::Controllers *c) { controllers_ = c; }
 	double OriginHeight() const { return origin_height_.load(std::memory_order_relaxed); }
+
+	// The headset's battery for SteamVR and Steam (task 50.3), as the Frame's driver sets it: from the charger state
+	// files that q3s-charger writes in Valve's format (/run/vpower: battery_percent "%0.01f", battery_status), every 5 s
+	// on vrserver's frame. Without these properties Steam shows no battery for the headset.
+	void UpdateBattery()
+	{
+		if (id_ == k_unTrackedDeviceIndexInvalid)
+			return;
+		const auto now = std::chrono::steady_clock::now();
+		if (now < battery_at_)
+			return;
+		battery_at_ = now + std::chrono::seconds(5);
+		char pct[16] = {}, st[24] = {};
+		FILE *f = fopen("/run/vpower/battery_percent", "r");
+		if (!f)
+			return;
+		const bool got = fgets(pct, sizeof(pct), f) != nullptr;
+		fclose(f);
+		if (!got)
+			return;
+		if ((f = fopen("/run/vpower/battery_status", "r"))) {
+			if (!fgets(st, sizeof(st), f))
+				st[0] = 0;
+			fclose(f);
+		}
+		const float level = (float)atof(pct) / 100.0f;
+		const bool charging = strncmp(st, "Charging", 8) == 0;
+		PropertyContainerHandle_t c = VRProperties()->TrackedDeviceToPropertyContainer(id_);
+		VRProperties()->SetBoolProperty(c, Prop_DeviceProvidesBatteryStatus_Bool, true);
+		VRProperties()->SetFloatProperty(c, Prop_DeviceBatteryPercentage_Float, level < 0 ? 0 : level > 1 ? 1 : level);
+		VRProperties()->SetBoolProperty(c, Prop_DeviceIsCharging_Bool, charging);
+	}
 
 	// SteamVR's chaperone universe as the Frame's driver_cv sets it while it has no relocalized room map (always the
 	// case here: Meta's maps are not kept across boots): its fixed dummy universe, so the recenter and SteamVR's room
@@ -977,6 +1010,7 @@ private:
 	std::atomic<double> origin_height_{kOriginHeight};   // the tracking origin's height above the floor
 	hands::Hands *hands_ = nullptr;
 	controllers::Controllers *controllers_ = nullptr;
+	std::chrono::steady_clock::time_point battery_at_{};   // next battery read (vrserver's frame thread only)
 	bool universe_set_ = false;   // UpdateUniverse ran (vrserver's frame thread only)
 	bool have_floor_ = false;                             // origin_height_ comes from the tracker
 	int power_sock_ = -1, power_sent_ = -1;   // q3s-power link and the state last sent (tracking thread only)
@@ -1015,6 +1049,7 @@ public:
 		hmd_.UpdatePose();
 		hmd_.UpdateTiming();
 		hmd_.UpdateUniverse();
+		hmd_.UpdateBattery();
 		hands_.Frame(hmd_.OriginHeight());
 		controllers_.Frame(hmd_.OriginHeight());
 		VREvent_t event;
