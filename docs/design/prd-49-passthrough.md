@@ -23,7 +23,7 @@ SteamVR's room view (the outside world on the panel, from the dashboard's toggle
 
 ## Open points
 
-- The camera stream service's client interface (the CameraStream clients' API in the sensors HAL and libcamerahal) and the colour stream's format and rate.
+- The camera stream service's client interface. Found (2026-12-15, `system_ext/lib64/vendor.oculus.hardware.sensors@1.0.so`, HIDL): `ICameraProvider` (`getChannels`, `setChannels`, `applyMuxMode`, ...) and `ICameraStream` with `prepareStream(ISensorClient, MQDescriptor<...>, ...)`, `streamControl(ISensorClient, StreamCommand)`, `getConfiguration`, `getMetadata`, `setResolution`, `setExposureGain`, `setCameraSyncMode`, `setPhaseOffset`, `setConfigUpdateHandling`, `start/stopOverridingExposureSettings`; also `ICameraProviderClient`, `ICameraStreamController`, `ICameraStreamControlTarget`. Frames come through a HIDL fast message queue (MQDescriptor), so our raw HIDL helper (`androidbase/q3s-hidl.h`) needs FMQ descriptors (grantors and the native handle) for this. Left: the colour stream's name, format and rate, and the message layout in the queue.
 - The colour cameras' calibration on persist (`calibration/online/*`, extrinsics to the head).
 - The status LED rule (prd-50) applies while cameras run anyway.
 
