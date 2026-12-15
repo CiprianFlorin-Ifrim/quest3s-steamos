@@ -944,6 +944,9 @@ static void prefs_load(void)
 		struct pref *u = pref_find("electric_grid_line_frequency");
 		if (u) { free(u->key); free(u->s); memset(u, 0, sizeof(*u)); prefs_save(); }
 	}
+	// Horizon's value for a key that trackingservice reads at start before anyone sets it: travel mode off (on
+	// Horizon it is a user switch for moving vehicles).
+	if (!pref_find("travel_mode")) pref_store("travel_mode", PT_BOOLEAN, 0, 0, NULL);
 	pthread_mutex_unlock(&pref_lock);
 	printf("q3s-standins: preferences: %d kept from earlier boots, user mains frequency %s\n", n, hz[0] ? hz : "not set");
 	fflush(stdout);

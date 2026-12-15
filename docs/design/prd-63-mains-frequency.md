@@ -43,3 +43,5 @@ So from the second boot on, `worldTracking` starts with the measured period and 
 2. No "unexpected timestamps" collator errors over 10 minutes of tracking (today about one a second).
 3. trackingservice's preference reads (`travel_mode`) no longer fail.
 4. Head tracking unchanged (the bridge's pose rate and the compositor's frame timing as before).
+
+Results (2026-12-15, image 59, lights on, 17.8 minutes): 2 passes: worldTracking's collator moves from 16.666 ms to 20 ms two seconds after the flicker sensor reports 50 Hz, and only 16 single-frame gaps were logged instead of about one error a second. 4 passes (788 to 794 head states a second). 1 is not met: trackingfidelityservice reads `electric_grid_line_frequency` and `detected_electric_grid_line_frequency` but writes neither after its measurement, so the next boot again starts at 60 Hz and switches after the flicker sensor; the stand-in would have to keep the measured value itself (open). 3: `travel_mode` was missing; the stand-in now stores Horizon's value (off) when the key is absent.
