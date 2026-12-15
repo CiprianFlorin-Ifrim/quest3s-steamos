@@ -62,6 +62,10 @@
 #define FIDELITY_DESCRIPTOR "oculus.internal.ITrackingFidelityService"
 #define FIDELITY_SET_FEATURE_FIDELITY 1   // setFeatureFidelity(int feature, int fidelity) -> bool, from libossdk's proxy
 #define REGION_HEAD_TRACKER 7
+#define REGION_HAND_TRACKER 6
+#define FEATURE_HANDS 1
+#define FIDELITY_OFF 0
+#define FIDELITY_HIGH 5
 #define ASHMEM_GET_SIZE _IO(0x77, 4)   // the broker's regions are ashmem: fstat gives no size
 #define MAX_PEERS 8
 #define POWERSTATE_FQNAME "vendor.oculus.hardware.sensors_java@1.0::IPowerstate"
@@ -399,8 +403,21 @@ static int send_region(int peer, int fd, const struct q3s_region_msg *m)
 }
 
 static const uint8_t *env_open(int *psize);
+static int set_fidelity(AIBinder *svc, int feature, int level);
 
-static int serve(int fd, const struct q3s_region_msg *m)
+// Hands on while at least one connected driver asked for them ('H'), off otherwise (fid: the fidelity service).
+static void update_hands(AIBinder *fid, int *held, const int *want, int npeers)
+{
+	int any = 0;
+	for (int i = 0; i < npeers; i++) any |= want[i];
+	if (!fid || any == *held) return;
+	if (set_fidelity(fid, FEATURE_HANDS, any ? FIDELITY_HIGH : FIDELITY_OFF) != 0) return;   // tried again next round
+	*held = any;
+	printf("q3s-trackbridge: hands %s\n", any ? "on (a driver asked)" : "off");
+}
+
+// fd/m: the head region; hfd/hm: the hand region (hfd -1 when the tracker gave none); fid: the fidelity service or NULL.
+static int serve(int fd, const struct q3s_region_msg *m, int hfd, const struct q3s_region_msg *hm, AIBinder *fid)
 {
 	int ls = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
 	struct sockaddr_un a = { .sun_family = AF_UNIX };
@@ -421,6 +438,9 @@ static int serve(int fd, const struct q3s_region_msg *m)
 	enum { kFirstPeer = 3 };
 	struct pollfd pf[kFirstPeer + MAX_PEERS];
 	int npeers = 0;
+	int want_hands[MAX_PEERS] = { 0 };
+	int hands_held = 1;   // unknown after an earlier bridge (the setting outlives its caller): turn it off first
+	update_hands(fid, &hands_held, want_hands, 0);
 	for (;;) {
 		pf[0] = (struct pollfd){ ls, POLLIN, 0 };
 		pf[1] = (struct pollfd){ hb, POLLIN, 0 };
@@ -431,6 +451,11 @@ static int serve(int fd, const struct q3s_region_msg *m)
 			char b[16];
 			ssize_t n = (pf[i].revents & POLLIN) ? recv(pf[i].fd, b, sizeof(b), MSG_DONTWAIT) : 0;
 			if (n > 0) {
+				// A driver that uses hands asks for them; it gets the hand region in reply (an older driver, which
+				// never asks, takes any message it does not know for a lost connection).
+				if (memchr(b, Q3S_HAND_REQUEST, (size_t)n) && !want_hands[i - kFirstPeer] && hfd >= 0 &&
+				    send_region(pf[i].fd, hfd, hm) == 0)
+					want_hands[i - kFirstPeer] = 1;
 				// A driver saw the headset move while it counted as not worn (the head pose: picked up). Meta's
 				// activity monitor reports no motion after its idle notice here, so this is the way back to worn.
 				if (memchr(b, '1', (size_t)n)) {
@@ -443,10 +468,13 @@ static int serve(int fd, const struct q3s_region_msg *m)
 			}
 			close(pf[i].fd);
 			pf[i] = pf[kFirstPeer + --npeers];
+			want_hands[i - kFirstPeer] = want_hands[npeers];
+			want_hands[npeers] = 0;
 			printf("q3s-trackbridge: a client left (%d connected)\n", npeers);
 		}
 		ps_npeers = npeers;
 		for (int i = 0; i < npeers; i++) ps_peers[i] = pf[kFirstPeer + i].fd;
+		update_hands(fid, &hands_held, want_hands, npeers);
 		check_floor();
 		if (pf[1].revents & POLLIN) hidl_run(&ps_conn, NULL);
 		if (pf[2].revents & POLLIN) activity_read(act);
@@ -465,6 +493,7 @@ static int serve(int fd, const struct q3s_region_msg *m)
 			close(p);
 			continue;
 		}
+		want_hands[npeers] = 0;
 		pf[kFirstPeer + npeers++] = (struct pollfd){ p, POLLIN, 0 };
 		ps_peers[npeers - 1] = p;
 		ps_npeers = npeers;
@@ -563,10 +592,9 @@ static int probe_env_mode(void)
 }
 
 // --fidelity: one setFeatureFidelity request, held while this process lives.
-static int fidelity_mode(AIBinder_Class *cls, int feature, int level, int seconds)
+// setFeatureFidelity on Meta's fidelity service: 0 when it accepted, else nonzero.
+static int set_fidelity(AIBinder *svc, int feature, int level)
 {
-	AIBinder *svc = sm_wait(FIDELITY_NAME);
-	if (!svc || !AIBinder_associateClass(svc, cls)) { fprintf(stderr, "q3s-trackbridge: no fidelity service\n"); return 1; }
 	AParcel *in = NULL, *out = NULL;
 	if (AIBinder_prepareTransaction(svc, &in) != STATUS_OK) return 1;
 	AParcel_writeInt32(in, feature);
@@ -583,8 +611,16 @@ static int fidelity_mode(AIBinder_Class *cls, int feature, int level, int second
 	printf("q3s-trackbridge: setFeatureFidelity(%d, %d) -> %d\n", feature, level, ok);
 	AStatus_delete(st);
 	AParcel_delete(out);
-	if (seconds > 0) sleep((unsigned)seconds);
 	return ok ? 0 : 2;
+}
+
+static int fidelity_mode(AIBinder_Class *cls, int feature, int level, int seconds)
+{
+	AIBinder *svc = sm_wait(FIDELITY_NAME);
+	if (!svc || !AIBinder_associateClass(svc, cls)) { fprintf(stderr, "q3s-trackbridge: no fidelity service\n"); return 1; }
+	int r = set_fidelity(svc, feature, level);
+	if (seconds > 0) sleep((unsigned)seconds);
+	return r;
 }
 
 int main(int argc, char **argv)
@@ -656,5 +692,24 @@ int main(int argc, char **argv)
 	if (clock < 0) { fprintf(stderr, "q3s-trackbridge: the state times follow neither CLOCK_MONOTONIC nor CLOCK_BOOTTIME\n"); return 1; }
 	struct q3s_region_msg msg = { Q3S_REGION_MAGIC, Q3S_REGION_VERSION, REGION_HEAD_TRACKER, (uint32_t)size, (uint32_t)fields[2],
 		(uint32_t)fields[1], clock, 0 };
-	return serve(fd, &msg);
+
+	// The hand region (task 33), served next to the head's when the tracker gives it with the expected layout.
+	struct q3s_region_msg hmsg = { 0 };
+	int32_t hfields[3] = { 0 };
+	int hfd = get_region(broker, client, REGION_HAND_TRACKER, hfields);
+	int hsize = hfd >= 0 ? ioctl(hfd, ASHMEM_GET_SIZE, 0) : 0;
+	if (hfd >= 0 && hsize <= 0) { struct stat st; hsize = fstat(hfd, &st) == 0 ? (int)st.st_size : 0; }
+	if (hfd >= 0 && (hfields[1] != (int32_t)Q3S_HAND_DATA_SIZE || hfields[2] < 0 || hfields[2] + hfields[1] > hsize)) {
+		fprintf(stderr, "q3s-trackbridge: unexpected hand region (size %d, data %d at %d); no hands\n", hsize, hfields[1], hfields[2]);
+		close(hfd);
+		hfd = -1;
+	}
+	if (hfd >= 0)
+		hmsg = (struct q3s_region_msg){ Q3S_REGION_MAGIC, Q3S_REGION_VERSION, REGION_HAND_TRACKER, (uint32_t)hsize,
+			(uint32_t)hfields[2], (uint32_t)hfields[1], clock, 0 };
+	AIBinder_Class *fid_cls = AIBinder_Class_define(FIDELITY_DESCRIPTOR, on_create, on_destroy, no_tx);
+	AIBinder *fid = hfd >= 0 ? sm_wait(FIDELITY_NAME) : NULL;
+	if (fid && !AIBinder_associateClass(fid, fid_cls)) fid = NULL;
+	if (hfd >= 0 && !fid) fprintf(stderr, "q3s-trackbridge: no fidelity service; hands stay as they are\n");
+	return serve(fd, &msg, hfd, &hmsg, fid);
 }

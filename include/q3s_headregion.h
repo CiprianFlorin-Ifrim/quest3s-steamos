@@ -21,6 +21,19 @@
  * headset is worn (0 before the tracker first fills it), then for example -0.76 m when tracking started at desk height
  * (task 45, prd-45). The bridge counts a floor 10 cm to 3 m below the origin as valid.
  *
+ * Hands: a driver that uses hands writes the byte 'H' to the connection. The bridge answers with a second struct
+ * q3s_region_msg, type 6 (HAND_TRACKER), with the hand region's descriptor (when the tracker gives one), and asks
+ * Meta's fidelity service for hands (FEATURE_HANDS at HIGH, which also switches the tracking cameras to the hands
+ * mode) while at least one connected driver has asked; it turns hands off when the last of them leaves. Nothing is
+ * sent unasked: a driver without hand support takes any message it does not know for a lost connection. Hand region layout (task 33, prd-33), offsets from the data start
+ * (7008 bytes): u32 sequence at 0x18 and u32 index at 0x1c (read as the head's seqlock), then HandTrackingState[2],
+ * 0xd78 each, from 0x20. In a state: the left hand at 0, the right at 0x248, each:
+ *   0x000 u32 status; 0x008 f64 time and 0x010 f64 output time (s); 0x018 f32[4] root rotation (x, y, z, w);
+ *   0x028 f32[3] root position (m); 0x034 f32[22] joint angles; 0x08c f32[19][4] bone rotations (x, y, z, w);
+ *   0x1c0 f32[5] finger confidences; 0x1d4 f32[5] pinch finger occlusion; 0x1e8 f32 pinch confidence;
+ *   0x1f0 u32 tracked version; 0x1f4 f32[21] landmark sigmas.
+ * and at 0xc60 i8[2][21] visibility predictions (value / 100).
+ *
  * Region layout, from Meta's reader libheadtracker.oculus.so (HEAD_TRACKER, 5552 bytes of data at offset 16 of
  * an ashmem region of 5568 bytes on firmware v71); offsets from the data start:
  *   0x0000  u32 sequence, u32 sequence copy        seqlock of the newest state
@@ -81,6 +94,22 @@ struct q3s_floor_msg {
 };
 
 #define Q3S_HEAD_DATA_SIZE 5552u
+#define Q3S_HAND_DATA_SIZE 7008u
+#define Q3S_HAND_SEQ_OFFSET 0x18u      /* u32 sequence, then u32 index */
+#define Q3S_HAND_STATE_OFFSET 0x20u
+#define Q3S_HAND_STATE_SIZE 0xd78u
+#define Q3S_HAND_SIZE 0x248u
+#define Q3S_HAND_STATUS 0x000u
+#define Q3S_HAND_TIME 0x008u
+#define Q3S_HAND_ROOT_ROTATION 0x018u
+#define Q3S_HAND_ROOT_POSITION 0x028u
+#define Q3S_HAND_JOINT_ANGLES 0x034u
+#define Q3S_HAND_BONE_ROTATIONS 0x08cu
+#define Q3S_HAND_BONES 19
+#define Q3S_HAND_FINGER_CONFIDENCES 0x1c0u
+#define Q3S_HAND_PINCH_CONFIDENCE 0x1e8u
+#define Q3S_HAND_VERSION 0x1f0u
+#define Q3S_HAND_REQUEST 'H'           /* written by a driver that wants hands */
 #define Q3S_HEAD_STATE_OFFSET 0x0008u
 #define Q3S_HEAD_STATUS_OFFSET 0x15a0u
 #define Q3S_HTS_SIZE 0xa0u
