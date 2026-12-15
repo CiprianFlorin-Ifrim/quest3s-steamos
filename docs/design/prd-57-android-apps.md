@@ -18,7 +18,7 @@ The Steam Frame runs Android apps from Steam in a container ("Lepton"). The port
 
 ## Plan
 
-1. Kernel: `CGROUP_PIDS` (and the addrtype match if needed), with the CRC gate for Meta's modules.
+1. Containers without the pids controller: `CGROUP_PIDS` adds a cgroup subsystem and so moves fields of `struct css_set` and `struct cgroup` that Meta's prebuilt modules read (prd-24), so it stays off; podman gets `pids_limit = 0` in containers.conf. The addrtype match only if podman's network needs it.
 2. Android guest Mesa for KGSL (Turnip, EGL through Zink or Freedreno's GL as on the Frame), packaged into `/usr/share/guestos/android/vendor`.
 3. With the user signed in to Steam: install a small Android app from Steam, let Steam fetch `lepton-stable`, and follow the container start (podman logs, pidbridge) to the first frame.
 
