@@ -35,6 +35,7 @@
 #include <android/binder_status.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <poll.h>
 #include <stddef.h>
@@ -63,6 +64,7 @@
 #define FIDELITY_SET_FEATURE_FIDELITY 1   // setFeatureFidelity(int feature, int fidelity) -> bool, from libossdk's proxy
 #define REGION_HEAD_TRACKER 7
 #define REGION_HAND_TRACKER 6
+#define HAND_SKELETON_FILE "/system/etc/handtracking/runtime/common/defaultfbx_restSkeletons.msgpack"
 #define FEATURE_HANDS 1
 #define FIDELITY_OFF 0
 #define FIDELITY_HIGH 5
@@ -456,6 +458,19 @@ static int serve(int fd, const struct q3s_region_msg *m, int hfd, const struct q
 				if (memchr(b, Q3S_HAND_REQUEST, (size_t)n) && !want_hands[i - kFirstPeer] && hfd >= 0 &&
 				    send_region(pf[i].fd, hfd, hm) == 0)
 					want_hands[i - kFirstPeer] = 1;
+				// Meta's rest hand skeletons, read only, for the driver's hand skeleton (task 33.3).
+				if (memchr(b, Q3S_SKELETON_REQUEST, (size_t)n)) {
+					int sfd = open(HAND_SKELETON_FILE, O_RDONLY | O_CLOEXEC);
+					struct stat sst;
+					if (sfd >= 0 && fstat(sfd, &sst) == 0 && sst.st_size > 0) {
+						struct q3s_region_msg sm = { Q3S_REGION_MAGIC, Q3S_REGION_VERSION, Q3S_SKELETON_TYPE, (uint32_t)sst.st_size, 0,
+							(uint32_t)sst.st_size, 0, 0 };
+						send_region(pf[i].fd, sfd, &sm);
+					} else {
+						fprintf(stderr, "q3s-trackbridge: no hand skeleton file %s\n", HAND_SKELETON_FILE);
+					}
+					if (sfd >= 0) close(sfd);
+				}
 				// A driver saw the headset move while it counted as not worn (the head pose: picked up). Meta's
 				// activity monitor reports no motion after its idle notice here, so this is the way back to worn.
 				if (memchr(b, '1', (size_t)n)) {

@@ -33,6 +33,10 @@
  *   0x1c0 f32[5] finger confidences; 0x1d4 f32[5] pinch finger occlusion; 0x1e8 f32 pinch confidence;
  *   0x1f0 u32 tracked version; 0x1f4 f32[21] landmark sigmas.
  * and at 0xc60 i8[2][21] visibility predictions (value / 100).
+ * Hand skeleton: a driver that writes 'S' gets one more struct q3s_region_msg, type 0x101, with a read-only descriptor
+ * of Meta's rest hand skeletons (/system/etc/handtracking/runtime/common/defaultfbx_restSkeletons.msgpack in the base,
+ * MessagePack: [left, right], each {"bones": 19 x {"r": x y z w, "t": mm}, "joints", "jalimits"}); map_size and
+ * data_size are its size, data_offset 0. The file stays in the base; nothing of it is copied into this project.
  *
  * Region layout, from Meta's reader libheadtracker.oculus.so (HEAD_TRACKER, 5552 bytes of data at offset 16 of
  * an ashmem region of 5568 bytes on firmware v71); offsets from the data start:
@@ -110,6 +114,8 @@ struct q3s_floor_msg {
 #define Q3S_HAND_PINCH_CONFIDENCE 0x1e8u
 #define Q3S_HAND_VERSION 0x1f0u
 #define Q3S_HAND_REQUEST 'H'           /* written by a driver that wants hands */
+#define Q3S_SKELETON_REQUEST 'S'       /* written by a driver that wants Meta's rest hand skeleton file */
+#define Q3S_SKELETON_TYPE 0x101u       /* the q3s_region_msg type of the answer */
 #define Q3S_HEAD_STATE_OFFSET 0x0008u
 #define Q3S_HEAD_STATUS_OFFSET 0x15a0u
 #define Q3S_HTS_SIZE 0xa0u
