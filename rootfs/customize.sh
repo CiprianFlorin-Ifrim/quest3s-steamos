@@ -277,6 +277,14 @@ gcc -O2 -Wall -Wextra -Werror -o "$R/usr/lib/q3s/q3s-power" "$SRC/tools/power/q3
 install -m 644 "$SRC/systemd/q3s-power.service" "$R/etc/systemd/system/"
 ln -sf /etc/systemd/system/q3s-power.service "$R/etc/systemd/system/multi-user.target.wants/q3s-power.service"
 log "clock levels: q3s-power.service"
+# The Frame's charger state for Steam (task 50, docs/design/prd-50-battery-led.md): q3s-charger writes /run/deckardcharger
+# (linked as /run/vpower) as Valve's deckard_charge_daemon does, so Steam reads the AC and battery state the Frame way
+# instead of falling back to SDL (which counted the headset as on battery while plugged in).
+gcc -O2 -Wall -Wextra -Werror -o "$R/usr/lib/q3s/q3s-charger" "$SRC/tools/power/q3s-charger.c"
+install -m 644 "$SRC/systemd/q3s-charger.service" "$R/etc/systemd/system/"
+mkdir -p "$R/etc/systemd/system/basic.target.wants"
+ln -sf /etc/systemd/system/q3s-charger.service "$R/etc/systemd/system/basic.target.wants/q3s-charger.service"
+log "charger state: q3s-charger.service"
 # Steam's performance settings (docs/design/prd-40-steamos-manager.md): steamos-manager's device file for the headset,
 # and its writes moved to q3s-power's request files, which q3s-power merges with the state levels.
 install -m 644 "$SRC/rootfs/steamos-manager/quest-3s.toml" "$R/usr/share/steamos-manager/devices/quest-3s.toml"

@@ -1,0 +1,22 @@
+# The Steam Frame's charger state files (tools/power/q3s-charger.c, docs/design/prd-50-battery-led.md): written to
+# /run/deckardcharger and linked as /run/vpower, as Valve's deckard-charger.service does, so Steam's client and Valve's
+# LED controller read the charger state the Frame way. The Frame's unit also updates the battery pack's NVM and has a
+# watchdog; neither applies to the Quest.
+[Unit]
+Description=Quest 3S charger state for Steam
+DefaultDependencies=no
+After=local-fs.target
+Before=basic.target
+
+[Service]
+ExecStartPre=/usr/bin/ln -sfn /run/deckardcharger /run/vpower
+ExecStart=/usr/lib/q3s/q3s-charger /run/deckardcharger
+Restart=on-failure
+RestartSec=30s
+WorkingDirectory=/run/deckardcharger
+RuntimeDirectory=deckardcharger
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=basic.target
