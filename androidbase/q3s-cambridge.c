@@ -285,7 +285,8 @@ static void give_back(const uint8_t *fs)
 }
 
 // The FrameSet's entries (0x58 bytes each from +0x10): camera id, buffer index, two u32, exposure, gain, a double,
-// four boot-clock timestamps.
+// four u64 times in ns. Only the second (+0x38) is on the kernel's boot clock (the capture time); the first (+0x30)
+// is on another clock, 23 s behind on the measured boot, and the last two are the delivery times.
 static void frame_message(const uint8_t *fs, struct q3s_cam_frame *m)
 {
 	memset(m, 0, sizeof(*m));
@@ -300,7 +301,7 @@ static void frame_message(const uint8_t *fs, struct q3s_cam_frame *m)
 		m->buffer[slot] = bi;
 		memcpy(&m->exposure_s[slot], en + 0x18, 8);
 		memcpy(&m->gain[slot], en + 0x20, 8);
-		memcpy(&m->timestamp_ns[slot], en + 0x30, 8);
+		memcpy(&m->timestamp_ns[slot], en + 0x38, 8);
 	}
 }
 
