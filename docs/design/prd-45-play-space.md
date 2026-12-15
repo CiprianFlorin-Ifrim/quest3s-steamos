@@ -52,3 +52,9 @@ Open points, to research before the implementation:
 - Head height above the floor plausible with the headset on the desk (desk height) and worn (the user's eye height).
 - After a reboot in the same room: the tracker relocalizes (journal), the same universe is restored, the floor and bounds are where they were.
 - Hold-to-recenter visibly turns the scene to face the user.
+
+## Universe switch from driver_q3s (2026-12-15, task 45.4)
+
+- The "pure virtual" crashes of the first tries came from driver_q3s itself, not vrserver: the minidump of the crashed vrserver (SteamVR's own, /tmp/dumps) shows an abort with a return address right after a direct `bl __cxa_pure_virtual` in driver_q3s's RunFrame. The interface class was declared in the driver's anonymous namespace, so GCC knew that nothing overrides its pure method and compiled the virtual call into a call to `__cxa_pure_virtual`. Declared outside the anonymous namespace, the call is a real virtual call (no `__cxa_pure_virtual` call left in the library).
+- With that fixed, `SwitchToUniverse(424242, false)` returns ("chaperone universe 424242"), from vrserver's frame after head tracking is live. But 2 s later the Steam client crashed (in steamclient.so, a call through a corrupted pointer), crashed again in its X11 teardown 3 s after, and vrserver ended without a shutdown line; the session started vrserver again, which switched again and ran on until the test was reverted. A restart without the switch shows none of this. Not committed.
+- Next: why Steam's client crashes after the universe change (it may read the universe's chaperone data, and there is no chaperone_info.vrchap here: "Failed to read chaperone file"); a first chaperone file for universe 424242 (standing zero at the tracker's floor, a default play area) before the switch is the next test.
