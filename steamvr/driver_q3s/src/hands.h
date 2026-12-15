@@ -506,8 +506,11 @@ public:
 			memcpy(&conf0, h + Q3S_HAND_FINGER_CONFIDENCES, 4);
 		}
 		const float qn = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
-		// Without a hand the tracker keeps the rest pose with time 0 and confidences -1 (status 4).
-		const bool tracked = h && t != 0 && (conf0 >= 0 || pinch >= 0) && qn > 0.5f && qn < 1.5f;
+		// Without a hand the tracker keeps the rest pose with status 4 (every hand-less record). The finger confidence,
+		// the time and the pinch are no test: with a hand in view (status 1, the wrist moving) they read -0.0, about 0 and
+		// sometimes -1, so the earlier check (time != 0, confidence >= 0) also passed for status 4 records with a
+		// confidence of -0.0, and a pinch test would drop real frames.
+		const bool tracked = h && status != 4 && qn > 0.5f && qn < 1.5f;
 		if (tracked != tracked_ || (h && status != status_)) {
 			Log("q3s: %s hand %s (status %u, time %.3f, confidence %.2f, pinch %.2f, root %.3f %.3f %.3f)\n", left_ ? "left" : "right",
 			    tracked ? "tracked" : "not tracked", status, t, conf0, pinch, p[0], p[1], p[2]);
