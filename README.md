@@ -93,8 +93,14 @@ SteamOS boots from memory with `fastboot boot`, with its root file system and ho
 | Clock | Kept across boots from the hardware clock and an offset |
 | Firewall | firewalld with the Frame's zones, on its iptables backend |
 | Restart | A SteamOS restart comes back to SteamOS when the Mac runs `tools/reboot-to-steamos.py` |
-| Audio | In progress: the DSP's audio framework starts; the sound card waits for Meta's sensor lock driver |
-| Controllers, hands, IPD, proximity, sleep | Not yet |
+| Worn and standby | Worn and not worn as Horizon decides them (Meta's activity monitor, the head pose for the pick-up); SteamVR goes to standby when the headset is put down and wakes when it is picked up |
+| Clock levels | Horizon's GPU and CPU levels per state (worn, idle); Steam's performance settings (GPU level, profiles) through steamos-manager, merged with them |
+| Link to the Mac | The root and home reconnect by themselves after a drop of the USB link; suspend is refused while they come over the link, and the serial console runs from memory |
+| Crash files | A core file for every crash, kept 7 days in `/var/lib/q3s/cores` |
+| Audio | In progress: the DSP's audio framework starts; the sound card waits for the sensor lock, which gets its own driver (Meta's needs TrustZone) |
+| IPD | The IPD panel; the lens model per IPD stop is being checked |
+| Controllers | Quest Pro controllers cannot pair with the 3S (its firmware refuses them); the 3S's own Touch Plus controllers are being ported without a controller at hand |
+| Hands, sleep, room memory | Not yet (designs in `docs/design/`) |
 
 ## 6. Running
 
