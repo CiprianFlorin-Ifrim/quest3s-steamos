@@ -55,3 +55,11 @@ vrcompositor resolves only five functions from the library (names found in its b
 1. vrcompositor logs a working CVP motion estimator (no "Failed to initialize CVP Motion Estimator").
 2. With a game held below the panel's rate (frame cap), SteamVR reports motion smoothing active and the frame timing shows synthesized frames.
 3. The user sees smooth motion in that game (needs the user; postponed like tasks 51 and 53).
+
+## R3: Qualcomm's EVA optical flow on the 3S (2026-12-15)
+
+- Library: vendor/lib64/libeva.so (v71, bionic; the DSP parts in vendor/dsp/cdsp/libevadsp_3_0.so). Users on the 3S: Meta's libtrackingengines.so and libmrengine.so. It talks to the EVA (CVP) kernel device, which q3s-androidbase already gives to the base ("cvp*", 0666, system:camera).
+- Optical flow C API (exported): evaCreateSession, evaDeleteSession, evaStartSession, evaStopSession, evaInitOF, evaDeInitOF, evaOFQueryConfigIndices, evaOFGetConfig, evaOFSetFrameConfig, evaOF_Sync, evaOF_Async, evaOF_Fence, evaQueryImageInfo, evaMemAlloc / evaMemAllocDma / evaMemRegister (buffers, also imported dma-bufs), evaSessionFlushAll_Sync. Dense motion estimation is there too (evaInitDmm, evaDmm_Sync/_Async, evaGetDmmFlowConfig: "DME Session" and "DMM 1/8th Session"), and power estimators (evaEstimatePowerOf, evaEstimatePowerDme).
+- Limits and options from its messages: the largest optical flow input is 1920 x 1440; a bidirectional mode (EVA_OF_BIDIRECTIONAL); config keys EVA_OF_ICONFIG_REF_IMAGE_INFO, EVA_OF_ICONFIG_CUR_IMAGE_INFO and EVA_OF_ICONFIG_AM_FILTER_CONFIG are required.
+- Consequence for the design: q3s-xrservice runs inside the Android base (bionic, like q3s-trackbridge) to use libeva, imports the compositor's shared textures as dma-bufs (evaMemRegister) and returns the motion vectors through Valve's server protocol (R1, R2). The compositor's motion estimation inputs are per eye at a reduced size, within the 1920 x 1440 limit.
+- No headers ship with the firmware: the structures (evaImage, evaImageInfo, the config list, the OF output layout) must be read from libeva's code or from Meta's callers in libtrackingengines. Next for R3: a C test in the base (create a session, init OF at 960 x 960, run evaOF_Sync on two frames, time it, and evaEstimatePowerOf for the same size).
