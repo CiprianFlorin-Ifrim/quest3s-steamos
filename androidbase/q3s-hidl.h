@@ -146,7 +146,7 @@ static inline void hidl_embedded_native_handle(struct hidl_parcel *p, const stru
 	hidl_object(p, &fda, sizeof(fda));
 }
 
-static void hidl_local_binder(struct hidl_parcel *p)
+static inline void hidl_local_binder(struct hidl_parcel *p)
 {
 	struct flat_binder_object o = { .hdr.type = BINDER_TYPE_BINDER, .flags = 0x7f | FLAT_BINDER_FLAG_ACCEPTS_FDS,
 		.binder = (uintptr_t)&hidl_cb_node, .cookie = (uintptr_t)&hidl_cb_cookie };
@@ -415,7 +415,7 @@ static uint32_t hidl_get_service(struct hidl_conn *c, const char *fqname, const 
 	return o.hdr.type == BINDER_TYPE_HANDLE ? o.handle : 0;
 }
 
-static int hidl_link_to_death(struct hidl_conn *c, uint32_t handle, uint64_t cookie)
+static inline int hidl_link_to_death(struct hidl_conn *c, uint32_t handle, uint64_t cookie)
 {
 	struct __attribute__((packed)) { uint32_t cmd; uint32_t handle; binder_uintptr_t cookie; } d = { BC_REQUEST_DEATH_NOTIFICATION, handle, cookie };
 	return hidl_write(c, &d, sizeof(d));

@@ -174,7 +174,7 @@ tar -C "$R" --no-same-owner -xf "$Q3SGPU_TAR"
 # The Android base with Meta's tracking and driver_q3s, at the paths tools/deploy-tracking.sh uses.
 mkdir -p "$R/usr/lib/q3s/androidbase/tools" "$R/usr/lib/q3s/steamvr"
 cp "$Q3S_BASE/q3s-lpmap" "$Q3S_BASE/q3s-androidbase" "$R/usr/lib/q3s/androidbase/"
-cp "$Q3S_BASE/q3s-supervisor" "$Q3S_BASE/q3s-standins" "$Q3S_BASE/q3s-vrdevice" "$Q3S_BASE/q3s-trackbridge" "$R/usr/lib/q3s/androidbase/tools/"
+cp "$Q3S_BASE/q3s-supervisor" "$Q3S_BASE/q3s-standins" "$Q3S_BASE/q3s-vrdevice" "$Q3S_BASE/q3s-trackbridge" "$Q3S_BASE/q3s-audiobridge" "$R/usr/lib/q3s/androidbase/tools/"
 cp "$SRC/androidbase/q3s-tracking.conf" "$R/usr/lib/q3s/androidbase/tools/supervisor.conf"
 rm -rf "$R/usr/lib/q3s/steamvr/q3s" && cp -R "$Q3S_DRIVER/q3s" "$R/usr/lib/q3s/steamvr/"
 chown -R 0:0 "$R/usr/lib/q3s" && chmod -R go-w "$R/usr/lib/q3s"
@@ -386,6 +386,11 @@ printf '[Unit]\nConditionPathExists=\nConflicts=shutdown.target\nBefore=shutdown
 # sysctl.d file wins, the managers' default core size becomes unlimited, and cores older than 7 days are removed.
 printf 'kernel.core_pattern=/var/lib/q3s/cores/core.%%e.%%p.%%t\n' > "$R/etc/sysctl.d/99-q3s-cores.conf"
 printf 'd /var/lib/q3s/cores 1777 root root 7d\n' > "$R/etc/tmpfiles.d/q3s-cores.conf"
+# The speakers (task 16.3): the pipe folder shared by PipeWire (steamos) and q3s-audiobridge (Android's system, the same
+# uid), PipeWire's pipe-tunnel sink, and WirePlumber keeping PipeWire off the sound card, which Meta's audio HAL owns.
+printf 'd /run/q3s-audio 0700 steamos steamos -\n' > "$R/etc/tmpfiles.d/q3s-audio.conf"
+install -D -m 644 "$SRC/rootfs/audio/q3s-speakers.conf" "$R/usr/share/pipewire/pipewire.conf.d/q3s-speakers.conf"
+install -D -m 644 "$SRC/rootfs/audio/q3s-alsa-card.conf" "$R/usr/share/wireplumber/wireplumber.conf.d/q3s-alsa-card.conf"
 mkdir -p "$R/etc/systemd/system.conf.d" "$R/etc/systemd/user.conf.d"
 printf '[Manager]\nDefaultLimitCORE=infinity\n' > "$R/etc/systemd/system.conf.d/50-q3s-cores.conf"
 cp "$R/etc/systemd/system.conf.d/50-q3s-cores.conf" "$R/etc/systemd/user.conf.d/50-q3s-cores.conf"

@@ -16,6 +16,7 @@
 //   /data/vendor/q3s  /var/lib/q3s/android/data/vendor/q3s, kept the same way: the preferences that Meta's services
 //                     write to q3s-standins' preferences service (Horizon keeps them in /data too)
 //   /persist /mnt/vendor/persist                 SteamOS's /persist, which is mounted read only
+//   /mnt/q3s-audio    SteamOS's /run/q3s-audio: the audio pipes to SteamOS's PipeWire (q3s-audiobridge)
 //   /vendor/firmware /odm/firmware /system/etc/firmware   filtered: no SyncBoss, controller or update images
 //   /system /vendor /odm etc/vintf/manifest   filtered: HALs the base never runs are not declared
 //   /dev/cpuset       Android's cpuset hierarchy (cgroup v1, cpuset only), and /dev/cgroup_info/cgroup.rc
@@ -277,6 +278,9 @@ static const struct { const char *pattern; mode_t mode; uid_t uid; gid_t gid; } 
 	{ "iio:device*", 0664, 1000, 1000 },
 	{ "uhid", 0660, 3011, 3011 },
 	{ "ion", 0664, 1000, 1000 },
+	{ "aud_pasthru_adsp", 0660, 1000, 1005 }, // audio: the packet router to the ADSP (system:audio, as Meta's ueventd.rc)
+	{ "msm_audio_ion*", 0660, 1000, 1005 },   // audio: DSP shared memory
+	{ "msm_audio_cal", 0660, 1000, 1005 },
 };
 
 static void make_rule_nodes(void)
@@ -296,6 +300,21 @@ static void make_rule_nodes(void)
 		}
 	}
 	closedir(d);
+	// The sound card's ALSA nodes (/dev/snd/*, system:audio 0660, as ueventd.rc), for Meta's audio HAL (task 16.3).
+	d = opendir("/dev/snd");
+	if (d) {
+		mkdir(at("/dev/snd"), 0755);
+		while ((e = readdir(d))) {
+			char rel[300], src[320];
+			struct stat st;
+			snprintf(rel, sizeof(rel), "snd/%s", e->d_name);
+			snprintf(src, sizeof(src), "/dev/%s", rel);
+			if (stat(src, &st) < 0 || !S_ISCHR(st.st_mode)) continue;
+			make_node(rel, 0660, 1000, 1005);
+			n++;
+		}
+		closedir(d);
+	}
 	// DMA-BUF heaps: every heap 0444 system system, as ueventd.rc.
 	d = opendir("/dev/dma_heap");
 	if (d) {
@@ -543,6 +562,16 @@ static void selinux_classes(void)
 // Android's ueventd.rc (/sys/class/leds/*: delay_on, delay_off, breath, brightness, trigger) and the light HAL's
 // init script (max_brightness) give to system. The owner changes only, so SteamOS's "leds" group keeps its
 // access; the other LEDs (the camera torches) are not touched.
+// The sound card's state node, which Qualcomm's AGM (in Meta's audio HAL) waits on before it starts. Meta's init gives
+// it to media:audio; here group media too, because SteamOS's gid 1005 is its "fpga" group, which the steamos user is
+// in. The HAL's user (audioserver) is in the media group, so it gets the same access as on Android (task 16.3).
+static void snd_sysfs(void)
+{
+	const char *p = "/sys/kernel/snd_card/card_state";
+	if (access(p, F_OK) < 0) { printf("%s missing: no sound card yet\n", p); return; }
+	if (chown(p, 1013, 1013) < 0) fprintf(stderr, "q3s-androidbase: %s: %s\n", p, strerror(errno));
+}
+
 static void led_sysfs(void)
 {
 	static const char *leds[] = { "red", "green", "blue", "white:indicator" };
@@ -588,6 +617,7 @@ int main(int argc, char **argv)
 
 	syncboss_sysfs();
 	led_sysfs();
+	snd_sysfs();
 	if (unshare(CLONE_NEWNS) < 0) die("unshare(CLONE_NEWNS)");
 	do_mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
 	mkdir(root, 0755);
@@ -612,6 +642,12 @@ int main(int argc, char **argv)
 	tmpfs(at("/vision"), "mode=0771");
 	tmpfs(at("/linkerconfig"), "mode=0755");
 	tmpfs(at("/mnt"), "mode=0755");
+	// The audio pipes between SteamOS's PipeWire (user steamos, uid 1000) and q3s-audiobridge (Android's system, the
+	// same uid 1000): SteamOS's /run/q3s-audio as the base's /mnt/q3s-audio (task 16.3).
+	mkdir_p("/run/q3s-audio", 0700);
+	if (chown("/run/q3s-audio", 1000, 1000) < 0 || chmod("/run/q3s-audio", 0700) < 0) die("/run/q3s-audio");
+	mkdir_p(at("/mnt/q3s-audio"), 0700);
+	do_mount("/run/q3s-audio", at("/mnt/q3s-audio"), NULL, MS_BIND, NULL);
 	tmpfs(at("/metadata"), "mode=0755");
 	tmpfs(at("/apex"), "mode=0755");
 	do_mount(argv[3], at("/postinstall"), NULL, MS_BIND, NULL);
