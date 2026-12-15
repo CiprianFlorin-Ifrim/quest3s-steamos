@@ -33,3 +33,17 @@ SteamOS on the Quest 3S has no sound: PipeWire offers only its "Dummy Output". T
 - **A3, microphones.** `agmcap` records with a level above the noise floor while the speakers play the tone (a loopback measurement that needs nobody).
 - **A4, PipeWire.** `wpctl status` shows the speaker sink and the microphone source; Steam's sound settings list them; a test sound from Steam plays (user).
 - **A5, no regression.** Tracking, display, Bluetooth and Wi-Fi as before; Android's sound works after a return.
+
+## Decision on the sensor lock (2026-12-15)
+
+The user's rule: port Meta's TrustZone path only if TrustZone also serves other parts of SteamOS and it can be proven never to write; otherwise our own driver, as close as possible to Meta's.
+
+**What TrustZone would serve here.** The TrustZone apps on the 3S (vendor and odm, v71) and their users: `sensorlock64` (the sensor lock, `sensorlock.ko`), `ovrtz64` (Meta's device certificate service, `vendor.oculus.hardware.devicecert@1.0-service.anorak`, for Horizon accounts), `ovrfwupdate64` (Meta's firmware updater, `libovrfwupdate.so`, which must never run here), `widevine`, `hdcp*`, `attestation64`, `eyetz64` and `loadalgota64` (no user found in the system), and Qualcomm's DSP, GPU and video images (loaded by the kernel without the listeners, already working). Head tracking, the cameras and Wi-Fi already run without `qseecomd`. Steam on Linux uses no TrustZone DRM. So TrustZone serves nothing else that SteamOS needs, and by the rule the sensor lock gets our own driver.
+
+**What Meta's driver does** (`sensorlock.ko` strings and the device tree node `/vendor/sensorlock`, compatible `meta,sensorlock`): one interrupt, `sensorlock_power_irq` (GPIO 106, the power key's signal to TrustZone); a regulator `dmic-sensorlock` (child `regulators/dmic`, `vin-supply` L11B) whose enable and disable are requests to the TrustZone app (`reg_dmic_toggle`); a character device whose reads return the lock state, with a wait queue for changes; the app is loaded at probe (`sensorlock64.mbn`, through smcinvoke's app loader). So the lock is TrustZone's guarantee that the microphones' clock supply is off while the power state says so, and Linux can only ask.
+
+**Our driver (`q3s-sensorlock`, a kernel module built against our kernel with the CRC gate):** it binds `meta,sensorlock` in place of Meta's module (blocklisted), provides the same regulator `dmic-sensorlock` from its `vin-supply`, and takes the same interrupt: while the power key's signal says the headset sleeps, the regulator is held off and the codec's enable is refused, as TrustZone does; it offers the same character device semantics (state read, wait for change) so userspace sees the lock as on Horizon. What cannot be the same: the guarantee comes from Linux, not from TrustZone.
+
+**Rejected:** Meta's `qseecomd` (RPMB and the TrustZone storage partition, with writes possible); our own read-only RPMB listener (provably no writes: it would answer only the read frames and refuse key programming and data writes), which the rule rejects because TrustZone serves nothing else.
+
+**Before the driver:** measure on Android, read only, what the app does: the L11B state and GPIO 106 with the microphones in use and after a power key press (debugfs regulator and gpio summaries through adb root), so the replacement matches it.
