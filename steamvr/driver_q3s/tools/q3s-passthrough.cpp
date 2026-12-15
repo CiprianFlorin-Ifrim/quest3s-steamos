@@ -14,7 +14,7 @@
 // Options (environment, for alignment checks): Q3S_PT_CAMERA_GL=1 gives the camera frame in OpenGL axes (y up,
 // z back) instead of Meta's (y down, z forward); Q3S_PT_UNIVERSE=standing|seated|raw (default raw);
 // Q3S_PT_GAMMA=<value> sets the metadata gamma (default 1); Q3S_PT_GAIN=<0..1> fixes the gain field, which sets
-// the strength of the compositor's filter pass (0 turns the pass off; default: from the frame's gain).
+// the strength of the compositor's filter pass (0 turns the pass off; default: from the frame's gain, as XRService).
 #include "camera_passthrough.h"
 #include "openvr.h"
 #include "q3s_camera.h"
@@ -702,8 +702,10 @@ int main()
 			memcpy(m.m90, universe_from_head, sizeof m.m90);
 			Mul34(universe_from_head, head_from_camera[c], m.m30);
 			m.gamma = gamma;
+			// XRService's mapping for a linear gain (Meta's HAL reports linear gain, 1 to 255): 0.5 at gain 1, down
+			// to 0 at gain 4 and above, so the filter pass is weaker as the image gets noisier and off at high gain.
 			m.gain = fixed_gain >= 0 ? std::min(fixed_gain, 1.0f)
-			                          : (float)((std::min(std::max(fr.gain[c], 1.0), 4.0) - 1.0) / 3.0);
+			                          : (float)(0.5 * (1.0 - (std::min(std::max(fr.gain[c], 1.0), 4.0) - 1.0) / 3.0));
 			ovr.pt->SetFrameMetadata(q3s::PT_CameraPassthrough, c, b, &m);
 		}
 		int pr0 = ovr.pt->PublishFrame(q3s::PT_CameraPassthrough, 0, b);
