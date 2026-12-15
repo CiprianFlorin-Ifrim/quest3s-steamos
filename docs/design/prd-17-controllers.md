@@ -39,3 +39,12 @@ The user has only Touch Pro controllers. Meta supports them on the Quest Pro, Qu
 - **The radio checks the type:** the SyncBoss microcontroller's firmware (`odm/firmware/syncboss-app.bin`) runs Meta's controller radio ("Pulsar": whitelist, ECDH pairing) and refuses unknown device types ("Pairing invalid device type", "Adding invalid device type to pairing").
 
 So it is not a camera or sensor limit: the Quest 2, with older hardware, takes them. The limit is in the 3S's firmware: the SyncBoss firmware would have to accept the Touch Pro device type, and the sensors HAL would have to deliver self-tracked controller poses. Changing either means running another headset's Meta firmware on this one, and the SyncBoss firmware lives in the microcontroller's flash, so it means flashing, which the safety rules exclude. Decision (the user's rule for this case): port the 3S's own controller path (Touch Plus, the design above) and close it untested.
+
+## The CONTROLLER region's layout (2026-12-15, from Meta's OS SDK)
+
+Meta's OS SDK (`libossdk.oculus.so`, v71) reads poses (`createControllers`), buttons (`createControllerInput`), haptics and the input hub from one broker region, type 3, 14208 bytes. Offsets from the data start, read from its reader functions (disassembly):
+
+- **Device records, three slots** at 0x950 + 0x114 x slot: u32 sequence, u32 sequence copy, then two 0x80-byte copies (the copy is chosen by the low bit of the sequence copy, Meta's seqlock rule as in the head region). Each copy starts with the device's u64 id; the readers find a controller by searching the three slots for its id, so the slot order is not fixed. Bytes 100 to 127 of a record are one 28-byte block that the input side returns as a unit (not decoded yet).
+- **Pose block per slot** at 0xe48 x slot: u32 sequence at +0xc90, u32 copy at +0xc94, then two 0x78-byte buffers from +0xc98 (same seqlock rule); each buffer holds a `ControllerTrackingStateV6` (0x68 bytes) and a u32 status at +0x68 (0: the state is good). A history ring for time-interpolated reads starts at +0xd88.
+- **ControllerTrackingStateV6** (`libposeprediction.so` interpolation): +0x00 u8 valid, +0x04 u32 flags, +0x08 f32[4] orientation (x, y, z, w), +0x18 f32[3] position, +0x24 angular velocity, +0x30 linear velocity, +0x3c angular acceleration, +0x48 linear acceleration (the order of Meta's pose state, as in ovrPoseStatef), +0x58 i64 time (ns), +0x60 8 bytes.
+- Not decoded yet: the device type and handedness inside the record, the button, axis and touch layout (the input side), the haptics area.
