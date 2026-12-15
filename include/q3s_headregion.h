@@ -13,6 +13,13 @@
  * again), and once at connect when the state is known. The driver sets SteamVR's /proximity from it. Without a presence
  * message (no sensor service, or the bridge is gone) the driver reports the headset as worn.
  *
+ * Floor: the bridge also sends struct q3s_floor_msg (no descriptor) at connect and each time the tracker's floor
+ * estimate becomes valid, becomes invalid or moves by 1 cm or more. The estimate comes from Meta's tracking
+ * environment region (oculus.internal.ITrackingEnvironment, 32 bytes: u32 sequence, u32 sequence copy, then
+ * double-buffered u32 state[2], u32 counter[2], f32 floor[2]; read with q3s_read_latest at offset 0x18, size 4).
+ * The floor is the height of the floor in tracking space (y up, the origin where tracking started): NaN until the
+ * headset is worn, then for example -0.76 m when tracking started at desk height (task 45, prd-45).
+ *
  * Region layout, from Meta's reader libheadtracker.oculus.so (HEAD_TRACKER, 5552 bytes of data at offset 16 of
  * an ashmem region of 5568 bytes on firmware v71); offsets from the data start:
  *   0x0000  u32 sequence, u32 sequence copy        seqlock of the newest state
@@ -59,6 +66,17 @@ struct q3s_presence_msg {
 	uint32_t magic; /* Q3S_PRESENCE_MAGIC */
 	uint32_t worn;  /* 1 when the headset is worn, 0 when it is not */
 	int64_t time;   /* CLOCK_MONOTONIC (ns) when the bridge received the event */
+};
+
+#define Q3S_FLOOR_MAGIC 0x46533351u         /* "Q3SF" */
+#define Q3S_ENV_FLOOR_OFFSET 0x18u
+
+struct q3s_floor_msg {
+	uint32_t magic;  /* Q3S_FLOOR_MAGIC */
+	uint32_t valid;  /* 1 when floor holds the tracker's estimate */
+	float floor;     /* floor height in tracking space (m), negative: below where tracking started */
+	uint32_t reserved;
+	int64_t time;    /* CLOCK_MONOTONIC (ns) when the bridge read it */
 };
 
 #define Q3S_HEAD_DATA_SIZE 5552u

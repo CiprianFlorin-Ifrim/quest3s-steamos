@@ -35,6 +35,7 @@
 #include <android/binder_status.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <math.h>
 #include <poll.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -222,6 +223,36 @@ static void update_presence(const char *why)
 	for (int i = 0; i < ps_npeers; i++) send_presence(ps_peers[i]);
 }
 
+// The tracker's floor estimate (task 45, q3s_headregion.h): Meta's tracking environment region, mapped once by
+// serve(). The drivers get the floor at connect and each time it becomes valid or invalid or moves by 1 cm or more.
+static const uint8_t *env_map;
+static int fl_valid = -1;   // what the drivers were last told; -1 before the first read
+static float fl_floor;
+
+static int send_floor(int peer)
+{
+	struct q3s_floor_msg m = { Q3S_FLOOR_MAGIC, (uint32_t)(fl_valid > 0), fl_valid > 0 ? fl_floor : 0.0f, 0, 0 };
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	m.time = (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+	return send(peer, &m, sizeof(m), MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)sizeof(m) ? 0 : -1;
+}
+
+static void check_floor(void)
+{
+	if (!env_map) return;
+	float f;
+	q3s_read_latest(env_map, Q3S_ENV_FLOOR_OFFSET, sizeof(f), &f);
+	const int valid = isfinite(f) && f > -3.0f && f < 0.5f;   // below where tracking started, within 3 m
+	if (valid == fl_valid && (!valid || fabsf(f - fl_floor) < 0.01f)) return;
+	fl_valid = valid;
+	if (valid) fl_floor = f;
+	if (valid) printf("q3s-trackbridge: floor at %.3f m in tracking space\n", fl_floor);
+	else printf("q3s-trackbridge: no floor estimate (the headset is not worn yet)\n");
+	fflush(stdout);
+	for (int i = 0; i < ps_npeers; i++) send_floor(ps_peers[i]);
+}
+
 // The drivers may also report motion on their connection (one byte '1'), see serve().
 // The activity socket, for q3s-standins' idle notices: one byte per datagram, '0' idle, '1' active. Only root and
 // system (uid 0, 1000) are listened to, so no other process can make the headset look taken off.
@@ -366,6 +397,8 @@ static int send_region(int peer, int fd, const struct q3s_region_msg *m)
 	return sendmsg(peer, &msg, MSG_NOSIGNAL) == (ssize_t)sizeof(*m) ? 0 : -1;
 }
 
+static const uint8_t *env_open(int *psize);
+
 static int serve(int fd, const struct q3s_region_msg *m)
 {
 	int ls = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
@@ -380,6 +413,9 @@ static int serve(int fd, const struct q3s_region_msg *m)
 	fflush(stdout);
 	int hb = powerstate_start();
 	int act = activity_open();
+	int env_size = 0;
+	env_map = env_open(&env_size);
+	printf("q3s-trackbridge: %s\n", env_map ? "reading the tracker's floor estimate" : "no tracking environment region; no floor");
 	// pf[0]: new drivers; pf[1]: hwbinder, pf[2]: idle notices (each ignored when -1); pf[3...]: the drivers.
 	enum { kFirstPeer = 3 };
 	struct pollfd pf[kFirstPeer + MAX_PEERS];
@@ -388,7 +424,7 @@ static int serve(int fd, const struct q3s_region_msg *m)
 		pf[0] = (struct pollfd){ ls, POLLIN, 0 };
 		pf[1] = (struct pollfd){ hb, POLLIN, 0 };
 		pf[2] = (struct pollfd){ act, POLLIN, 0 };
-		if (poll(pf, (nfds_t)(kFirstPeer + npeers), -1) < 0) { if (errno == EINTR) continue; return 1; }
+		if (poll(pf, (nfds_t)(kFirstPeer + npeers), 500) < 0) { if (errno == EINTR) continue; return 1; }
 		for (int i = kFirstPeer + npeers - 1; i >= kFirstPeer; i--) {
 			if (!(pf[i].revents & (POLLHUP | POLLERR | POLLIN))) continue;
 			char b[16];
@@ -410,6 +446,7 @@ static int serve(int fd, const struct q3s_region_msg *m)
 		}
 		ps_npeers = npeers;
 		for (int i = 0; i < npeers; i++) ps_peers[i] = pf[kFirstPeer + i].fd;
+		check_floor();
 		if (pf[1].revents & POLLIN) hidl_run(&ps_conn, NULL);
 		if (pf[2].revents & POLLIN) activity_read(act);
 		if (!(pf[0].revents & POLLIN)) continue;
@@ -431,6 +468,7 @@ static int serve(int fd, const struct q3s_region_msg *m)
 		ps_peers[npeers - 1] = p;
 		ps_npeers = npeers;
 		if (ps_worn >= 0) send_presence(p);
+		if (fl_valid >= 0) send_floor(p);
 		printf("q3s-trackbridge: gave the head region to pid %d, uid %d (%d connected)\n", cr.pid, (int)cr.uid, npeers);
 		fflush(stdout);
 	}
@@ -471,28 +509,43 @@ static int probe_mode(AIBinder *broker, AIBinder *client, int type)
 // "TrackingEnvironment", getSharedMemory = transaction 1, from Meta's proxy in libossdk.oculus.so; 2 and 3 are the
 // orientation-only mode, never called here). Maps it read only and prints its size and the nonzero 16-byte rows, to
 // learn its layout (task 45: the tracker's floor estimate).
-static int probe_env_mode(void)
+static const uint8_t *env_open(int *psize)
 {
 	AIBinder_Class *cls = AIBinder_Class_define("oculus.internal.ITrackingEnvironment", on_create, on_destroy, no_tx);
 	AIBinder *env = sm_wait("TrackingEnvironment");
-	if (!env || !AIBinder_associateClass(env, cls)) { fprintf(stderr, "q3s-trackbridge: no TrackingEnvironment\n"); return 1; }
+	if (!env || !AIBinder_associateClass(env, cls)) { fprintf(stderr, "q3s-trackbridge: no TrackingEnvironment\n"); return NULL; }
 	AParcel *in = NULL, *out = NULL;
-	if (AIBinder_prepareTransaction(env, &in) != STATUS_OK) return 1;
+	if (AIBinder_prepareTransaction(env, &in) != STATUS_OK) return NULL;
 	binder_status_t r = AIBinder_transact(env, 1, &in, &out, 0);
-	if (r != STATUS_OK) { fprintf(stderr, "q3s-trackbridge: transact failed: %d\n", r); return 1; }
+	if (r != STATUS_OK) { fprintf(stderr, "q3s-trackbridge: transact failed: %d\n", r); return NULL; }
 	AStatus *st = NULL;
+	const uint8_t *m = NULL;
+	int fd = -1, size = 0;
 	if (AParcel_readStatusHeader(out, &st) != STATUS_OK || !AStatus_isOk(st)) {
 		fprintf(stderr, "q3s-trackbridge: refused: %s\n", st ? AStatus_getDescription(st) : "?");
-		return 1;
+	} else if (AParcel_readParcelFileDescriptor(out, &fd) != STATUS_OK || fd < 0) {
+		fprintf(stderr, "q3s-trackbridge: no descriptor\n");
+	} else {
+		size = ioctl(fd, ASHMEM_GET_SIZE, 0);
+		if (size <= 0) { struct stat sb; size = fstat(fd, &sb) == 0 ? (int)sb.st_size : 0; }
+		if (size >= (int)(Q3S_ENV_FLOOR_OFFSET + 8)) {
+			m = mmap(NULL, (size_t)size, PROT_READ, MAP_SHARED, fd, 0);
+			if (m == MAP_FAILED) { fprintf(stderr, "q3s-trackbridge: mmap: %s\n", strerror(errno)); m = NULL; }
+		}
+		close(fd);   // the mapping keeps the region
 	}
-	int fd = -1;
-	if (AParcel_readParcelFileDescriptor(out, &fd) != STATUS_OK || fd < 0) { fprintf(stderr, "q3s-trackbridge: no descriptor\n"); return 1; }
-	int size = ioctl(fd, ASHMEM_GET_SIZE, 0);
-	if (size <= 0) { struct stat sb; size = fstat(fd, &sb) == 0 ? (int)sb.st_size : 0; }
+	if (st) AStatus_delete(st);
+	AParcel_delete(out);
+	*psize = size;
+	return m;
+}
+
+static int probe_env_mode(void)
+{
+	int size = 0;
+	const uint8_t *m = env_open(&size);
 	printf("q3s-trackbridge: environment region is %d bytes\n", size);
-	if (size <= 0) return 1;
-	const uint8_t *m = mmap(NULL, (size_t)size, PROT_READ, MAP_SHARED, fd, 0);
-	if (m == MAP_FAILED) { fprintf(stderr, "q3s-trackbridge: mmap: %s\n", strerror(errno)); return 1; }
+	if (!m) return 1;
 	int rows = 0;
 	for (int off = 0; off + 16 <= size && rows < 160; off += 16) {
 		int z = 1;
@@ -505,8 +558,6 @@ static int probe_env_mode(void)
 		for (int i = 0; i < 16; i++) printf(" %02x", m[off + i]);
 		printf("  | %g %g %g %g\n", f[0], f[1], f[2], f[3]);
 	}
-	AStatus_delete(st);
-	AParcel_delete(out);
 	return 0;
 }
 
