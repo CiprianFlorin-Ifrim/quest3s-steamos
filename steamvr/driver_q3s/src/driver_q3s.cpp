@@ -219,6 +219,10 @@ public:
 		// per app and in general, as the Frame offers its rates (driver_cv's display_multiframerate). vrcompositor
 		// lists the modes; the photon time follows the current mode (UpdateTiming).
 		VRProperties()->SetBoolProperty(c, Prop_DisplaySupportsMultipleFramerates_Bool, true);
+		// The room view: q3s-passthrough feeds the colour camera pair through SteamVR's passthrough interface.
+		// vrcompositor copies this property into the system layer state, and SteamVR's dashboard enables its
+		// Room View button (and the room view request) only when it is true.
+		VRProperties()->SetBoolProperty(c, Prop_Hmd_SupportsRoomViewDirect_Bool, true);
 		SetHiddenAreas();
 		Log("q3s: HMD activated as device %u, display %ux%u at %.0f Hz\n", id_, kPanelWidth, kPanelHeight, kRefreshHz);
 		running_ = true;
