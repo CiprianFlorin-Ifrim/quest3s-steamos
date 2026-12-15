@@ -56,3 +56,16 @@ Sampled every 5 s through adb (sysfs: kgsl devfreq, cpufreq policy0 and policy2)
 | Horizon home and the Store (ShellEnvActivity, StoreActivity) | pinned 545 MHz (min = max) | pinned 1920 MHz (min = max) | 1920-2361.6 MHz | 21-37 % |
 
 So while the headset is worn, Horizon pins the GPU and the little cluster at a fixed level per state instead of letting the governors move, and lifts the big cluster's floor. 545 MHz is between the 456 and 690 MHz steps seen idle; the levels follow the app state, not the load (load stayed under 40 %). This is the reference for the design above.
+
+## Implementation (2026-12-15)
+
+The user chose Horizon's pinning. `tools/power/q3s-power.c` (root, `systemd/q3s-power.service`) is the only writer of the clock limits. It holds Horizon's two measured states:
+
+| State | GPU (devfreq) | Little cluster (policy0) | Big cluster (policy2) |
+|---|---|---|---|
+| Idle (not worn, or SteamVR not running) | 285-690 MHz, governor free | pinned 1382.4 MHz | 691.2-2361.6 MHz |
+| Worn while SteamVR runs | pinned 545 MHz (powerhint.cfg VR_MODE_4) | pinned 1920 MHz | 1920-2361.6 MHz |
+
+It starts idle. driver_q3s connects to `/run/q3s-power.sock` (group steamos) and sends `1` or `0` whenever its worn state changes, and checks the link once a second, so a restarted service gets the state again. When the connection closes (SteamVR stops or crashes) the idle levels apply. Each change opens the range, then writes the maximum, then the minimum, so every write keeps min <= max. Thermal protection keeps priority: KGSL clamps the GPU level to its thermal level after min and max (kgsl_pwrctrl.c), and cpufreq lowers a minimum above the thermal maximum (cpufreq_verify_within_limits). Meta's VR sections also cap the thermal cooling devices (`cdev0_upper_limit`); that is not copied, so throttling may go deeper than on Horizon. Meta's file names `cpu2` (the 4-core cluster) for the pinned CPU level, but the measurement on this headset showed policy0 pinned at 1920 MHz and policy2's floor at 1920 MHz; the measurement is followed.
+
+Results on the headset (2026-12-15): SteamVR start pins the worn levels; not worn gives the idle levels, worn again the worn levels; the driver's disconnect gives idle; a service restart is idle until the driver reconnects within a second and sends worn. Frame timing in SteamVR's home, 30 s each: compositor GPU time 7.55 ms a frame and 19 dropped frames with the governor (the GPU at 285 MHz), about 4.5 ms and 1 dropped frame with the worn levels.
