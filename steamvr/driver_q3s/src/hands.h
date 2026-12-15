@@ -4,8 +4,10 @@
 // The bridge gives the hand region on request ('H', q3s_headregion.h); the tracker fills it while hands are on. Each
 // hand becomes a SteamVR controller with the input profile q3s_hand: its pose is Meta's wrist (root) pose, a pinch
 // is /input/trigger, and /input/skeleton/<side> carries a 31-bone OpenVR hand skeleton built on SteamVR's own
-// reference hand (resources/skeletons/vr_glove_<side>_skeleton.glb, read at run time). Until the skeleton follows
-// Meta's joint angles (33.3, the user's choice), it is the reference hand's open pose.
+// reference hand (resources/skeletons/vr_glove_<side>_skeleton.glb, read at run time), retargeted from Meta's hand
+// (33.3, option 3): each Meta bone's rotation relative to the wrist, against Meta's rest skeleton (the base's
+// defaultfbx_restSkeletons.msgpack, from the bridge on 'S'), is turned into SteamVR's frame and put onto the matching
+// bone of SteamVR's bind pose; SteamVR's bone lengths are kept. driver_q3s.handSkeleton "open" keeps the open pose.
 //
 // Frames: Meta's hand bones lie along x, flex about z and spread about y; its rest skeleton (in the base's
 // /system/etc/handtracking) has the left hand's fingers along +x with the index side at -z and the thumb at +y, and
@@ -168,6 +170,205 @@ inline bool LoadReference(bool left, Xf out[kBones])
 	return index >= kBones;
 }
 
+// A small MessagePack reader, enough for Meta's rest skeleton file.
+struct MsgReader {
+	const uint8_t *p, *e;
+	bool ok = true;
+	uint8_t Byte()
+	{
+		if (p >= e) {
+			ok = false;
+			return 0;
+		}
+		return *p++;
+	}
+	uint64_t Be(int n)
+	{
+		uint64_t v = 0;
+		for (int i = 0; i < n; i++)
+			v = v << 8 | Byte();
+		return v;
+	}
+	long Count(uint8_t fix_lo, uint8_t fix_hi, uint8_t w16, uint8_t w32)
+	{
+		const uint8_t b = Byte();
+		if (b >= fix_lo && b <= fix_hi)
+			return b & 0x0f;
+		if (b == w16)
+			return (long)Be(2);
+		if (b == w32)
+			return (long)Be(4);
+		ok = false;
+		return -1;
+	}
+	long Array() { return Count(0x90, 0x9f, 0xdc, 0xdd); }
+	long Map() { return Count(0x80, 0x8f, 0xde, 0xdf); }
+	bool Key(char *out, size_t size)
+	{
+		const uint8_t b = Byte();
+		size_t n = (b >= 0xa0 && b <= 0xbf) ? (b & 0x1f) : b == 0xd9 ? Be(1) : b == 0xda ? Be(2) : b == 0xdb ? Be(4) : (ok = false, 0);
+		if (!ok || n > (size_t)(e - p))
+			return ok = false;
+		const size_t c = n < size - 1 ? n : size - 1;
+		memcpy(out, p, c);
+		out[c] = 0;
+		p += n;
+		return true;
+	}
+	double Num()
+	{
+		const uint8_t b = Byte();
+		if (b <= 0x7f)
+			return b;
+		if (b >= 0xe0)
+			return (int)b - 256;
+		if (b == 0xca) {
+			const uint32_t v = (uint32_t)Be(4);
+			float f;
+			memcpy(&f, &v, 4);
+			return f;
+		}
+		if (b == 0xcb) {
+			const uint64_t v = Be(8);
+			double d;
+			memcpy(&d, &v, 8);
+			return d;
+		}
+		if (b >= 0xcc && b <= 0xcf)
+			return (double)Be(1 << (b - 0xcc));
+		if (b >= 0xd0 && b <= 0xd3) {
+			const int n = 1 << (b - 0xd0);
+			const uint64_t v = Be(n);
+			const int shift = 64 - 8 * n;
+			return (double)((int64_t)(v << shift) >> shift);
+		}
+		ok = false;
+		return 0;
+	}
+	void Skip(int depth = 0)
+	{
+		if (depth > 16) {
+			ok = false;
+			return;
+		}
+		const uint8_t b = Byte();
+		size_t n = 0;
+		if (b <= 0x7f || b >= 0xe0 || b == 0xc0 || b == 0xc2 || b == 0xc3)
+			return;
+		if (b >= 0x80 && b <= 0x8f) {
+			for (int i = 0; i < 2 * (b & 0x0f) && ok; i++)
+				Skip(depth + 1);
+			return;
+		}
+		if (b >= 0x90 && b <= 0x9f) {
+			for (int i = 0; i < (b & 0x0f) && ok; i++)
+				Skip(depth + 1);
+			return;
+		}
+		if (b >= 0xa0 && b <= 0xbf)
+			n = b & 0x1f;
+		else if (b == 0xc4 || b == 0xd9)
+			n = Be(1);
+		else if (b == 0xc5 || b == 0xda)
+			n = Be(2);
+		else if (b == 0xc6 || b == 0xdb)
+			n = Be(4);
+		else if (b == 0xc7)
+			n = Be(1) + 1;
+		else if (b == 0xc8)
+			n = Be(2) + 1;
+		else if (b == 0xc9)
+			n = Be(4) + 1;
+		else if (b == 0xca)
+			n = 4;
+		else if (b == 0xcb)
+			n = 8;
+		else if (b >= 0xcc && b <= 0xcf)
+			n = (size_t)1 << (b - 0xcc);
+		else if (b >= 0xd0 && b <= 0xd3)
+			n = (size_t)1 << (b - 0xd0);
+		else if (b >= 0xd4 && b <= 0xd8)
+			n = ((size_t)1 << (b - 0xd4)) + 1;
+		else if (b == 0xdc || b == 0xdd || b == 0xde || b == 0xdf) {
+			const long c = (long)Be(b == 0xdc || b == 0xde ? 2 : 4) * (b >= 0xde ? 2 : 1);
+			for (long i = 0; i < c && ok; i++)
+				Skip(depth + 1);
+			return;
+		} else {
+			ok = false;
+			return;
+		}
+		if (n > (size_t)(e - p)) {
+			ok = false;
+			return;
+		}
+		p += n;
+	}
+};
+
+constexpr int kMetaBones = 19;
+// Meta's rest hand: per bone the rotation relative to its parent (x, y, z, w); the left hand is entry 0, the right 1.
+struct MetaRest {
+	float r[kMetaBones][4];
+	bool ok = false;
+};
+
+inline bool ParseRestSkeletons(const uint8_t *d, size_t n, MetaRest out[2])
+{
+	MsgReader m{ d, d + n };
+	if (m.Array() < 2)
+		return false;
+	for (int k = 0; k < 2 && m.ok; k++) {
+		const long entries = m.Map();
+		for (long i = 0; i < entries && m.ok; i++) {
+			char key[16];
+			if (!m.Key(key, sizeof(key)))
+				return false;
+			if (strcmp(key, "bones")) {
+				m.Skip();
+				continue;
+			}
+			if (m.Array() != kMetaBones)
+				return false;
+			for (int b = 0; b < kMetaBones && m.ok; b++) {
+				const long fields = m.Map();
+				for (long f = 0; f < fields && m.ok; f++) {
+					char fk[8];
+					if (!m.Key(fk, sizeof(fk)))
+						return false;
+					if (!strcmp(fk, "r")) {
+						if (m.Array() != 4)
+							return false;
+						for (int c = 0; c < 4; c++)
+							out[k].r[b][c] = (float)m.Num();
+					} else {
+						m.Skip();
+					}
+				}
+			}
+			out[k].ok = m.ok;
+		}
+	}
+	return m.ok && out[0].ok && out[1].ok;
+}
+
+// Bone trees: Meta's 19 bones (wrist, forearm stub, thumb 0-3, index 1-3, middle 1-3, ring 1-3, little 0-3) and
+// OpenVR's first 26 (root, wrist, thumb 0-2 and end, then per finger metacarpal, 0-2 and end).
+constexpr int kMetaParent[kMetaBones] = { -1, 0, 0, 2, 3, 4, 0, 6, 7, 0, 9, 10, 0, 12, 13, 0, 15, 16, 17 };
+constexpr int kOvrParent[26] = { -1, 0, 1, 2, 3, 4, 1, 6, 7, 8, 9, 1, 11, 12, 13, 14, 1, 16, 17, 18, 19, 1, 21, 22, 23, 24 };
+// The Meta bone whose change drives each OpenVR bone (-1: the parent's change); the thumb's first OpenVR bone takes
+// Meta's thumb metacarpal, and the index, middle and ring metacarpals have no Meta counterpart.
+constexpr int kDrive[26] = { -1, -1, 3, 4, 5, -1, -1, 6, 7, 8, -1, -1, 9, 10, 11, -1, -1, 12, 13, 14, -1, 15, 16, 17, 18, -1 };
+constexpr int kAuxOf[5] = { 4, 9, 14, 19, 24 };   // OpenVR's aux bones 26-30: the distal joints in root space
+
+inline void QInv(const float q[4], float o[4])
+{
+	o[0] = -q[0];
+	o[1] = -q[1];
+	o[2] = -q[2];
+	o[3] = q[3];
+}
+
 class HandDevice : public ITrackedDeviceServerDriver {
 public:
 	explicit HandDevice(bool left) : left_(left)
@@ -197,6 +398,18 @@ public:
 		VRDriverInput()->CreateBooleanComponent(c, "/input/grip/click", &grip_click_);
 		have_reference_ = LoadReference(left_, reference_);
 		if (have_reference_)
+			for (int b = 0; b < 26; b++) {
+				const int p = kOvrParent[b];
+				if (p < 0)
+					memcpy(bind_world_[b], reference_[b].q, sizeof(bind_world_[b]));
+				else
+					QMul(bind_world_[p], reference_[b].q, bind_world_[b]);
+			}
+		char mode[32] = {};
+		EVRSettingsError serr = VRSettingsError_None;
+		VRSettings()->GetString("driver_q3s", "handSkeleton", mode, sizeof(mode), &serr);
+		open_only_ = serr == VRSettingsError_None && !strcmp(mode, "open");
+		if (have_reference_)
 			VRDriverInput()->CreateSkeletonComponent(c, left_ ? "/input/skeleton/left" : "/input/skeleton/right",
 			                                         left_ ? "/skeleton/hand/left" : "/skeleton/hand/right", "/pose/raw",
 			                                         VRSkeletalTracking_Partial, nullptr, 0, &skeleton_);
@@ -217,6 +430,19 @@ public:
 	{
 		std::lock_guard<std::mutex> l(mu_);
 		return pose_;
+	}
+
+	// Meta's rest skeleton of this hand: its bone rotations relative to the wrist, the reference of the retarget.
+	void SetMetaRest(const MetaRest &m)
+	{
+		for (int b = 0; b < kMetaBones; b++) {
+			const int p = kMetaParent[b];
+			if (p < 0)
+				memcpy(meta_rest_world_[b], m.r[b], sizeof(meta_rest_world_[b]));
+			else
+				QMul(meta_rest_world_[p], m.r[b], meta_rest_world_[b]);
+		}
+		have_meta_rest_ = true;
 	}
 
 	// One hand record of Meta's HandTrackingState (Q3S_HAND_SIZE bytes), or nullptr when the region is gone.
@@ -268,11 +494,11 @@ public:
 		VRDriverInput()->UpdateScalarComponent(trigger_value_, v, 0);
 		VRDriverInput()->UpdateBooleanComponent(trigger_click_, pinched_, 0);
 		if (have_reference_ && tracked)
-			UpdateSkeleton();
+			UpdateSkeleton(h);
 	}
 
 private:
-	void UpdateSkeleton()
+	void UpdateSkeleton(const uint8_t *h)
 	{
 		VRBoneTransform_t bones[kBones];
 		for (int i = 0; i < kBones; i++) {
@@ -280,8 +506,62 @@ private:
 			bones[i].position = { x.p[0], x.p[1], x.p[2], 1.0f };
 			bones[i].orientation = { x.q[3], x.q[0], x.q[1], x.q[2] };
 		}
+		if (have_meta_rest_ && !open_only_)
+			Retarget(h, bones);
 		VRDriverInput()->UpdateSkeletonComponent(skeleton_, VRSkeletalMotionRange_WithoutController, bones, kBones);
 		VRDriverInput()->UpdateSkeletonComponent(skeleton_, VRSkeletalMotionRange_WithController, bones, kBones);
+	}
+
+	// Option 3: per bone, D = (Meta's rotation now) x (Meta's rest rotation)^-1, both relative to the wrist, turned into
+	// SteamVR's root frame (q^-1 D q, q = SteamVR's root in Meta's wrist frame) and put before SteamVR's bind rotation
+	// relative to the root; bones without a Meta counterpart take their parent's change. Then parent-relative rotations,
+	// SteamVR's bone offsets, and the aux bones as the distal joints in root space.
+	void Retarget(const uint8_t *h, VRBoneTransform_t bones[kBones])
+	{
+		float now[kMetaBones][4], local[4];
+		for (int b = 0; b < kMetaBones; b++) {
+			memcpy(local, h + Q3S_HAND_BONE_ROTATIONS + 16 * b, sizeof(local));
+			const int p = kMetaParent[b];
+			if (p < 0)
+				memcpy(now[b], local, sizeof(local));
+			else
+				QMul(now[p], local, now[b]);
+		}
+		float qi[4], world[26][4], change[26][4], pos[26][3];
+		QInv(steam_in_meta_, qi);
+		for (int b = 0; b < 26; b++) {
+			const int p = kOvrParent[b], m = kDrive[b];
+			if (m >= 0) {
+				float rest_inv[4], d[4], t[4];
+				QInv(meta_rest_world_[m], rest_inv);
+				QMul(now[m], rest_inv, d);
+				QMul(qi, d, t);
+				QMul(t, steam_in_meta_, change[b]);
+			} else if (p >= 0) {
+				memcpy(change[b], change[p], sizeof(change[b]));
+			} else {
+				change[b][0] = change[b][1] = change[b][2] = 0;
+				change[b][3] = 1;
+			}
+			QMul(change[b], bind_world_[b], world[b]);
+			if (p < 0) {
+				memcpy(pos[b], reference_[b].p, sizeof(pos[b]));
+				memcpy(local, world[b], sizeof(local));
+			} else {
+				float pi[4], off[3];
+				QInv(world[p], pi);
+				QMul(pi, world[b], local);
+				QRot(world[p], reference_[b].p, off);
+				for (int c = 0; c < 3; c++)
+					pos[b][c] = pos[p][c] + off[c];
+			}
+			bones[b].orientation = { local[3], local[0], local[1], local[2] };
+		}
+		for (int a = 0; a < 5; a++) {
+			const int j = kAuxOf[a];
+			bones[26 + a].position = { pos[j][0], pos[j][1], pos[j][2], 1.0f };
+			bones[26 + a].orientation = { world[j][3], world[j][0], world[j][1], world[j][2] };
+		}
 	}
 
 	const bool left_;
@@ -293,7 +573,8 @@ private:
 	VRInputComponentHandle_t grip_value_ = k_ulInvalidInputComponentHandle, grip_click_ = k_ulInvalidInputComponentHandle;
 	VRInputComponentHandle_t skeleton_ = k_ulInvalidInputComponentHandle;
 	Xf reference_[kBones];
-	bool have_reference_ = false, tracked_ = false, pinched_ = false;
+	float bind_world_[26][4] = {}, meta_rest_world_[kMetaBones][4] = {};
+	bool have_reference_ = false, have_meta_rest_ = false, open_only_ = false, tracked_ = false, pinched_ = false;
 	uint32_t status_ = 0;
 };
 
@@ -321,6 +602,29 @@ public:
 	{
 		std::lock_guard<std::mutex> l(mu_);
 		Release();
+	}
+
+	// Meta's rest hand skeletons (the bridge's answer to 'S'): read once, then given to both devices.
+	void AttachSkeleton(int fd, uint32_t size)
+	{
+		std::vector<uint8_t> d(size);
+		size_t got = 0;
+		while (got < size) {
+			const ssize_t n = pread(fd, d.data() + got, size - got, (off_t)got);
+			if (n <= 0)
+				break;
+			got += (size_t)n;
+		}
+		close(fd);
+		MetaRest rest[2];
+		if (got != size || !ParseRestSkeletons(d.data(), size, rest)) {
+			Log("q3s: Meta's rest hand skeleton: could not read it (%zu of %u bytes); the hands keep the open pose\n", got, size);
+			return;
+		}
+		std::lock_guard<std::mutex> l(mu_);
+		left_.SetMetaRest(rest[0]);
+		right_.SetMetaRest(rest[1]);
+		Log("q3s: Meta's rest hand skeleton from the bridge (%u bytes); hand skeletons follow Meta's hands\n", size);
 	}
 
 	void Frame(double origin_height)

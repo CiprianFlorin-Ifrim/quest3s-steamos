@@ -671,6 +671,12 @@ private:
 			hands_->Attach(fd, u.rm);
 			return true;
 		}
+		// Meta's rest hand skeletons, the bridge's answer to our 'S' (Hands takes the descriptor).
+		if (n == (ssize_t)sizeof(u.rm) && u.rm.magic == Q3S_REGION_MAGIC && u.rm.type == Q3S_SKELETON_TYPE && fd >= 0 && hands_ &&
+		    u.rm.data_size > 0 && u.rm.data_size < (1u << 20)) {
+			hands_->AttachSkeleton(fd, u.rm.data_size);
+			return true;
+		}
 		if (fd >= 0)
 			close(fd);
 		if (n == (ssize_t)sizeof(u.pm) && u.pm.magic == Q3S_PRESENCE_MAGIC && u.pm.worn <= 1) {
@@ -826,8 +832,8 @@ private:
 				}
 				Log("q3s: head region from the bridge: %u bytes, data at %u, clock %d\n", msg.map_size, msg.data_offset, msg.clock_id);
 				if (hands_) {
-					const char h = Q3S_HAND_REQUEST;
-					send(sock, &h, 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+					const char req[2] = { Q3S_HAND_REQUEST, Q3S_SKELETON_REQUEST };
+					send(sock, req, sizeof(req), MSG_NOSIGNAL | MSG_DONTWAIT);
 				}
 				last_seq = 0;
 				last_time = 0;
