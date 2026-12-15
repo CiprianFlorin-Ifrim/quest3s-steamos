@@ -240,6 +240,10 @@ public:
 		// vrcompositor copies this property into the system layer state, and SteamVR's dashboard enables its
 		// Room View button (and the room view request) only when it is true.
 		VRProperties()->SetBoolProperty(c, Prop_Hmd_SupportsRoomViewDirect_Bool, true);
+		// Audio (task 16.5): the speakers are PipeWire's sink q3s_speakers (q3s-audiobridge through Meta's audio HAL). The
+		// Frame's driver names its default playback device to SteamVR in the same way (driver_cv TryUpdateAudioProperties);
+		// without it SteamVR has no HMD audio device, so its volume overlay changes nothing and its own sounds go nowhere.
+		VRProperties()->SetStringProperty(c, Prop_Audio_DefaultPlaybackDeviceId_String, "q3s_speakers");
 		SetHiddenAreas();
 		Log("q3s: HMD activated as device %u, display %ux%u at %.0f Hz\n", id_, kPanelWidth, kPanelHeight, kRefreshHz);
 		running_ = true;
