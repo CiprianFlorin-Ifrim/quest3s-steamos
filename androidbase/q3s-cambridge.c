@@ -1,13 +1,13 @@
 // q3s-cambridge: the Quest 3S colour cameras for SteamOS (task 49.2a, docs/design/prd-49-passthrough.md). It runs in
 // the Android base as a client of Meta's camera stream service (HIDL vendor.oculus.hardware.sensors@1.0, through
 // q3s-hidl.h) and hands the frames of the colour pair (cameras 4 and 5, camera system "color", purpose
-// "passthrough") to one SteamOS client (driver_q3s) over the abstract socket @q3s-camera:
-//   - the client connects (SOCK_SEQPACKET; uid 0 or 1000 only): the stream is prepared and started;
+// "passthrough") to one SteamOS client (q3s-passthrough) at a time over the abstract socket @q3s-camera:
+//   - the client connects (SOCK_SEQPACKET; uid 0 or 1000 only): the stream is started (prepared on the first one);
 //   - first message: struct q3s_cam_config, with the buffers' file descriptors (SCM_RIGHTS: camera 0's buffers, then
 //     camera 1's); each is a Qualcomm gralloc buffer, NV21 (Y plane, then interleaved VU), stride = width;
 //   - then one struct q3s_cam_frame per FrameSet (every 20 ms at 50 Hz mains): which buffer holds each camera's
 //     frame, its exposure, gain and boot-clock timestamps;
-//   - the client hangs up: the stream stops.
+//   - the client hangs up: the stream stops; it stays prepared for the next client.
 // The service sends the next FrameSet only after the previous one came back (one outstanding FrameSet per client), so
 // each goes back at once. The service fills each camera's buffers in turn (9 of them), so a buffer is refilled about
 // 9 frames (180 ms at 50 Hz) after its message: the client has that long to read a frame.
@@ -129,9 +129,18 @@ static void close_camera(void)
 	memset(&cam, 0, sizeof(cam));
 }
 
-// Get the colour stream, its buffer pool and our queues, and start it; 0 on success.
+// Get the colour stream, its buffer pool and our queues, and start it; 0 on success. The service registers its
+// client per process and refuses a second prepareStream, so the stream is prepared once per process and kept for
+// later clients, which only start and stop it.
+static int prepared;
+
 static int open_camera(void)
 {
+	if (prepared) {
+		if (stream_control(0) != 0) { logf_("streamControl START failed"); return -1; }
+		logf_("colour stream started again");
+		return 0;
+	}
 	struct binder_transaction_data r;
 	uint32_t prov = hidl_get_service(&conn, PROVIDER, "default");
 	if (!prov) { logf_("no camera provider"); return -1; }
@@ -257,6 +266,7 @@ static int open_camera(void)
 	         cam.cfg.camera_id[0], cam.cfg.camera_id[1], cam.cfg.nbuffers, cam.cfg.width, cam.cfg.height,
 	         cam.cfg.visible_width, cam.cfg.visible_height, cam.cfg.format);
 	logf_(msg);
+	prepared = 1;
 	return 0;
 fail:
 	close_camera();
@@ -308,11 +318,12 @@ static int send_config(int c)
 	return sendmsg(c, &mh, MSG_NOSIGNAL) == (ssize_t)sizeof(cam.cfg) ? 0 : -1;
 }
 
-// Serve one client until it hangs up or the stream fails.
+// Serve one client until it hangs up; the stream stays prepared for the next client. A stream that cannot start or
+// goes silent ends the process: the supervisor starts it again, and the new process gets a new registration.
 static void serve(int c)
 {
-	if (open_camera() < 0) return;
-	if (send_config(c) < 0) { close_camera(); return; }
+	if (open_camera() < 0) { close(c); close_camera(); exit(1); }
+	if (send_config(c) < 0) { stream_control(1); return; }
 	_Atomic uint64_t *rp = (_Atomic uint64_t *)cam.q, *wp = (_Atomic uint64_t *)(cam.q + 8);
 	int quiet_ms = 0;
 	for (;;) {
@@ -322,7 +333,7 @@ static void serve(int c)
 			if (recv(c, &b, 1, MSG_DONTWAIT) <= 0) break;   // the client went away
 		}
 		if (atomic_load(wp) - atomic_load(rp) < FRAMESET_SIZE && !flag_wait(cam.flag, WRITE_BIT, 100)) {
-			if ((quiet_ms += 100) >= 3000) { logf_("no frames for 3 s; restarting the stream"); break; }
+			if ((quiet_ms += 100) >= 3000) { logf_("no frames for 3 s; restarting"); close(c); close_camera(); exit(1); }
 			continue;
 		}
 		if (atomic_load(wp) - atomic_load(rp) < FRAMESET_SIZE) continue;
@@ -337,7 +348,7 @@ static void serve(int c)
 		give_back(fs);
 		if (!sent) break;
 	}
-	close_camera();
+	stream_control(1);   // STOP
 	logf_("colour stream stopped");
 }
 
