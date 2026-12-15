@@ -367,6 +367,16 @@ printf 'PermitRootLogin prohibit-password\nListenAddress 10.42.0.1\nAuthorizedKe
 mkdir -p "$R/etc/systemd/system/sysinit.target.wants" "$R/etc/systemd/system/debug-shell.service.d"
 ln -sf /usr/lib/systemd/system/debug-shell.service "$R/etc/systemd/system/sysinit.target.wants/debug-shell.service"
 printf '[Unit]\nConditionPathExists=\nConflicts=shutdown.target\nBefore=shutdown.target\n[Service]\nEnvironment=TTY=/dev/ttyGS0\nTTYPath=/dev/ttyGS0\nTTYReset=no\nTTYVHangup=no\n' > "$R/etc/systemd/system/debug-shell.service.d/ttygs0.conf"
+# Crash files: every crashing process leaves a core in /var/lib/q3s/cores (kept in the home), for gdb. The Frame hands
+# cores to Steam's log submitter (sysctl.d/60-crash-hook.conf), which uploads crash reports to Valve and here kept
+# nothing, and systemd's managers give their services no core size, so a crash in SteamVR left no trace. A later
+# sysctl.d file wins, the managers' default core size becomes unlimited, and cores older than 7 days are removed.
+printf 'kernel.core_pattern=/var/lib/q3s/cores/core.%%e.%%p.%%t\n' > "$R/etc/sysctl.d/99-q3s-cores.conf"
+printf 'd /var/lib/q3s/cores 1777 root root 7d\n' > "$R/etc/tmpfiles.d/q3s-cores.conf"
+mkdir -p "$R/etc/systemd/system.conf.d" "$R/etc/systemd/user.conf.d"
+printf '[Manager]\nDefaultLimitCORE=infinity\n' > "$R/etc/systemd/system.conf.d/50-q3s-cores.conf"
+cp "$R/etc/systemd/system.conf.d/50-q3s-cores.conf" "$R/etc/systemd/user.conf.d/50-q3s-cores.conf"
+[ -f "$R/usr/lib/sysctl.d/60-crash-hook.conf" ] || { echo "customize: the crash hook moved; check the core pattern's order" >&2; exit 1; }
 log "devices, display priorities and the USB link configured"
 
 # --- 7. The session ----------------------------------------------------------------------------------------------
