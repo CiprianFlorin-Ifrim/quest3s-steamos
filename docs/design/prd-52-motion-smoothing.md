@@ -1,0 +1,39 @@
+# Motion smoothing (task 52)
+
+## Need
+
+When a game misses frames, SteamVR's motion smoothing synthesizes the missing ones from motion vectors, so the picture stays at the panel's rate. On the Frame this works; on the 3S it is off, because the service that computes the motion vectors does not run here. The user chose a replacement service that speaks Valve's protocol, if research shows that is the right design.
+
+## What the Frame does (Frame root, SteamVR 2.17.10)
+
+- **vrcompositor** has motion smoothing built in (`vrmotionvectors.cpp`, `CMotionVectors`), and its motion estimation is `CVPMotionEstimation` (`common/vrcommon/cvpmotionestimation.cpp`): a processing thread at real-time priority, `InitCVPOpticalFlow`, `CalculateMotion`, `[CVP::CalculateMotionShared]`. CVP is Qualcomm's Computer Vision Processor (the EVA block of the SoC).
+- **The compositor does not drive the CVP itself.** It `dlopen`s `libArcturusPerception.so` from the cv driver's folder (`/opt/steamvr/drivers/cv/bin/linuxarm64`) and connects "XRSession to XRService" ("[CVPMotionEstimator] Failed to connect XRSession to XRService").
+- **libArcturusPerception.so** (Valve's Perception Engine SDK, `arcturus-xr/sdk/PerceptionEngine`) holds both sides of Valve's XRService protocol (`PE_XRIPC.cpp`, `PE_XRIPCClient.cpp`, `PE_XRIPCServer.cpp`, `PE_XRIPCSession.cpp`). The client's calls include, for motion: `call_CalculateMotionEstimationShared(w, h, XRMotionEstimationSharedTexture x5, ...)`, `call_CalculateMotionEstimation(...)`, `call_DestroyMotionEstimationResources()`; and for tracking and rooms: `call_ReadWorldPoses`, `call_PredictWorldPose`, `call_UltraLowLatencyPredictWorldPose`, `call_OnEnterStandby`, `call_OnLeaveStandby`, `call_StartChaperoneSetup`, `call_AcceptChaperoneSetup`, `call_CancelChaperoneSetup`, `call_RelocalizedChaperoneSetup`, `call_RemoveCurrentChaperone`, `call_GetWorldAndUniverseIds`, `call_GetRoomLayout`, `call_GetPlaneAnchorSamples`, `call_GetLastSegmentationResult`.
+- **XRService** itself checks for the Frame's SoC and uses Valve's camera driver and signed DSP images, so it cannot run on the 3S (prd-18).
+
+## The 3S
+
+- The same class of hardware: the XR2 Gen 2 has the EVA block (firmware `evass.mbn`), the kernel has the CVP driver (`include/uapi/media/msm_cvp_private.h`), and Meta's vendor partition ships Qualcomm's EVA userspace (`libeva.so`, `libevadsp_3_0.so`), which Meta's tracker already uses. These are bionic libraries, so they run in our Android base, as the tracking services do.
+
+## Design (proposed)
+
+`q3s-xrservice`: our own server for Valve's XRService protocol, so that vrcompositor and Valve's `libArcturusPerception.so` run unchanged, as on the Frame.
+
+1. **Transport and session:** the same socket and session handshake as XRService (to read from `PE_XRIPC*` in the library: `XRIPCClient::initialize`, `call_Trigger`, `handleReturn_*`, the function ids `XRIPCFunctionId`).
+2. **Motion estimation:** `CalculateMotionEstimationShared` takes shared textures (the previous and current eye images and the outputs); the server imports them (dma-buf) and computes the motion vectors and confidence on the EVA through Qualcomm's library, in the base; a Vulkan compute path on the GPU is the fallback when the EVA path is not usable. `DestroyMotionEstimationResources` frees them.
+3. **Everything else answers as "not available"** at first (errors the client already handles), until each call has a 3S implementation.
+
+Beyond motion smoothing, the same server is where the play space (prd-45) could meet SteamVR exactly as on the Frame: the chaperone and universe calls are part of this protocol, between driver_cv and XRService. Whether driver_q3s keeps its own universes (prd-45) or Valve's driver_cv runs on top of `q3s-xrservice` is a decision for after R1 and R2.
+
+## Open points (research before the implementation)
+
+- **R1:** the transport (socket name or path, framing, the shared memory or fd passing) and the function ids, from the library's client and server code.
+- **R2:** the layout of `XRMotionEstimationSharedTexture` and the expected output (vector format, resolution, confidence), from the client and vrcompositor's `vrmotionvectors.cpp` use.
+- **R3:** Qualcomm's EVA optical flow (DME) interface in `libeva.so` on the 3S, and its cost at 2x 1832x1920 at 72 to 120 Hz; otherwise the GPU path's cost next to the compositor's budget.
+- **R4:** the setting that turns motion smoothing on in SteamVR on the Frame (today `motionSmoothing` is off in our settings) and how vrcompositor decides that the estimator is present.
+
+## Verification
+
+1. vrcompositor logs a working CVP motion estimator (no "Failed to initialize CVP Motion Estimator").
+2. With a game held below the panel's rate (frame cap), SteamVR reports motion smoothing active and the frame timing shows synthesized frames.
+3. The user sees smooth motion in that game (needs the user; postponed like tasks 51 and 53).
