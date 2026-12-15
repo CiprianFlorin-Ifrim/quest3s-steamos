@@ -5,8 +5,10 @@
 // What it covers, and nothing more:
 //   - getting a service from hwservicemanager (android.hidl.manager@1.0::IServiceManager::get, code 1);
 //   - calls with int32 and bool arguments and results, and with one binder argument;
-//   - one local callback object, whose incoming calls are handed to the program, with the IBase calls ping and
-//     interfaceDescriptor answered here;
+//   - buffer objects, embedded buffers and native handles with file descriptors (structs, hidl_vec, hidl_handle,
+//     MQDescriptor), and replies kept for the caller to read them;
+//   - one local callback object, whose incoming calls are handed to the program (with a reply parcel for two-way
+//     calls), with the IBase calls ping and interfaceDescriptor answered here;
 //   - a death notice for a remote service.
 // Wire format (libhwbinder Parcel): the interface token is a NUL-terminated string padded to 4 bytes; int32 and bool
 // are 4 bytes each; a reply starts with an int32 status (0 for OK); a hidl_string is a 16-byte buffer object
@@ -42,12 +44,12 @@ struct hidl_str {   // hidl_string as it is laid out in a buffer object
 
 // An outgoing parcel. Objects are flat_binder_object or binder_buffer_object; their offsets go in offs.
 struct hidl_parcel {
-	uint8_t data[512];
+	uint8_t data[1024];
 	size_t len;
-	binder_size_t offs[8];
+	binder_size_t offs[16];
 	size_t noffs;
 	binder_size_t buffers_size;
-	struct hidl_str strs[4];
+	struct hidl_str strs[8];
 	size_t nstrs;
 	int bad;
 };
@@ -60,6 +62,9 @@ struct hidl_conn {
 	// Called for every incoming call on the local callback other than the IBase ones; returns 0 when handled.
 	// data and len are the request after the interface token. Only one-way calls are expected.
 	int (*on_call)(void *ctx, uint32_t code, const uint8_t *data, size_t len);
+	// Used instead of on_call when set: reply already holds status 0; the program appends the results of a two-way
+	// call to it (unused for one-way calls).
+	int (*on_call_reply)(void *ctx, uint32_t code, const uint8_t *data, size_t len, struct hidl_parcel *reply);
 	void *on_call_ctx;
 	void (*on_death)(void *ctx, uint64_t cookie);
 	void *on_death_ctx;
@@ -100,6 +105,47 @@ static void hidl_string(struct hidl_parcel *p, const char *s)
 	p->buffers_size += ((sizeof(*hs) + 7) & ~(size_t)7) + ((strlen(s) + 1 + 7) & ~(size_t)7);
 }
 
+// A buffer object for a struct passed by value (Parcel::writeBuffer); returns its object index, the parent of
+// what it embeds. buf must stay valid until the call returns.
+static inline size_t hidl_buffer(struct hidl_parcel *p, const void *buf, size_t len)
+{
+	struct binder_buffer_object o = { .hdr.type = BINDER_TYPE_PTR, .buffer = (uintptr_t)buf, .length = len };
+	p->buffers_size += (len + 7) & ~(size_t)7;
+	return hidl_object(p, &o, sizeof(o));
+}
+
+// A buffer that a pointer at parent_offset inside the parent buffer points to (hidl_vec data, hidl_string
+// characters, a native handle): Parcel::writeEmbeddedBuffer.
+static inline size_t hidl_embedded_buffer(struct hidl_parcel *p, const void *buf, size_t len, size_t parent, size_t parent_offset)
+{
+	struct binder_buffer_object o = { .hdr.type = BINDER_TYPE_PTR, .flags = BINDER_BUFFER_FLAG_HAS_PARENT,
+		.buffer = (uintptr_t)buf, .length = len, .parent = parent, .parent_offset = parent_offset };
+	p->buffers_size += (len + 7) & ~(size_t)7;
+	return hidl_object(p, &o, sizeof(o));
+}
+
+// A native handle as the kernel and libhwbinder lay it out (native_handle_t with room for a few descriptors).
+struct hidl_native_handle {
+	int32_t version;   // sizeof(native_handle_t) = 12
+	int32_t num_fds;
+	int32_t num_ints;
+	int32_t data[4];
+};
+
+// An embedded native handle (libhwbinder's writeNativeHandleNoDup, embedded): its size as a uint64, the handle as a
+// buffer, then a descriptor array object so that the kernel passes the descriptors on. A null handle is the size 0
+// alone.
+static inline void hidl_embedded_native_handle(struct hidl_parcel *p, const struct hidl_native_handle *h, size_t parent, size_t parent_offset)
+{
+	uint64_t size = h ? 12 + 4 * (uint64_t)(h->num_fds + h->num_ints) : 0;
+	hidl_put(p, &size, sizeof(size));
+	if (!h) return;
+	size_t hb = hidl_embedded_buffer(p, h, (size_t)size, parent, parent_offset);
+	struct binder_fd_array_object fda = { .hdr.type = BINDER_TYPE_FDA, .num_fds = (binder_size_t)h->num_fds,
+		.parent = hb, .parent_offset = 12 };
+	hidl_object(p, &fda, sizeof(fda));
+}
+
 static void hidl_local_binder(struct hidl_parcel *p)
 {
 	struct flat_binder_object o = { .hdr.type = BINDER_TYPE_BINDER, .flags = 0x7f | FLAT_BINDER_FLAG_ACCEPTS_FDS,
@@ -137,26 +183,34 @@ static int hidl_open(struct hidl_conn *c)
 	return hidl_write(c, &enter, sizeof(enter));
 }
 
+// Send a reply parcel (status 0 first), or a status code alone when status is not 0.
+static void hidl_send_reply(struct hidl_conn *c, int32_t status, struct hidl_parcel *p)
+{
+	struct hidl_parcel st = { 0 };
+	struct __attribute__((packed)) { uint32_t cmd; struct binder_transaction_data_sg sg; } r = { 0 };
+	if (status != 0 || p->bad) {
+		p = &st;
+		r.cmd = BC_REPLY;
+		r.sg.transaction_data.flags = TF_STATUS_CODE;
+		hidl_i32(p, status ? status : -EOVERFLOW);
+	} else {
+		r.cmd = BC_REPLY_SG;
+	}
+	r.sg.transaction_data.data_size = p->len;
+	r.sg.transaction_data.offsets_size = p->noffs * sizeof(binder_size_t);
+	r.sg.transaction_data.data.ptr.buffer = (uintptr_t)p->data;
+	r.sg.transaction_data.data.ptr.offsets = (uintptr_t)p->offs;
+	r.sg.buffers_size = p->buffers_size;
+	hidl_write(c, &r, r.cmd == BC_REPLY ? sizeof(uint32_t) + sizeof(struct binder_transaction_data) : sizeof(r));
+}
+
 // Reply to an incoming call: status 0 and an optional hidl_string, or a status code alone.
 static void hidl_reply(struct hidl_conn *c, int32_t status, const char *str)
 {
 	struct hidl_parcel p = { 0 };
-	struct __attribute__((packed)) { uint32_t cmd; struct binder_transaction_data_sg sg; } r = { 0 };
-	if (status != 0) {
-		r.cmd = BC_REPLY;
-		r.sg.transaction_data.flags = TF_STATUS_CODE;
-		hidl_i32(&p, status);
-	} else {
-		r.cmd = BC_REPLY_SG;
-		hidl_i32(&p, 0);
-		if (str) hidl_string(&p, str);
-	}
-	r.sg.transaction_data.data_size = p.len;
-	r.sg.transaction_data.offsets_size = p.noffs * sizeof(binder_size_t);
-	r.sg.transaction_data.data.ptr.buffer = (uintptr_t)p.data;
-	r.sg.transaction_data.data.ptr.offsets = (uintptr_t)p.offs;
-	r.sg.buffers_size = p.buffers_size;
-	hidl_write(c, &r, status != 0 ? sizeof(uint32_t) + sizeof(struct binder_transaction_data) : sizeof(r));
+	hidl_i32(&p, 0);
+	if (status == 0 && str) hidl_string(&p, str);
+	hidl_send_reply(c, status, &p);
 }
 
 // An incoming call on the local callback.
@@ -169,6 +223,15 @@ static void hidl_incoming(struct hidl_conn *c, const struct binder_transaction_d
 	const char *token = tl < n ? (const char *)d : "";
 	int32_t status = HIDL_UNKNOWN_TRANSACTION;
 	const char *str = NULL;
+	if (tr->target.ptr == (uintptr_t)&hidl_cb_node && body <= n && tr->code < 0x0f000000 && c->on_call_reply &&
+	    !strcmp(token, c->cb_descriptor)) {
+		struct hidl_parcel rp = { 0 };
+		hidl_i32(&rp, 0);
+		status = c->on_call_reply(c->on_call_ctx, tr->code, d + body, n - body, &rp) == 0 ? 0 : HIDL_UNKNOWN_TRANSACTION;
+		if (!oneway) hidl_send_reply(c, status, &rp);
+		hidl_free_buffer(c, tr->data.ptr.buffer);
+		return;
+	}
 	if (tr->target.ptr != (uintptr_t)&hidl_cb_node || body > n) {
 		status = HIDL_UNKNOWN_TRANSACTION;
 	} else if (tr->code == HIDL_PING && !strcmp(token, HIDL_BASE_DESCRIPTOR)) {
@@ -254,12 +317,32 @@ static int hidl_run(struct hidl_conn *c, struct binder_transaction_data *reply)
 	}
 }
 
+// A two-way call whose reply stays in the binder buffer for the caller to read (its buffer objects point into it,
+// with the kernel's fixups of embedded pointers and descriptors); the caller frees it with hidl_free_buffer.
+// The descriptors of the reply's descriptor arrays belong to the buffer: the kernel closes them when it is freed
+// (libhwbinder clones the handles it keeps), so duplicate or map them first.
+// References are taken on the handles in the reply. Returns the HIDL status (0) or a negative error.
+static int hidl_call_keep(struct hidl_conn *c, uint32_t handle, uint32_t code, struct hidl_parcel *in,
+                          struct binder_transaction_data *r);
+
 // A call. For a two-way call, the reply's data is copied to out (up to *outlen bytes; *outlen is set to the reply
 // size) and checked for HIDL status 0. Returns 0 or a negative error.
 static int hidl_call(struct hidl_conn *c, uint32_t handle, uint32_t code, struct hidl_parcel *in, int oneway,
                      void *out, size_t *outlen)
 {
 	if (in->bad) return -EOVERFLOW;
+	if (!oneway) {
+		struct binder_transaction_data r;
+		int st = hidl_call_keep(c, handle, code, in, &r);
+		if (!r.data.ptr.buffer) return st;   // no reply buffer: an error before or instead of a reply
+		if (out && outlen) {
+			size_t n = r.data_size < *outlen ? r.data_size : *outlen;
+			memcpy(out, (const void *)(uintptr_t)r.data.ptr.buffer, n);
+			*outlen = r.data_size;
+		}
+		hidl_free_buffer(c, r.data.ptr.buffer);
+		return st;
+	}
 	struct __attribute__((packed)) { uint32_t cmd; struct binder_transaction_data_sg sg; } t = { BC_TRANSACTION_SG, { { 0 }, 0 } };
 	t.sg.transaction_data.target.handle = handle;
 	t.sg.transaction_data.code = code;
@@ -270,31 +353,51 @@ static int hidl_call(struct hidl_conn *c, uint32_t handle, uint32_t code, struct
 	t.sg.transaction_data.data.ptr.offsets = (uintptr_t)in->offs;
 	t.sg.buffers_size = in->buffers_size;
 	if (hidl_write(c, &t, sizeof(t)) < 0) return -errno;
-	if (oneway) return 0;
-	struct binder_transaction_data r;
-	int st = hidl_run(c, &r);
-	if (st < 0) return st;
-	const uint8_t *d = (const uint8_t *)(uintptr_t)r.data.ptr.buffer;
+	return 0;
+}
+
+static int hidl_call_keep(struct hidl_conn *c, uint32_t handle, uint32_t code, struct hidl_parcel *in,
+                          struct binder_transaction_data *r)
+{
+	memset(r, 0, sizeof(*r));
+	if (in->bad) return -EOVERFLOW;
+	struct __attribute__((packed)) { uint32_t cmd; struct binder_transaction_data_sg sg; } t = { BC_TRANSACTION_SG, { { 0 }, 0 } };
+	t.sg.transaction_data.target.handle = handle;
+	t.sg.transaction_data.code = code;
+	t.sg.transaction_data.flags = TF_ACCEPT_FDS;
+	t.sg.transaction_data.data_size = in->len;
+	t.sg.transaction_data.offsets_size = in->noffs * sizeof(binder_size_t);
+	t.sg.transaction_data.data.ptr.buffer = (uintptr_t)in->data;
+	t.sg.transaction_data.data.ptr.offsets = (uintptr_t)in->offs;
+	t.sg.buffers_size = in->buffers_size;
+	if (hidl_write(c, &t, sizeof(t)) < 0) return -errno;
+	int st = hidl_run(c, r);
+	if (st < 0) { memset(r, 0, sizeof(*r)); return st; }
+	const uint8_t *d = (const uint8_t *)(uintptr_t)r->data.ptr.buffer;
 	int32_t hst = -EPROTO;
-	if (r.data_size >= 4) memcpy(&hst, d, 4);
-	if (out && outlen) {
-		size_t n = r.data_size < *outlen ? r.data_size : *outlen;
-		memcpy(out, d, n);
-		*outlen = r.data_size;
-	}
+	if (r->data_size >= 4) memcpy(&hst, d, 4);
 	// A handle in the reply lives as long as the reply's buffer; take a reference of our own first.
-	for (size_t k = 0; k < r.offsets_size / sizeof(binder_size_t); k++) {
+	for (size_t k = 0; k < r->offsets_size / sizeof(binder_size_t); k++) {
 		binder_size_t off;
-		memcpy(&off, (const void *)(uintptr_t)(r.data.ptr.offsets + k * sizeof(binder_size_t)), sizeof(off));
+		memcpy(&off, (const void *)(uintptr_t)(r->data.ptr.offsets + k * sizeof(binder_size_t)), sizeof(off));
 		struct flat_binder_object o;
-		if (off + sizeof(o) > r.data_size) continue;
+		if (off + sizeof(o) > r->data_size) continue;
 		memcpy(&o, d + off, sizeof(o));
 		if (o.hdr.type != BINDER_TYPE_HANDLE) continue;
 		struct __attribute__((packed)) { uint32_t c1; uint32_t h1; uint32_t c2; uint32_t h2; } refs = { BC_INCREFS, o.handle, BC_ACQUIRE, o.handle };
 		hidl_write(c, &refs, sizeof(refs));
 	}
-	hidl_free_buffer(c, r.data.ptr.buffer);
 	return hst == 0 ? 0 : (hst < 0 ? hst : -EPROTO);
+}
+
+// The n-th object of a kept reply, by its offset; NULL when there is none or it does not fit.
+static inline const void *hidl_reply_object(const struct binder_transaction_data *r, size_t n, size_t size)
+{
+	if (n >= r->offsets_size / sizeof(binder_size_t)) return NULL;
+	binder_size_t off;
+	memcpy(&off, (const void *)(uintptr_t)(r->data.ptr.offsets + n * sizeof(binder_size_t)), sizeof(off));
+	if (off + size > r->data_size) return NULL;
+	return (const uint8_t *)(uintptr_t)r->data.ptr.buffer + off;
 }
 
 // The handle of a service, from hwservicemanager; 0 when it is not there (handle 0 is the manager itself).
