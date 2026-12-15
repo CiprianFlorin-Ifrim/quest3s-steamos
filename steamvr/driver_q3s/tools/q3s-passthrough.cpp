@@ -668,11 +668,13 @@ int main()
 			skipped_busy++;
 			continue;
 		}
-		const double mono_minus_boot = Now(CLOCK_MONOTONIC) - Now(CLOCK_BOOTTIME);
-		const double now = Now(CLOCK_MONOTONIC);
+		// SteamVR's system time is CLOCK_MONOTONIC_RAW in seconds (checked against IVRSystem::GetTimeSinceLastVsync);
+		// Meta's frame times are on the boot clock.
+		const double now = Now(CLOCK_MONOTONIC_RAW);
+		const double raw_minus_boot = now - Now(CLOCK_BOOTTIME);
 		q3s::PassthroughFrameMeta meta[2] = {};
 		float universe_from_head[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
-		const double t0 = fr.timestamp_ns[0] * 1e-9 + fr.exposure_s[0] * 0.5 + mono_minus_boot;
+		const double t0 = fr.timestamp_ns[0] * 1e-9 + fr.exposure_s[0] * 0.5 + raw_minus_boot;
 		vr::TrackedDevicePose_t pose;
 		ovr.system->GetDeviceToAbsoluteTrackingPose(origin, (float)(t0 - now), &pose, 1);
 		if (pose.bPoseIsValid)
@@ -688,7 +690,7 @@ int main()
 			DmaSync(dst.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 			DmaSync(cam.fds[c * geom.nbuffers + i], DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
 			q3s::PassthroughFrameMeta &m = meta[c];
-			m.time = fr.timestamp_ns[c] * 1e-9 + fr.exposure_s[c] * 0.5 + mono_minus_boot;
+			m.time = fr.timestamp_ns[c] * 1e-9 + fr.exposure_s[c] * 0.5 + raw_minus_boot;
 			m.time2 = m.time;
 			m.intrinsics[0] = m.intrinsics[1] = (float)cal[c].f;
 			m.intrinsics[2] = (float)cal[c].cx;
