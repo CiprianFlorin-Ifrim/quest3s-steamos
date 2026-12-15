@@ -263,6 +263,13 @@ mkdir -p "$R/etc/systemd/system/sockets.target.wants"
 ln -sf /etc/systemd/system/q3s-screenshot.socket "$R/etc/systemd/system/sockets.target.wants/q3s-screenshot.socket"
 log "screenshots: q3s-screenshot.socket"
 
+# Horizon's VR clock levels (docs/design/prd-46-power-levels.md): q3s-power pins the GPU and the CPU clusters per state,
+# idle from boot and worn while the SteamVR driver says so; the driver reaches it over /run/q3s-power.sock.
+gcc -O2 -Wall -Wextra -Werror -o "$R/usr/lib/q3s/q3s-power" "$SRC/tools/power/q3s-power.c"
+install -m 644 "$SRC/systemd/q3s-power.service" "$R/etc/systemd/system/"
+ln -sf /etc/systemd/system/q3s-power.service "$R/etc/systemd/system/multi-user.target.wants/q3s-power.service"
+log "clock levels: q3s-power.service"
+
 # Bluetooth (task 37): the QCA6490 through Meta's btpower and BlueZ (systemd/q3s-bluetooth.service). q3s-bt is built
 # here for the headset (the build container is arm64, as the headset). The kernel finds Meta's Bluetooth firmware
 # through links to the vendor partition, so Meta's files stay on the headset.

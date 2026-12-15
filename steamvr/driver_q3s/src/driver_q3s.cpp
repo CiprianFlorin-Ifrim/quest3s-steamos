@@ -502,6 +502,50 @@ private:
 		worn_ = worn;
 		VRDriverInput()->UpdateBooleanComponent(proximity_, worn, 0.0);
 		Log("q3s: the headset is %s\n", worn ? "worn" : "not worn");
+		ReportPower();
+	}
+
+	// Horizon's VR clock levels (tools/power/q3s-power.c, prd-46): q3s-power pins the GPU and the CPU clusters at the
+	// worn levels while this driver says worn on /run/q3s-power.sock, and goes back to its idle levels when the
+	// connection closes (SteamVR stops or crashes). Tracking thread only: called from SetWorn and once a second.
+	void ReportPower()
+	{
+		if (power_sock_ >= 0) {
+			pollfd pf = { power_sock_, POLLIN, 0 };
+			char c;
+			if (poll(&pf, 1, 0) == 1 && ((pf.revents & (POLLHUP | POLLERR)) || recv(power_sock_, &c, 1, MSG_DONTWAIT) <= 0)) {
+				close(power_sock_);
+				power_sock_ = -1;
+			}
+		}
+		if (power_sock_ < 0) {
+			const int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+			sockaddr_un a = {};
+			a.sun_family = AF_UNIX;
+			snprintf(a.sun_path, sizeof(a.sun_path), "%s", kPowerSocket);
+			if (s < 0 || connect(s, (const sockaddr *)&a, sizeof(a)) < 0) {
+				if (!power_failed_logged_)
+					Log("q3s: clock levels: %s: %s; the governors keep the clocks\n", kPowerSocket, strerror(errno));
+				power_failed_logged_ = true;
+				if (s >= 0)
+					close(s);
+				return;
+			}
+			power_sock_ = s;
+			power_sent_ = -1;
+			power_failed_logged_ = false;
+		}
+		const int state = worn_ ? 1 : 0;
+		if (state == power_sent_)
+			return;
+		const char c = state ? '1' : '0';
+		if (send(power_sock_, &c, 1, MSG_NOSIGNAL | MSG_DONTWAIT) == 1) {
+			power_sent_ = state;
+			Log("q3s: clock levels: %s\n", state ? "worn" : "idle");
+		} else {
+			close(power_sock_);
+			power_sock_ = -1;
+		}
 	}
 
 	// One presence message from the bridge; false when what is waiting is not one (the bridge is gone).
@@ -643,6 +687,12 @@ private:
 		uint64_t pushed = 0, skipped = 0;
 		double age_sum = 0, report_at = 0, report_start = 0;
 		while (running_) {
+			timespec mono;
+			clock_gettime(CLOCK_MONOTONIC, &mono);
+			if (mono.tv_sec >= power_check_at_) {
+				ReportPower();
+				power_check_at_ = mono.tv_sec + 1;
+			}
 			if (sock < 0) {
 				sock = Connect(&map, &data, &msg);
 				if (sock < 0) {
@@ -745,11 +795,16 @@ private:
 			munmap((void *)map, msg.map_size);
 			close(sock);
 		}
+		if (power_sock_ >= 0) {   // q3s-power goes back to its idle levels
+			close(power_sock_);
+			power_sock_ = -1;
+		}
 	}
 
 	std::atomic<bool> running_{false}, tracked_{false};
 	static constexpr int kActionKey = 227;   // KEY_SWITCHVIDEOMODE
 	static constexpr const char *kScreenshotSocket = "/run/q3s-screenshot.sock";   // systemd/q3s-screenshot.socket
+	static constexpr const char *kPowerSocket = "/run/q3s-power.sock";             // systemd/q3s-power.service
 	static inline std::atomic<bool> screenshot_busy_{false};
 	static constexpr double kWakeDegrees = 15.0, kWakeMetres = 0.10;   // picked up, see TrackingThread
 	static constexpr double kTapSeconds = 1.0;   // shorter than SteamVR's quickrecenter long press (1 s): a tap
@@ -763,6 +818,9 @@ private:
 	uint32_t id_ = k_unTrackedDeviceIndexInvalid;
 	VRInputComponentHandle_t proximity_ = k_ulInvalidInputComponentHandle;
 	bool worn_ = true;   // /proximity as last reported
+	int power_sock_ = -1, power_sent_ = -1;   // q3s-power link and the state last sent (tracking thread only)
+	time_t power_check_at_ = 0;
+	bool power_failed_logged_ = false;
 	Display display_;
 };
 
