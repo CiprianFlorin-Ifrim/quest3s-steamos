@@ -13,7 +13,8 @@
 // (q3s-passthrough.service). OpenVR's client library is SteamVR's own, opened at run time.
 // Options (environment, for alignment checks): Q3S_PT_CAMERA_GL=1 gives the camera frame in OpenGL axes (y up,
 // z back) instead of Meta's (y down, z forward); Q3S_PT_UNIVERSE=standing|seated|raw (default raw);
-// Q3S_PT_GAMMA=<value> sets the metadata gamma (default 1).
+// Q3S_PT_GAMMA=<value> sets the metadata gamma (default 1); Q3S_PT_GAIN=<0..1> fixes the gain field, which sets
+// the strength of the compositor's filter pass (0 turns the pass off; default: from the frame's gain).
 #include "camera_passthrough.h"
 #include "openvr.h"
 #include "q3s_camera.h"
@@ -506,6 +507,7 @@ int main()
 	                                           : !strcmp(uni, "seated")   ? vr::TrackingUniverseSeated
 	                                                                      : vr::TrackingUniverseStanding;
 	const float gamma = getenv("Q3S_PT_GAMMA") ? (float)atof(getenv("Q3S_PT_GAMMA")) : 1.0f;
+	const float fixed_gain = getenv("Q3S_PT_GAIN") ? (float)atof(getenv("Q3S_PT_GAIN")) : -1.0f;
 
 	CameraSource cam;
 	while (!g_stop && !cam.Connect())
@@ -700,7 +702,8 @@ int main()
 			memcpy(m.m90, universe_from_head, sizeof m.m90);
 			Mul34(universe_from_head, head_from_camera[c], m.m30);
 			m.gamma = gamma;
-			m.gain = (float)((std::min(std::max(fr.gain[c], 1.0), 4.0) - 1.0) / 3.0);
+			m.gain = fixed_gain >= 0 ? std::min(fixed_gain, 1.0f)
+			                          : (float)((std::min(std::max(fr.gain[c], 1.0), 4.0) - 1.0) / 3.0);
 			ovr.pt->SetFrameMetadata(q3s::PT_CameraPassthrough, c, b, &m);
 		}
 		int pr0 = ovr.pt->PublishFrame(q3s::PT_CameraPassthrough, 0, b);
