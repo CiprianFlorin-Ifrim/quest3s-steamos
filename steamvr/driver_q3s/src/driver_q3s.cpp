@@ -47,6 +47,16 @@ using namespace vr;
 
 static_assert(Eye_Left == lens::kLeftEye && Eye_Right == lens::kRightEye, "lens.h eye index");
 
+// SteamVR's internal chaperone interface for drivers, IVRChaperoneServerDriver_XXX (not in Valve's SDK; read from
+// vrserver and the Frame's driver_cv, docs/design/prd-45-play-space.md). Only its first method is declared: switch
+// to a universe, creating it when it is new, with the flag the Frame's driver passes at start. Declared outside the
+// anonymous namespace: inside it, GCC sees that nothing overrides the method and compiles the call into a call to
+// __cxa_pure_virtual, which aborted vrserver (task 45.4).
+class IChaperoneServerDriver {
+public:
+	virtual void SwitchToUniverse(uint64_t universe, bool flag) = 0;
+};
+
 namespace {
 
 constexpr float kRefreshHz = 90.0f;
@@ -123,6 +133,7 @@ Photons Compute(const Panel &p)
 // space is raised by this height, so that a headset started on the head is at about standing height.
 constexpr double kOriginHeight = 1.6;   // until the tracker's floor arrives (task 45)
 constexpr double kFloorStep = 0.02;      // floor changes below this are left out
+constexpr uint64_t kDummyUniverse = 424242;   // driver_cv's chaperone universe while it has no relocalized room map
 constexpr double kStaleSeconds = 0.25;   // no new state for this long: tracking is reported out of range
 
 void Log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -269,6 +280,61 @@ public:
 	// The hand devices (task 33): the tracking thread asks the bridge for the hand region and hands it over.
 	void SetHands(hands::Hands *h) { hands_ = h; }
 	double OriginHeight() const { return origin_height_.load(std::memory_order_relaxed); }
+
+	// SteamVR's chaperone universe as the Frame's driver_cv sets it while it has no relocalized room map (always the
+	// case here: Meta's maps are not kept across boots): its fixed dummy universe, so the recenter and SteamVR's room
+	// setup have a universe to work in. Called once from vrserver's frame after head tracking is live: the same call
+	// from Activate, as driver_cv makes it, ended in a pure virtual call in vrserver (task 45.4).
+	void UpdateUniverse()
+	{
+		if (universe_set_ || id_ == k_unTrackedDeviceIndexInvalid || !tracked_.load(std::memory_order_relaxed))
+			return;
+		universe_set_ = true;
+		EnsureChaperoneFile();
+		PropertyContainerHandle_t c = VRProperties()->TrackedDeviceToPropertyContainer(id_);
+		VRProperties()->SetUint64Property(c, Prop_CurrentUniverseId_Uint64, kDummyUniverse);
+		EVRInitError err = VRInitError_None;
+		if (auto *chap = static_cast<IChaperoneServerDriver *>(VRDriverContext()->GetGenericInterface("IVRChaperoneServerDriver_XXX", &err))) {
+			chap->SwitchToUniverse(kDummyUniverse, false);
+			Log("q3s: chaperone universe %llu (as the Frame without a room map)\n", (unsigned long long)kDummyUniverse);
+		} else {
+			Log("q3s: no chaperone server interface (%d); SteamVR keeps no universe\n", (int)err);
+		}
+	}
+
+	// SteamVR keeps each universe's zero poses and play area in ~/.config/openvr/config/chaperone_info.vrchap. Without
+	// that file the switch above succeeds, but Steam's client then crashed twice within 5 s (task 45.4); with a file
+	// that holds the universe it runs on. So a first file is written when there is none: universe 424242, standing and
+	// seated at the origin (driver space, whose height is the tracker's floor), a 2 x 2 m play area with walls. SteamVR
+	// updates it from then on (recenter, room setup).
+	static void EnsureChaperoneFile()
+	{
+		const char *home = getenv("HOME");
+		if (!home)
+			return;
+		char path[512];
+		snprintf(path, sizeof(path), "%s/.config/openvr/config/chaperone_info.vrchap", home);
+		if (access(path, F_OK) == 0)
+			return;
+		FILE *f = fopen(path, "w");
+		if (!f) {
+			Log("q3s: cannot write %s: %s\n", path, strerror(errno));
+			return;
+		}
+		fprintf(f, "{\n\t\"jsonid\" : \"chaperone_info\",\n\t\"universes\" : [\n\t\t{\n"
+		           "\t\t\t\"collision_bounds\" : [\n"
+		           "\t\t\t\t[ [ -1.0, 0.0, -1.0 ], [ -1.0, 2.43, -1.0 ], [ 1.0, 2.43, -1.0 ], [ 1.0, 0.0, -1.0 ] ],\n"
+		           "\t\t\t\t[ [ 1.0, 0.0, -1.0 ], [ 1.0, 2.43, -1.0 ], [ 1.0, 2.43, 1.0 ], [ 1.0, 0.0, 1.0 ] ],\n"
+		           "\t\t\t\t[ [ 1.0, 0.0, 1.0 ], [ 1.0, 2.43, 1.0 ], [ -1.0, 2.43, 1.0 ], [ -1.0, 0.0, 1.0 ] ],\n"
+		           "\t\t\t\t[ [ -1.0, 0.0, 1.0 ], [ -1.0, 2.43, 1.0 ], [ -1.0, 2.43, -1.0 ], [ -1.0, 0.0, -1.0 ] ]\n"
+		           "\t\t\t],\n\t\t\t\"play_area\" : [ 2.0, 2.0 ],\n"
+		           "\t\t\t\"seated\" : { \"translation\" : [ 0.0, 0.0, 0.0 ], \"yaw\" : 0.0 },\n"
+		           "\t\t\t\"standing\" : { \"translation\" : [ 0.0, 0.0, 0.0 ], \"yaw\" : 0.0 },\n"
+		           "\t\t\t\"universeID\" : \"%llu\"\n\t\t}\n\t],\n\t\"version\" : 5\n}\n",
+		        (unsigned long long)kDummyUniverse);
+		fclose(f);
+		Log("q3s: wrote a first chaperone file for universe %llu\n", (unsigned long long)kDummyUniverse);
+	}
 
 	// Before the first tracked state: connected, no pose yet. A fixed pose here would lock the world to the
 	// user's head while Meta's tracking starts.
@@ -884,6 +950,7 @@ private:
 	bool worn_ = true;   // /proximity as last reported
 	std::atomic<double> origin_height_{kOriginHeight};   // the tracking origin's height above the floor
 	hands::Hands *hands_ = nullptr;
+	bool universe_set_ = false;   // UpdateUniverse ran (vrserver's frame thread only)
 	bool have_floor_ = false;                             // origin_height_ comes from the tracker
 	int power_sock_ = -1, power_sent_ = -1;   // q3s-power link and the state last sent (tracking thread only)
 	time_t power_check_at_ = 0;
@@ -915,6 +982,7 @@ public:
 	{
 		hmd_.UpdatePose();
 		hmd_.UpdateTiming();
+		hmd_.UpdateUniverse();
 		hands_.Frame(hmd_.OriginHeight());
 		VREvent_t event;
 		while (VRServerDriverHost()->PollNextEvent(&event, sizeof(event))) {
