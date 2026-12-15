@@ -98,12 +98,13 @@ SteamOS boots from memory with `fastboot boot`, with its root file system and ho
 | Link to the Mac | The root and home reconnect by themselves after a drop of the USB link; suspend is refused while they come over the link, and the serial console runs from memory |
 | Crash files | A core file for every crash, kept 7 days in `/var/lib/q3s/cores` |
 | Audio | The speakers play SteamOS's sound (PipeWire sink "Quest 3S Speakers" through Meta's audio HAL in the Android base); the microphones wait for a decision on Meta's sensor lock, which gates them in TrustZone |
-| Cameras | The colour cameras feed SteamVR's room view through its own passthrough interface, as XRService does on the Frame (q3s-cambridge in the Android base, q3s-passthrough in the session); the cameras run only while the room view is on. The picture and its alignment are not checked yet |
+| Cameras | The colour cameras feed SteamVR's room view through its own passthrough interface, as XRService does on the Frame (q3s-cambridge in the Android base, q3s-passthrough in the session): the dashboard's Room View button is enabled, and the compositor takes the frames at the camera rate, about 15 ms after capture; the cameras run only while the room view is on. The picture and its alignment are not checked yet |
 | Floor | SteamVR's floor is the tracker's own floor estimate, so heights are above the real floor in every session; recenter and room setup wait for a chaperone universe |
-| Mains frequency | The cameras and the tracker follow Meta's flicker sensor (50 or 60 Hz) a few seconds after start |
+| Mains frequency | The cameras and the tracker follow Meta's flicker sensor (50 or 60 Hz); from the second boot on the measured value is used from the start |
 | IPD | The IPD panel; the lens model per IPD stop is being checked |
 | Controllers | Quest Pro controllers cannot pair with the 3S (its firmware refuses them); the 3S's own Touch Plus controllers are being ported without a controller at hand |
-| Hands, sleep, room memory | Not yet (designs in `docs/design/`) |
+| Hands | Two SteamVR hand devices on Meta's hand tracking: the wrist pose, a pinch as the trigger and the dashboard laser from the hand; the fingers show SteamVR's open reference hand for now. Not checked with a hand in view yet, and not in a root image yet |
+| Sleep, room memory | Not yet (designs in `docs/design/`) |
 
 ## 6. Running
 
