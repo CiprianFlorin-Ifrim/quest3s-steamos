@@ -13,6 +13,8 @@
 //   /data/vendor/wifi /var/lib/q3s/android/data/vendor/wifi, kept across boots as Android keeps /data: Qualcomm's
 //                     cnss-daemon stores what it learns there (the list of access points with power save
 //                     problems, calibration files when the firmware asks for them)
+//   /data/vendor/q3s  /var/lib/q3s/android/data/vendor/q3s, kept the same way: the preferences that Meta's services
+//                     write to q3s-standins' preferences service (Horizon keeps them in /data too)
 //   /persist /mnt/vendor/persist                 SteamOS's /persist, which is mounted read only
 //   /vendor/firmware /odm/firmware /system/etc/firmware   filtered: no SyncBoss, controller or update images
 //   /system /vendor /odm etc/vintf/manifest   filtered: HALs the base never runs are not declared
@@ -558,6 +560,26 @@ static void led_sysfs(void)
 	printf("LED files given to system: %d\n", n);
 }
 
+// The user's mains frequency for Meta's camera stack (task 63, docs/design/prd-63-mains-frequency.md): the value in
+// SteamOS's /etc/q3s/mains-frequency (50 or 60), when the user wrote one, goes to the supervisor (Q3S_MAINS_USER_HZ),
+// which makes it the property ro.q3s.mains_frequency_user for q3s-standins' preferences service, as Horizon's user
+// setting. The time zone is not used: SteamOS keeps its default zone (America/Los_Angeles) until the user changes it.
+static void set_mains_frequency(void)
+{
+	int user = 0;
+	FILE *f = fopen("/etc/q3s/mains-frequency", "r");
+	if (f) {
+		if (fscanf(f, "%d", &user) != 1 || (user != 50 && user != 60)) user = 0;
+		fclose(f);
+	}
+	if (user) {
+		char v[8];
+		snprintf(v, sizeof(v), "%d", user);
+		setenv("Q3S_MAINS_USER_HZ", v, 1);
+		printf("q3s-androidbase: mains frequency %d Hz from /etc/q3s/mains-frequency\n", user);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 5) { fprintf(stderr, "usage: q3s-androidbase <slot suffix> <root dir> <tools dir> <program> [args...]\n"); return 2; }
@@ -586,6 +608,7 @@ int main(int argc, char **argv)
 	do_mount("tmpfs", at("/dev"), "tmpfs", MS_NOSUID, "mode=0755");
 	tmpfs(at("/data"), "mode=0771");
 	persistent_dir("/data/vendor/wifi", 0770, 1010, 1010);   // wifi:wifi 0770, as Meta's init.anorak.rc makes it
+	persistent_dir("/data/vendor/q3s", 0770, 1000, 1000);    // system: q3s-standins' preferences
 	tmpfs(at("/vision"), "mode=0771");
 	tmpfs(at("/linkerconfig"), "mode=0755");
 	tmpfs(at("/mnt"), "mode=0755");
@@ -679,6 +702,8 @@ int main(int argc, char **argv)
 	mount_apex("com.android.vndk.current", vndk[0] ? vndk : NULL);
 	fprintf(apex_info, "</apex-info-list>\n");
 	fclose(apex_info);
+
+	set_mains_frequency();   // from SteamOS's /etc, before the chroot hides it
 
 	if (chroot(root) < 0) die("chroot");
 	if (chdir("/") < 0) die("chdir");

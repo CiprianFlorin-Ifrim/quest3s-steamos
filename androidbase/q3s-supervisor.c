@@ -853,6 +853,9 @@ int main(int argc, char **argv)
 	for (size_t i = 0; i < sizeof(propfiles) / sizeof(propfiles[0]); i++) nprops += load_prop_file(propfiles[i]);
 	const char *slot = getenv("Q3S_SLOT_SUFFIX");   // from q3s-androidbase, as Android's init has it from bootconfig
 	if (slot && prop_set("ro.boot.slot_suffix", slot)) slog("ro.boot.slot_suffix not set");
+	// The user's mains frequency setting (q3s-androidbase, from /etc/q3s/mains-frequency), for q3s-standins.
+	const char *user_hz = getenv("Q3S_MAINS_USER_HZ");
+	if (user_hz && prop_set("ro.q3s.mains_frequency_user", user_hz)) slog("ro.q3s.mains_frequency_user not set");
 	load_config(argv[1]);
 	prop_set("ro.property_service.version", "2");
 	slog("properties: %d from build.prop files", nprops);

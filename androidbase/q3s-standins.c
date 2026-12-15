@@ -1,6 +1,7 @@
 // q3s-standins: small native stand-ins for the Android and Meta services that Meta's sensors and tracking
 // services wait for, where the real service must not run here or needs the Java framework. One process, one
-// binder thread pool. Each stand-in answers only with fixed, harmless values and writes nothing anywhere.
+// binder thread pool. Each stand-in answers only with fixed, harmless values and writes nothing anywhere, except the
+// preferences service, which keeps its values in /data/vendor/q3s as Horizon's keeps them in /data.
 //
 //   vendor.oculus.hardware.maintenanceboot.IMaintenanceBoot/default
 //       Meta's maintenance-boot HAL writes thresholds and flags into the misc partition. The stand-in reports
@@ -32,6 +33,13 @@
 //       libinsights whether an event is "in verification", and libinsights looks the service up each time it has
 //       no list, which cost 5 s per step when it was missing. The verification list is empty, no event is allowed,
 //       and every event, exposure and session call is accepted and dropped.
+//   PreferencesService (vros.preferences.IPreferencesService)
+//       Meta's preferences service (Horizon's system services), read through the OS SDK's preferences manager by
+//       trackingfidelityservice (the mains frequency for the cameras, task 63) and trackingservice (travel mode).
+//       Typed values, kept across boots in /data/vendor/q3s/preferences (SteamOS's /var/lib/q3s/android), so the
+//       last measured mains frequency is there before the cameras start, as on Horizon; listeners are told of
+//       changes. The user's own frequency (ro.q3s.mains_frequency_user, from SteamOS's /etc/q3s/mains-frequency)
+//       sets electric_grid_line_frequency, Horizon's user setting.
 //   OVRRemoteService (oculus.internal.remote.IRemoteService)
 //       Meta's controller service (system server). No supported or paired devices yet, callbacks accepted,
 //       an event descriptor that never fires. Pairing, unpairing and update checks are refused; OTA, Wi-Fi
@@ -57,6 +65,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/system_properties.h>
 
 // Platform parts of libbinder_ndk that the NDK headers do not declare (LL-NDK and APEX symbols).
 static binder_status_t (*sm_add)(AIBinder *, const char *);
@@ -654,6 +663,292 @@ static binder_status_t telemetry_tx(AIBinder *b, transaction_code_t code, const 
 	}
 }
 
+// ---- vros.preferences.IPreferencesService (codes from BpPreferencesService in Meta's libossdk.oculus.so) ----
+
+enum {
+	PS_SET_INTEGER = 1, PS_SET_DOUBLE, PS_SET_STRING, PS_SET_LONG, PS_SET_BOOLEAN, PS_SET_FLOAT,
+	PS_GET_INTEGER, PS_GET_DOUBLE, PS_GET_STRING, PS_GET_LONG, PS_GET_BOOLEAN, PS_GET_FLOAT,
+	PS_SET_INTEGER_CURRENT, PS_SET_DOUBLE_CURRENT, PS_SET_STRING_CURRENT, PS_SET_LONG_CURRENT, PS_SET_BOOLEAN_CURRENT, PS_SET_FLOAT_CURRENT,
+	PS_GET_INTEGER_CURRENT, PS_GET_DOUBLE_CURRENT, PS_GET_STRING_CURRENT, PS_GET_LONG_CURRENT, PS_GET_BOOLEAN_CURRENT, PS_GET_FLOAT_CURRENT,
+	PS_GET_TYPE,
+	PS_SET_INTEGER_USER, PS_SET_DOUBLE_USER, PS_SET_STRING_USER, PS_SET_LONG_USER, PS_SET_BOOLEAN_USER, PS_SET_FLOAT_USER,
+	PS_GET_INTEGER_USER, PS_GET_DOUBLE_USER, PS_GET_STRING_USER, PS_GET_LONG_USER, PS_GET_BOOLEAN_USER, PS_GET_FLOAT_USER,
+	PS_RESET, PS_REGISTER_LISTENER, PS_UNREGISTER_LISTENER, PS_PROFILE,
+};
+// The value types in the order the calls name them in each group (integer, double, string, long, boolean, float).
+enum { PT_INTEGER, PT_DOUBLE, PT_STRING, PT_LONG, PT_BOOLEAN, PT_FLOAT };
+static const char *const kPrefTypeName[] = { "integer", "double", "string", "long", "boolean", "float" };
+
+#define MAX_PREFS 64
+#define MAX_PREF_LISTENERS 16
+#define MAX_LISTENER_KEYS 16
+struct pref { char *key; int type; int64_t i; double d; char *s; };   // i holds integer, long and boolean
+struct pref_listener { AIBinder *binder; char *keys[MAX_LISTENER_KEYS]; int nkeys; };   // no keys: every key
+static pthread_mutex_t pref_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct pref prefs[MAX_PREFS];
+static struct pref_listener pref_listeners[MAX_PREF_LISTENERS];
+static AIBinder_Class *pref_listener_class;
+
+#define PREFS_FILE "/data/vendor/q3s/preferences"
+
+// Keep the values in the file, one per line: type, key, value (tab separated), written to a new file and renamed,
+// so a crash leaves the old or the new list. Strings with tabs or line breaks are not kept. With pref_lock held.
+static void prefs_save(void)
+{
+	FILE *f = fopen(PREFS_FILE ".new", "we");
+	if (!f) { fprintf(stderr, "q3s-standins: %s: %s\n", PREFS_FILE ".new", strerror(errno)); return; }
+	for (int i = 0; i < MAX_PREFS; i++) {
+		const struct pref *p = &prefs[i];
+		if (!p->key || strpbrk(p->key, "\t\n")) continue;
+		if (p->type == PT_STRING) { if (!strpbrk(p->s, "\t\n")) fprintf(f, "%d\t%s\t%s\n", p->type, p->key, p->s); }
+		else if (p->type == PT_DOUBLE || p->type == PT_FLOAT) fprintf(f, "%d\t%s\t%.17g\n", p->type, p->key, p->d);
+		else fprintf(f, "%d\t%s\t%lld\n", p->type, p->key, (long long)p->i);
+	}
+	if (fflush(f) || fsync(fileno(f)) || fclose(f) || rename(PREFS_FILE ".new", PREFS_FILE))
+		fprintf(stderr, "q3s-standins: %s not written: %s\n", PREFS_FILE, strerror(errno));
+}
+
+static struct pref *pref_find(const char *key)   // with pref_lock held
+{
+	for (int i = 0; i < MAX_PREFS; i++)
+		if (prefs[i].key && !strcmp(prefs[i].key, key)) return &prefs[i];
+	return NULL;
+}
+
+// Tell the listeners of a key that it changed: onChanged(vector<String16>), code 1, one way. With pref_lock held;
+// a listener whose process died is dropped.
+static void pref_notify(const char *key)
+{
+	for (int i = 0; i < MAX_PREF_LISTENERS; i++) {
+		struct pref_listener *l = &pref_listeners[i];
+		if (!l->binder) continue;
+		bool wants = l->nkeys == 0;
+		for (int k = 0; k < l->nkeys && !wants; k++) wants = !strcmp(l->keys[k], key);
+		if (!wants) continue;
+		AParcel *in = NULL, *out = NULL;
+		if (AIBinder_prepareTransaction(l->binder, &in) != STATUS_OK) continue;
+		AParcel_writeInt32(in, 1);
+		AParcel_writeString(in, key, (int32_t)strlen(key));
+		binder_status_t r = AIBinder_transact(l->binder, 1, &in, &out, FLAG_ONEWAY);
+		if (out) AParcel_delete(out);
+		if (r == STATUS_DEAD_OBJECT) {
+			AIBinder_decStrong(l->binder);
+			for (int k = 0; k < l->nkeys; k++) free(l->keys[k]);
+			memset(l, 0, sizeof(*l));
+		}
+	}
+}
+
+// Store a value (with pref_lock held) and tell the listeners when it changed.
+static void pref_store(const char *key, int type, int64_t i, double d, const char *str)
+{
+	struct pref *p = pref_find(key);
+	if (!p) {
+		for (int k = 0; k < MAX_PREFS && !p; k++)
+			if (!prefs[k].key) p = &prefs[k];
+		if (!p) { fprintf(stderr, "q3s-standins: preferences full, %s dropped\n", key); return; }
+		p->key = strdup(key);
+		p->type = -1;
+	}
+	bool changed = p->type != type || p->i != i || p->d != d || (type == PT_STRING && (!p->s || strcmp(p->s, str ? str : "")));
+	free(p->s);
+	p->s = type == PT_STRING ? strdup(str ? str : "") : NULL;
+	p->type = type;
+	p->i = i;
+	p->d = d;
+	if (changed) {
+		pref_notify(key);
+		prefs_save();
+	}
+}
+
+// A failed read or call: an AIDL exception, as a client sees a refusal. The callers fall back to their defaults.
+static binder_status_t pref_fail(AParcel *out, binder_exception_t ex)
+{
+	AStatus *st = AStatus_fromExceptionCode(ex);
+	binder_status_t r = AParcel_writeStatusHeader(out, st);
+	AStatus_delete(st);
+	return r;
+}
+
+static binder_status_t pref_get(AParcel *out, const char *key, int type)
+{
+	pthread_mutex_lock(&pref_lock);
+	struct pref *p = key ? pref_find(key) : NULL;
+	binder_status_t r;
+	bool numeric = p && p->type != PT_STRING && type != PT_STRING;
+	if (!p || (!numeric && p->type != type)) {
+		pthread_mutex_unlock(&pref_lock);
+		printf("q3s-standins: preference %s (%s) not set\n", key ? key : "?", kPrefTypeName[type]);
+		fflush(stdout);
+		return pref_fail(out, EX_ILLEGAL_ARGUMENT);
+	}
+	double d = (p->type == PT_DOUBLE || p->type == PT_FLOAT) ? p->d : (double)p->i;
+	int64_t i = (p->type == PT_DOUBLE || p->type == PT_FLOAT) ? (int64_t)p->d : p->i;
+	char *str = p->s ? strdup(p->s) : NULL;
+	pthread_mutex_unlock(&pref_lock);
+	printf("q3s-standins: preference %s read as %s\n", key, kPrefTypeName[type]);
+	fflush(stdout);
+	if ((r = reply_ok(out))) { free(str); return r; }
+	switch (type) {
+	case PT_INTEGER: r = AParcel_writeInt32(out, (int32_t)i); break;
+	case PT_LONG: r = AParcel_writeInt64(out, i); break;
+	case PT_BOOLEAN: r = AParcel_writeBool(out, i != 0); break;
+	case PT_DOUBLE: r = AParcel_writeDouble(out, d); break;
+	case PT_FLOAT: r = AParcel_writeFloat(out, (float)d); break;
+	default: r = AParcel_writeString(out, str, (int32_t)strlen(str)); break;
+	}
+	free(str);
+	return r;
+}
+
+// A set call: the value of the call's type, then the user id for the per-user calls (ignored: one user).
+static binder_status_t pref_set(const AParcel *in, AParcel *out, const char *key, int type)
+{
+	int32_t i32 = 0;
+	int64_t i64 = 0;
+	bool b = false;
+	double d = 0;
+	float f = 0;
+	char *str = NULL;
+	switch (type) {
+	case PT_INTEGER: AParcel_readInt32(in, &i32); i64 = i32; break;
+	case PT_LONG: AParcel_readInt64(in, &i64); break;
+	case PT_BOOLEAN: AParcel_readBool(in, &b); i64 = b; break;
+	case PT_DOUBLE: AParcel_readDouble(in, &d); break;
+	case PT_FLOAT: AParcel_readFloat(in, &f); d = f; break;
+	default: str = read_string(in); break;
+	}
+	if (!key) { free(str); return pref_fail(out, EX_ILLEGAL_ARGUMENT); }
+	printf("q3s-standins: preference %s set (%s)\n", key, kPrefTypeName[type]);
+	fflush(stdout);
+	pthread_mutex_lock(&pref_lock);
+	pref_store(key, type, i64, d, str);
+	pthread_mutex_unlock(&pref_lock);
+	free(str);
+	return reply_ok(out);
+}
+
+static binder_status_t prefs_tx(AIBinder *b, transaction_code_t code, const AParcel *in, AParcel *out)
+{
+	(void)b;
+	binder_status_t r;
+	if (code >= PS_SET_INTEGER && code <= PS_GET_FLOAT_USER && code != PS_GET_TYPE) {
+		// Three groups of six setters and six getters (plain, Current, User), each in the order of the value types.
+		unsigned int g = code < PS_GET_TYPE ? code - PS_SET_INTEGER : code - PS_SET_INTEGER - 1;
+		unsigned int in_group = g % 12;
+		char *key = read_string(in);
+		if (in_group < 6) r = pref_set(in, out, key, (int)in_group);
+		else r = pref_get(out, key, (int)in_group - 6);
+		free(key);
+		return r;
+	}
+	switch (code) {
+	case PS_GET_TYPE: {   // the type numbering of Meta's service is not known: refused, and logged to learn who asks
+		char *key = read_string(in);
+		printf("q3s-standins: preference type of %s asked, refused\n", key ? key : "?");
+		fflush(stdout);
+		free(key);
+		return pref_fail(out, EX_UNSUPPORTED_OPERATION);
+	}
+	case PS_RESET: {
+		char *key = read_string(in);
+		pthread_mutex_lock(&pref_lock);
+		struct pref *p = key ? pref_find(key) : NULL;
+		if (p) {
+			free(p->key);
+			free(p->s);
+			memset(p, 0, sizeof(*p));
+			pref_notify(key);
+			prefs_save();
+		}
+		pthread_mutex_unlock(&pref_lock);
+		free(key);
+		return reply_ok(out);
+	}
+	case PS_REGISTER_LISTENER: {   // (IPreferencesListener, vector<String16> keys, bool)
+		AIBinder *l = NULL;
+		int32_t n = 0;
+		if (AParcel_readStrongBinder(in, &l) != STATUS_OK || !l) return pref_fail(out, EX_NULL_POINTER);
+		if (!AIBinder_associateClass(l, pref_listener_class)) { AIBinder_decStrong(l); return pref_fail(out, EX_ILLEGAL_ARGUMENT); }
+		AParcel_readInt32(in, &n);
+		pthread_mutex_lock(&pref_lock);
+		struct pref_listener *slot = NULL;
+		for (int i = 0; i < MAX_PREF_LISTENERS && !slot; i++)
+			if (!pref_listeners[i].binder) slot = &pref_listeners[i];
+		if (slot) {
+			slot->binder = l;
+			for (int32_t k = 0; k < n; k++) {
+				char *key = read_string(in);
+				if (key && slot->nkeys < MAX_LISTENER_KEYS) slot->keys[slot->nkeys++] = key;
+				else free(key);
+			}
+			printf("q3s-standins: preferences listener for %d keys%s%s\n", slot->nkeys, slot->nkeys ? ", first " : "",
+			       slot->nkeys ? slot->keys[0] : "");
+		} else {
+			AIBinder_decStrong(l);
+			printf("q3s-standins: preferences listener refused, list full\n");
+		}
+		fflush(stdout);
+		pthread_mutex_unlock(&pref_lock);
+		return reply_ok(out);
+	}
+	case PS_UNREGISTER_LISTENER: {
+		AIBinder *l = NULL;
+		if (AParcel_readStrongBinder(in, &l) != STATUS_OK || !l) return reply_ok(out);
+		pthread_mutex_lock(&pref_lock);
+		for (int i = 0; i < MAX_PREF_LISTENERS; i++) {
+			struct pref_listener *pl = &pref_listeners[i];
+			if (!pl->binder || pl->binder != l) continue;
+			AIBinder_decStrong(pl->binder);
+			for (int k = 0; k < pl->nkeys; k++) free(pl->keys[k]);
+			memset(pl, 0, sizeof(*pl));
+		}
+		pthread_mutex_unlock(&pref_lock);
+		AIBinder_decStrong(l);
+		return reply_ok(out);
+	}
+	case PS_PROFILE:   // a debugging call of Meta's service
+		return reply_ok(out);
+	default:
+		return STATUS_UNKNOWN_TRANSACTION;
+	}
+}
+
+// The values kept from earlier boots, then the user's mains frequency (q3s-androidbase, through the supervisor's
+// property) as Horizon's user setting. Before the service is registered: no listeners yet.
+static void prefs_load(void)
+{
+	FILE *f = fopen(PREFS_FILE, "re");
+	char line[512];
+	int n = 0;
+	pthread_mutex_lock(&pref_lock);
+	while (f && fgets(line, sizeof(line), f)) {
+		line[strcspn(line, "\n")] = 0;
+		char *t1 = strchr(line, '\t'), *t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+		if (!t2) continue;
+		*t1 = *t2 = 0;
+		int type = atoi(line);
+		const char *key = t1 + 1, *v = t2 + 1;
+		if (type < PT_INTEGER || type > PT_FLOAT || !*key) continue;
+		pref_store(key, type, (type == PT_DOUBLE || type == PT_FLOAT || type == PT_STRING) ? 0 : strtoll(v, NULL, 10),
+			   (type == PT_DOUBLE || type == PT_FLOAT) ? strtod(v, NULL) : 0, type == PT_STRING ? v : NULL);
+		n++;
+	}
+	if (f) fclose(f);
+	char hz[PROP_VALUE_MAX] = "";
+	__system_property_get("ro.q3s.mains_frequency_user", hz);
+	if (atoi(hz) == 50 || atoi(hz) == 60) {
+		pref_store("electric_grid_line_frequency", PT_INTEGER, atoi(hz), 0, NULL);
+	} else {   // the user setting belongs to SteamOS's file: gone there, gone here
+		struct pref *u = pref_find("electric_grid_line_frequency");
+		if (u) { free(u->key); free(u->s); memset(u, 0, sizeof(*u)); prefs_save(); }
+	}
+	pthread_mutex_unlock(&pref_lock);
+	printf("q3s-standins: preferences: %d kept from earlier boots, user mains frequency %s\n", n, hz[0] ? hz : "not set");
+	fflush(stdout);
+}
+
 static void add_service(const char *descriptor, AIBinder_Class_onTransact tx, const char *instance, bool vintf)
 {
 	AIBinder_Class *cls = AIBinder_Class_define(descriptor, on_create, on_destroy, tx);
@@ -678,6 +973,9 @@ int main(void)
 	add_service("oculus.internal.IVrFocusService", focus_tx, "vrfocus", false);
 	add_service("oculus.internal.ISettingsProxy", settings_tx, "settingsproxy", false);
 	add_service("oculus.internal.telemetry.ITelemetryService", telemetry_tx, "TelemetryService", false);
+	pref_listener_class = AIBinder_Class_define("vros.preferences.IPreferencesListener", on_create, on_destroy, no_tx);
+	prefs_load();
+	add_service("vros.preferences.IPreferencesService", prefs_tx, "PreferencesService", false);
 	pthread_t pl;
 	if (pthread_create(&pl, NULL, power_wake_listener, NULL) == 0) pthread_detach(pl);
 	pool_start();
