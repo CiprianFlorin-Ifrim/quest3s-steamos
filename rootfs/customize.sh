@@ -355,6 +355,16 @@ ln -sf /etc/systemd/system/q3s-display-priorities.service "$R/etc/systemd/system
 # The Quest's vrdevice_path: the Frame's map from device names to paths (its version comes with its factory data,
 # not with the image), answering with the Quest's battery, charger, codec and display (rootfs/vrdevice_path).
 install -m 755 "$SRC/rootfs/vrdevice_path" "$R/usr/bin/vrdevice_path"
+# Valve's steam-video-codec-setup.service links /dev/video-dec0 (where Steam's web helper looks for a V4L2 decoder)
+# and /dev/video-enc0 (Steam Link's encoder) to the codec nodes. Here only the encoder link is made: Meta's msm_vidc
+# grants MMAP buffers but cannot map them (mmap fails with ENODEV; only DMABUF buffers work, as Android's codec stack
+# uses them), and Chromium's stateful V4L2 decoder writes the bitstream into MMAP buffers, so the web helper crashed
+# (memcpy to the unmapped buffer) when Steam played a movie. Without the link it decodes in software (task 38.7).
+grep -qx "ExecStart=/bin/bash -c 'ln -fs \`vrdevice_path video_encode\` /dev/video-enc0'" "$R/usr/lib/systemd/system/steam-video-codec-setup.service" ||
+  { echo "steam-video-codec-setup.service: unexpected ExecStart, the drop-in would not match it" >&2; exit 1; }
+mkdir -p "$R/etc/systemd/system/steam-video-codec-setup.service.d"
+printf '[Service]\nExecStart=\nExecStart=/bin/bash -c %s\n' "'ln -fs \`vrdevice_path video_encode\` /dev/video-enc0'" \
+  > "$R/etc/systemd/system/steam-video-codec-setup.service.d/50-q3s-no-mmap-decoder.conf"
 
 # --- 6. The USB link (development) -----------------------------------------------------------------------------
 # The init brings usb0 up at 10.42.0.1; SteamOS keeps it, with a default route through the Mac (tools/usb-internet.sh;
