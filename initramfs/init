@@ -354,6 +354,15 @@ setup_var_etc() {
   fi
   o=$r/var/lib/overlays/etc
   mkdir -p "$o/upper" "$o/work"
+  # Our own units in /etc come from the image: a copy in the upper layer (left by a test on the running system) would
+  # hide every later image's version for good, as a hand-installed q3s-power.service did on 2026-12-15. Such copies go
+  # before the overlay is mounted; whiteouts (a unit masked on purpose) and files the image does not ship stay.
+  for f in "$o/upper/systemd/system/"q3s-* "$o/upper/systemd/system/"*.d/q3s-*.conf; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    rel=${f#"$o/upper/"}
+    [ -f "$r/etc/$rel" ] || continue
+    rm -f "$f" && log "var: stale copy of /etc/$rel in the /etc overlay removed (the image's version applies)"
+  done
   if mount -t overlay overlay -o "index=off,metacopy=off,lowerdir=$r/etc,upperdir=$o/upper,workdir=$o/work" "$r/etc"; then
     log "var: /var from /home/.q3s/var, /etc overlay backed by /var/lib/overlays/etc"
   else
