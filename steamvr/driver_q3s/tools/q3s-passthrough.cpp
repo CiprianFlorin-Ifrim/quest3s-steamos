@@ -605,7 +605,7 @@ int main()
 	// and stops 2 s after it stops asking. Our buffers stay set up in SteamVR throughout.
 	const q3s_cam_config geom = cam.cfg;
 	cam.Close();
-	uint64_t published = 0, skipped_busy = 0, total = 0;
+	uint64_t published = 0, skipped_busy = 0, skipped_stale = 0, total = 0;
 	uint32_t next_buffer = 0;
 	bool was_active = false;
 	double last_active = 0, next_connect = 0, last_report = Now(CLOCK_MONOTONIC);
@@ -627,10 +627,10 @@ int main()
 		if (active)
 			last_active = t;
 		if (t - last_report > 60) {
-			if (published || skipped_busy)
-				Log("last minute: %llu frame pairs published, %llu skipped (no free buffer)\n",
-				    (unsigned long long)published, (unsigned long long)skipped_busy);
-			published = skipped_busy = 0;
+			if (published || skipped_busy || skipped_stale)
+				Log("last minute: %llu frame pairs published, %llu skipped (no free buffer), %llu stale\n",
+				    (unsigned long long)published, (unsigned long long)skipped_busy, (unsigned long long)skipped_stale);
+			published = skipped_busy = skipped_stale = 0;
 			last_report = t;
 		}
 		if (cam.sock >= 0 && !active && t - last_active > 2.0) {
@@ -689,6 +689,11 @@ int main()
 		q3s::PassthroughFrameMeta meta[2] = {};
 		float universe_from_head[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
 		const double t0 = fr.timestamp_ns[0] * 1e-9 + fr.exposure_s[0] * 0.5 + raw_minus_boot;
+		// The first message after a stream start can name a frame from the previous session (seen: 23 s old).
+		if (now - t0 > 0.5) {
+			skipped_stale++;
+			continue;
+		}
 		vr::TrackedDevicePose_t pose;
 		ovr.system->GetDeviceToAbsoluteTrackingPose(origin, (float)(t0 - now), &pose, 1);
 		if (pose.bPoseIsValid)
