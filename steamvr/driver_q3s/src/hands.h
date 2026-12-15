@@ -17,6 +17,12 @@
 // index side at +y on both hands. So SteamVR's root frame in Meta's wrist frame is, as columns X, Y, Z:
 //   left  (-y, -z, +x)    right  (-y, +z, -x)
 // The wrist pose is taken in Meta's tracking space, as the head's (to confirm with a hand in view, prd-33 H1).
+//
+// Pointer: SteamVR's laser follows the device pose's -z, so the device pose is a pointer pose, not the wrist. With
+// driver_q3s.handPointer "aim" (the default) it runs from an estimated shoulder (17 cm to the side and 25 cm below the
+// head, turned with the head's heading) through the knuckles (8 cm along the fingers from the wrist), steadier than
+// the wrist, as Meta's own aim pose does; with "hand" it points along the fingers. The skeleton's root bone carries
+// the wrist relative to that pose, so the hand stays where it is.
 
 // Needs <cmath>, <cstdlib>, <cstring>, <mutex>, <vector>, <sys/mman.h> and q3s_headregion.h, included by driver_q3s.cpp.
 
@@ -25,6 +31,14 @@ namespace hands {
 constexpr int kBones = 31;
 constexpr const char *kSkeletonDir = "/opt/steamvr/resources/skeletons/";
 constexpr float kPinchOn = 0.8f, kPinchOff = 0.6f;
+constexpr float kShoulderSide = 0.17f, kShoulderDown = 0.25f, kKnuckles = 0.08f;
+
+// The head in driver space, for the aim pose: position and its heading on the floor plane.
+struct Head {
+	float p[3];
+	float fwd[2];   // x, z of the unit forward direction (-z of the head) on the floor plane
+	bool valid;
+};
 
 struct Xf {
 	float p[3];
@@ -427,9 +441,14 @@ public:
 			}
 		char mode[32] = {};
 		EVRSettingsError serr = VRSettingsError_None;
+		char pointer[16] = {};
+		EVRSettingsError perr = VRSettingsError_None;
+		VRSettings()->GetString("driver_q3s", "handPointer", pointer, sizeof(pointer), &perr);
+		aim_ = !(perr == VRSettingsError_None && !strcmp(pointer, "hand"));
 		VRSettings()->GetString("driver_q3s", "handSkeleton", mode, sizeof(mode), &serr);
 		mode_ = serr != VRSettingsError_None ? kRetarget : !strcmp(mode, "open") ? kOpen : !strcmp(mode, "angles") ? kAngles : kRetarget;
-		Log("q3s: %s hand skeleton mode %s\n", left_ ? "left" : "right", mode_ == kOpen ? "open" : mode_ == kAngles ? "angles" : "retarget");
+		Log("q3s: %s hand skeleton mode %s, pointer %s\n", left_ ? "left" : "right", mode_ == kOpen ? "open" : mode_ == kAngles ? "angles" : "retarget",
+		    aim_ ? "aim" : "hand");
 		if (have_reference_)
 			VRDriverInput()->CreateSkeletonComponent(c, left_ ? "/input/skeleton/left" : "/input/skeleton/right",
 			                                         left_ ? "/skeleton/hand/left" : "/skeleton/hand/right", "/pose/raw",
@@ -471,7 +490,7 @@ public:
 	}
 
 	// One hand record of Meta's HandTrackingState (Q3S_HAND_SIZE bytes), or nullptr when the region is gone.
-	void Update(const uint8_t *h, double origin_height)
+	void Update(const uint8_t *h, double origin_height, const Head &head)
 	{
 		if (id_ == k_unTrackedDeviceIndexInvalid)
 			return;
@@ -502,14 +521,22 @@ public:
 			pose_.poseIsValid = tracked;
 			pose_.result = tracked ? TrackingResult_Running_OK : TrackingResult_Running_OutOfRange;
 			if (tracked) {
-				float d[4];
-				QMul(q, steam_in_meta_, d);
-				pose_.qRotation.x = d[0];
-				pose_.qRotation.y = d[1];
-				pose_.qRotation.z = d[2];
-				pose_.qRotation.w = d[3];
+				float wrist[4], dev_q[4], dev_p[3];
+				QMul(q, steam_in_meta_, wrist);
+				PointerPose(wrist, p, head, dev_q, dev_p);
+				// The wrist relative to the device pose, for the skeleton's root bone.
+				float inv[4], rel[3];
+				QInv(dev_q, inv);
+				QMul(inv, wrist, root_q_);
 				for (int i = 0; i < 3; i++)
-					pose_.vecPosition[i] = p[i];
+					rel[i] = p[i] - dev_p[i];
+				QRot(inv, rel, root_p_);
+				pose_.qRotation.x = dev_q[0];
+				pose_.qRotation.y = dev_q[1];
+				pose_.qRotation.z = dev_q[2];
+				pose_.qRotation.w = dev_q[3];
+				for (int i = 0; i < 3; i++)
+					pose_.vecPosition[i] = dev_p[i];
 			}
 			pose = pose_;
 		}
@@ -523,6 +550,54 @@ public:
 	}
 
 private:
+	// The device pose: -z along the pointing direction, y up as far as it goes.
+	void PointerPose(const float wrist[4], const float p[3], const Head &head, float q[4], float pos[3]) const
+	{
+		const float fz[3] = { 0, 0, 1 };
+		float fingers[3];
+		QRot(wrist, fz, fingers);
+		if (!aim_ || !head.valid) {
+			const float turn[4] = { 0, 1, 0, 0 };   // 180 degrees about y: -z along the fingers
+			QMul(wrist, turn, q);
+			memcpy(pos, p, 3 * sizeof(float));
+			return;
+		}
+		const float side = left_ ? -kShoulderSide : kShoulderSide;
+		// The head's right on the floor plane (x, z): (-fwd.z, fwd.x); facing -z gives +x.
+		const float right[2] = { -head.fwd[1], head.fwd[0] };
+		const float shoulder[3] = { head.p[0] + right[0] * side, head.p[1] - kShoulderDown, head.p[2] + right[1] * side };
+		float dir[3], n = 0;
+		for (int i = 0; i < 3; i++) {
+			pos[i] = p[i] + fingers[i] * kKnuckles;
+			dir[i] = pos[i] - shoulder[i];
+			n += dir[i] * dir[i];
+		}
+		n = std::sqrt(n);
+		if (n < 1e-4f) {
+			const float turn[4] = { 0, 1, 0, 0 };
+			QMul(wrist, turn, q);
+			return;
+		}
+		float z[3] = { -dir[0] / n, -dir[1] / n, -dir[2] / n }, x[3], y[3];
+		const float up[3] = { 0, 1, 0 };
+		x[0] = up[1] * z[2] - up[2] * z[1];
+		x[1] = up[2] * z[0] - up[0] * z[2];
+		x[2] = up[0] * z[1] - up[1] * z[0];
+		float xn = std::sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+		if (xn < 1e-4f) {   // pointing straight up or down: take x from the heading
+			x[0] = -head.fwd[1];
+			x[1] = 0;
+			x[2] = head.fwd[0];
+			xn = 1;
+		}
+		for (float &c : x)
+			c /= xn;
+		y[0] = z[1] * x[2] - z[2] * x[1];
+		y[1] = z[2] * x[0] - z[0] * x[2];
+		y[2] = z[0] * x[1] - z[1] * x[0];
+		QFromColumns(x, y, z, q);
+	}
+
 	void UpdateSkeleton(const uint8_t *h)
 	{
 		VRBoneTransform_t bones[kBones];
@@ -535,6 +610,10 @@ private:
 			Retarget(h, bones);
 		else if (have_axes_ && mode_ == kAngles)
 			Angles(h, bones);
+		// The root bone and the aux bones (both relative to the device) move with the wrist's offset from the pointer.
+		ApplyRoot(bones[0]);
+		for (int a = 26; a < kBones; a++)
+			ApplyRoot(bones[a]);
 		VRDriverInput()->UpdateSkeletonComponent(skeleton_, VRSkeletalMotionRange_WithoutController, bones, kBones);
 		VRDriverInput()->UpdateSkeletonComponent(skeleton_, VRSkeletalMotionRange_WithController, bones, kBones);
 	}
@@ -634,6 +713,16 @@ private:
 		}
 	}
 
+	void ApplyRoot(VRBoneTransform_t &b) const
+	{
+		const float bq[4] = { b.orientation.x, b.orientation.y, b.orientation.z, b.orientation.w }, bp[3] = { b.position.v[0], b.position.v[1], b.position.v[2] };
+		float q[4], p[3];
+		QMul(root_q_, bq, q);
+		QRot(root_q_, bp, p);
+		b.orientation = { q[3], q[0], q[1], q[2] };
+		b.position = { p[0] + root_p_[0], p[1] + root_p_[1], p[2] + root_p_[2], 1.0f };
+	}
+
 	const bool left_;
 	uint32_t id_ = k_unTrackedDeviceIndexInvalid;
 	std::mutex mu_;
@@ -645,6 +734,8 @@ private:
 	Xf reference_[kBones];
 	float bind_world_[26][4] = {}, meta_rest_world_[kMetaBones][4] = {}, joint_axis_[kJoints][3] = {};
 	enum Mode { kRetarget, kAngles, kOpen } mode_ = kRetarget;
+	bool aim_ = true;
+	float root_q_[4] = { 0, 0, 0, 1 }, root_p_[3] = {};   // the wrist relative to the device pose
 	bool have_reference_ = false, have_meta_rest_ = false, have_axes_ = false, tracked_ = false, pinched_ = false;
 	uint32_t status_ = 0;
 };
@@ -700,6 +791,22 @@ public:
 
 	void Frame(double origin_height)
 	{
+		// The head in driver space (SteamVR's raw pose minus the driver's raise of the origin), for the aim pose.
+		Head head = {};
+		TrackedDevicePose_t hp = {};
+		VRServerDriverHost()->GetRawTrackedDevicePoses(0, &hp, 1);
+		if (hp.bPoseIsValid) {
+			const HmdMatrix34_t &m = hp.mDeviceToAbsoluteTracking;
+			head.p[0] = m.m[0][3];
+			head.p[1] = m.m[1][3] - (float)origin_height;
+			head.p[2] = m.m[2][3];
+			const float fx = -m.m[0][2], fz = -m.m[2][2], fn = std::sqrt(fx * fx + fz * fz);
+			if (fn > 1e-3f) {
+				head.fwd[0] = fx / fn;
+				head.fwd[1] = fz / fn;
+				head.valid = true;
+			}
+		}
 		std::lock_guard<std::mutex> l(mu_);
 		if (data_ && !added_) {
 			added_ = true;
@@ -710,11 +817,11 @@ public:
 			return;
 		if (data_) {
 			q3s_read_latest(data_ + Q3S_HAND_SEQ_OFFSET, Q3S_HAND_STATE_OFFSET - Q3S_HAND_SEQ_OFFSET, Q3S_HAND_STATE_SIZE, state_);
-			left_.Update(state_, origin_height);
-			right_.Update(state_ + Q3S_HAND_SIZE, origin_height);
+			left_.Update(state_, origin_height, head);
+			right_.Update(state_ + Q3S_HAND_SIZE, origin_height, head);
 		} else {
-			left_.Update(nullptr, origin_height);
-			right_.Update(nullptr, origin_height);
+			left_.Update(nullptr, origin_height, head);
+			right_.Update(nullptr, origin_height, head);
 		}
 	}
 
