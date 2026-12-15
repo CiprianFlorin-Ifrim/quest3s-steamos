@@ -25,6 +25,16 @@ Read from Meta's 3S binaries: the OS SDK hand reader in `libossdk.oculus.so` (cr
 - **Live, hands enabled (FEATURE_HANDS HIGH for 12 s, then OFF again), no hand in view:** both hands status 4, the same default skeleton (bone 0 and 1 identity, thumb bones rotated), root translation (-0.043, -0.034, 0.263), finger and pinch confidences -1, tracked version 2, timestamps 664.250 and 664.545. The left root rotation is the right one turned 180 degrees about x (Meta's mirrored left hand).
 - **Left for H1 (user's hand in view):** the status values (4 without a hand), the frame of the root pose (tracking space or head), and the joint angle order.
 
+## Meta's rest skeleton and joint angles (2026-12-15)
+
+Meta's runtime takes the hand skeleton from `/system/etc/handtracking/runtime/common/defaultfbx_restSkeletons.msgpack` (read by `libvrruntimeservice.so`, `HandSkeletonData.cpp`; 4827 bytes of MessagePack, present in our base's system root, so a program can read it at run time and nothing of Meta's goes into this repository). It holds two skeletons (entry 0 with positive x translations, entry 1 mirrored: the same rotations and joint axes, all translations negated), each with `header.version` 1, `bones` (19: rotation `r` x, y, z, w and translation `t` in millimetres from the parent; x along the bone), `joints` (22 axes in the bone frames) and `jalimits` (22 [min, max] in radians).
+
+- The rest rotations are the ones the tracker writes with no hand in view (bone 2 (0.375, 0.425, -0.008, 0.824), bone 3 (0.260, 0.024, 0.126, 0.957), ...), so the default pose is the rest pose. Example translations (mm): index proximal 96.0, 7.3, -23.6 from the wrist; index middle 37.9 along x; middle proximal 95.6, 2.5, -1.7.
+- The 22 joint angles of the hand state are angles about these axes: 0 wrist about y and 1 about z (+-45 degrees); 2 and 3 the thumb base (axes (0.35, 0, 0.94), +-180 degrees, and about -y, +-35 degrees); 4 and 5 the thumb's outer two joints about z (0 to 74 and -15 to 62 degrees); then for each finger in the order index, middle, ring, little: spread about y (index -19 to 28 degrees), and flexion about z at the three joints (index -16 to 77, 0 to 108, 0 to 82 degrees).
+- So Meta's bones follow the same convention as SteamVR's reference hand (resources/skeletons/vr_glove_*_skeleton.glb: x along the bone, flexion about z, the same signs for both hands; SteamVR mirrors only x between the hands, Meta all three axes).
+
+Consequence for 33.3: the skeleton can be driven by Meta's joint angles directly: each OpenVR finger joint is SteamVR's bind rotation followed by Meta's spread (about y, at the base joint) and flexion (about z), with SteamVR's bone lengths; the thumb's four Meta joints map onto OpenVR's three. This needs no guess about Meta's bone frames; the wrist pose (the root pose's frame) is the one point left for the user's hand test.
+
 ## Design (next steps)
 
 1. **Bridge:** request `FEATURE_HANDS` at the level Horizon OS uses for hands while SteamVR runs (and set it back to off when the bridge stops), and serve the hand region to driver_q3s as it serves the head region.
