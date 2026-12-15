@@ -554,7 +554,7 @@ private:
 	// kFloorStep are left out so the world does not creep while the estimate settles.
 	void SetFloor(bool valid, float floor)
 	{
-		if (!valid)
+		if (!valid || !(floor < -0.1f))   // the origin is where tracking started, at least desk height
 			return;
 		const double h = -(double)floor, cur = origin_height_.load();
 		if (have_floor_ && std::fabs(h - cur) < kFloorStep)
