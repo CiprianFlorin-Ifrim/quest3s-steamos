@@ -20,6 +20,7 @@
 #include <openvr_driver.h>
 
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdarg>
@@ -150,6 +151,7 @@ void Log(const char *fmt, ...)
 }
 
 #include "hands.h"
+#include "controllers.h"
 
 class Display : public IVRDisplayComponent {
 public:
@@ -279,6 +281,8 @@ public:
 
 	// The hand devices (task 33): the tracking thread asks the bridge for the hand region and hands it over.
 	void SetHands(hands::Hands *h) { hands_ = h; }
+	// The Touch Plus devices (task 17.2): the tracking thread asks the bridge for the controller region ('C').
+	void SetControllers(controllers::Controllers *c) { controllers_ = c; }
 	double OriginHeight() const { return origin_height_.load(std::memory_order_relaxed); }
 
 	// SteamVR's chaperone universe as the Frame's driver_cv sets it while it has no relocalized room map (always the
@@ -671,6 +675,12 @@ private:
 			hands_->Attach(fd, u.rm);
 			return true;
 		}
+		// The controller region, the bridge's answer to our 'C' (Controllers takes the descriptor).
+		if (n == (ssize_t)sizeof(u.rm) && u.rm.magic == Q3S_REGION_MAGIC && u.rm.type == controllers::kRegionType && fd >= 0 &&
+		    controllers_ && u.rm.data_size == controllers::kDataSize && (uint64_t)u.rm.data_offset + u.rm.data_size <= u.rm.map_size) {
+			controllers_->Attach(fd, u.rm);
+			return true;
+		}
 		// Meta's rest hand skeletons, the bridge's answer to our 'S' (Hands takes the descriptor).
 		if (n == (ssize_t)sizeof(u.rm) && u.rm.magic == Q3S_REGION_MAGIC && u.rm.type == Q3S_SKELETON_TYPE && fd >= 0 && hands_ &&
 		    u.rm.data_size > 0 && u.rm.data_size < (1u << 20)) {
@@ -835,6 +845,10 @@ private:
 					const char req[2] = { Q3S_HAND_REQUEST, Q3S_SKELETON_REQUEST };
 					send(sock, req, sizeof(req), MSG_NOSIGNAL | MSG_DONTWAIT);
 				}
+				if (controllers_) {
+					const char c = Q3S_CONTROLLER_REQUEST;
+					send(sock, &c, 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+				}
 				last_seq = 0;
 				last_time = 0;
 				last_new = report_start = Now(msg.clock_id);
@@ -851,6 +865,8 @@ private:
 				Log("q3s: the bridge closed its connection; head region released\n");
 				if (hands_)
 					hands_->Detach();
+				if (controllers_)
+					controllers_->Detach();
 				SetWorn(true);
 				munmap((void *)map, msg.map_size);
 				close(sock);
@@ -956,6 +972,7 @@ private:
 	bool worn_ = true;   // /proximity as last reported
 	std::atomic<double> origin_height_{kOriginHeight};   // the tracking origin's height above the floor
 	hands::Hands *hands_ = nullptr;
+	controllers::Controllers *controllers_ = nullptr;
 	bool universe_set_ = false;   // UpdateUniverse ran (vrserver's frame thread only)
 	bool have_floor_ = false;                             // origin_height_ comes from the tracker
 	int power_sock_ = -1, power_sent_ = -1;   // q3s-power link and the state last sent (tracking thread only)
@@ -978,6 +995,11 @@ public:
 		const bool hands_on = VRSettings()->GetBool("driver_q3s", "enableHands", &err);
 		if (err != VRSettingsError_None || hands_on)
 			hmd_.SetHands(&hands_);
+		// Touch Plus controllers (task 17.2) unless driver_q3s.enableControllers is false.
+		err = VRSettingsError_None;
+		const bool controllers_on = VRSettings()->GetBool("driver_q3s", "enableControllers", &err);
+		if (err != VRSettingsError_None || controllers_on)
+			hmd_.SetControllers(&controllers_);
 		return VRInitError_None;
 	}
 
@@ -990,6 +1012,7 @@ public:
 		hmd_.UpdateTiming();
 		hmd_.UpdateUniverse();
 		hands_.Frame(hmd_.OriginHeight());
+		controllers_.Frame(hmd_.OriginHeight());
 		VREvent_t event;
 		while (VRServerDriverHost()->PollNextEvent(&event, sizeof(event))) {
 		}
@@ -1001,6 +1024,7 @@ public:
 
 private:
 	hands::Hands hands_;
+	controllers::Controllers controllers_;
 	Hmd hmd_;
 };
 
