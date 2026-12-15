@@ -1,12 +1,15 @@
 // q3s-audiobridge: the Quest 3S speakers for SteamOS (task 16.3, docs/design/prd-16-audio.md). It runs in the
 // Android base as a client of Meta's audio HAL, as Android's audioserver is, over the stable AOSP interface
 // android.hardware.audio@7.0, and plays what SteamOS's PipeWire writes into a pipe (module-pipe-tunnel, sink
-// "Quest 3S Speakers", 48 kHz, S16LE, stereo). The HAL does Meta's routing, calibration and amplifier setup.
+// "Quest 3S Speakers", 48 kHz, S32LE, stereo). The HAL does Meta's routing, calibration and amplifier setup.
 //
 //   pipe:   /mnt/q3s-audio/speaker in the base, SteamOS's /run/q3s-audio/speaker (q3s-androidbase binds it); PipeWire
-//           (user steamos) and this program (Android's system) are the same uid 1000. The pipe holds 16 KiB (85 ms):
+//           (user steamos) and this program (Android's system) are the same uid 1000. The pipe holds 32 KiB (85 ms):
 //           the tunnel matches its rate to the pipe's fill level, so this program only reads at the speakers' pace.
-//   HAL:    IDevicesFactory::openDevice("primary") (code 1), IDevice::openOutputStream (9) to AUDIO_DEVICE_OUT_SPEAKER,
+//   HAL:    IDevicesFactory::openDevice("primary") (code 1), IDevice::openOutputStream (9) to the bus device
+//           "bus1_default" (AUDIO_DEVICE_OUT_BUS, PCM 32-bit, flags FAST and PRIMARY), as Meta's audio policy opens it
+//           for Horizon's default output (vendor/etc/audio_policy_configuration.xml, mixport_bus1); Horizon never uses
+//           AUDIO_DEVICE_OUT_SPEAKER, and a stream to it is taken in real time but stays silent (task 16.5.1).
 //           IStreamOut::prepareForWriting (23): PCM through the data queue, WRITE (0) through the command queue, the
 //           data queue's event flag word (NOT_EMPTY 1, NOT_FULL 2), a WriteStatus (32 bytes) back per write.
 //           Codes and sizes from the HIDL proxies of Meta's v71 build (DeviceAddress 40 bytes, AudioConfig 176).
@@ -29,7 +32,7 @@
 #define STREAM_OUT "android.hardware.audio@7.0::IStreamOut"
 #define SPEAKER_PIPE "/mnt/q3s-audio/speaker"
 #define RATE 48000
-#define FRAME 4                   // 16-bit stereo
+#define FRAME 8                   // 32-bit stereo
 #define CHUNK (RATE / 50 * FRAME) // 20 ms
 #define IDLE_MS 2000
 
@@ -167,39 +170,41 @@ static int open_stream(void)
 	release_handle(factory);
 	if (!dev) { logf_("openDevice(primary) failed"); return -1; }
 
-	static const char type[] = "AUDIO_DEVICE_OUT_SPEAKER", fmt[] = "AUDIO_FORMAT_PCM_16_BIT", mask[] = "AUDIO_CHANNEL_OUT_STEREO",
-		flag0[] = "AUDIO_OUTPUT_FLAG_PRIMARY", empty[] = "";
+	static const char type[] = "AUDIO_DEVICE_OUT_BUS", bus[] = "bus1_default", fmt[] = "AUDIO_FORMAT_PCM_32_BIT",
+		mask[] = "AUDIO_CHANNEL_OUT_STEREO", flag0[] = "AUDIO_OUTPUT_FLAG_FAST", flag1[] = "AUDIO_OUTPUT_FLAG_PRIMARY";
 	static struct device_address addr;
 	static struct audio_config cfg;
-	static struct hidl_str flags[1];
+	static struct hidl_str flags[2];
 	static struct hvec flagv, tracks;
-	addr = (struct device_address){ { (uintptr_t)type, sizeof(type) - 1, 0, { 0 } }, 0, { 0 }, { (uintptr_t)empty, 0, 0, { 0 } } };
+	addr = (struct device_address){ { (uintptr_t)type, sizeof(type) - 1, 0, { 0 } }, 0, { 0 }, { (uintptr_t)bus, sizeof(bus) - 1, 0, { 0 } } };
 	memset(&cfg, 0, sizeof(cfg));
 	cfg.format = (struct hidl_str){ (uintptr_t)fmt, sizeof(fmt) - 1, 0, { 0 } };
 	cfg.rate = RATE;
 	cfg.mask = (struct hidl_str){ (uintptr_t)mask, sizeof(mask) - 1, 0, { 0 } };
 	flags[0] = (struct hidl_str){ (uintptr_t)flag0, sizeof(flag0) - 1, 0, { 0 } };
-	flagv = (struct hvec){ (uintptr_t)flags, 1, 0, { 0 } };
+	flags[1] = (struct hidl_str){ (uintptr_t)flag1, sizeof(flag1) - 1, 0, { 0 } };
+	flagv = (struct hvec){ (uintptr_t)flags, 2, 0, { 0 } };
 	tracks = (struct hvec){ 0, 0, 0, { 0 } };
 	memset(&p, 0, sizeof(p));
 	hidl_token(&p, DEVICE);
 	hidl_i32(&p, 1);   // ioHandle
 	size_t a = hidl_buffer(&p, &addr, sizeof(addr));
 	hidl_embedded_buffer(&p, type, sizeof(type), a, 0);
-	hidl_embedded_buffer(&p, empty, 1, a, 0x18);   // address.id: the union's first member, discriminator 0
+	hidl_embedded_buffer(&p, bus, sizeof(bus), a, 0x18);   // address.id: the union's first member, discriminator 0
 	size_t c = hidl_buffer(&p, &cfg, sizeof(cfg));
 	hidl_embedded_buffer(&p, fmt, sizeof(fmt), c, 0);
 	hidl_embedded_buffer(&p, mask, sizeof(mask), c, 0x18);
 	size_t fv = hidl_buffer(&p, &flagv, sizeof(flagv));
 	size_t fa = hidl_embedded_buffer(&p, flags, sizeof(flags), fv, 0);
 	hidl_embedded_buffer(&p, flag0, sizeof(flag0), fa, 0);
+	hidl_embedded_buffer(&p, flag1, sizeof(flag1), fa, sizeof(struct hidl_str));
 	size_t tv = hidl_buffer(&p, &tracks, sizeof(tracks));
 	hidl_embedded_buffer(&p, NULL, 0, tv, 0);
 	st = hidl_call_keep(&conn, dev, DEVICE_OPEN_OUTPUT_STREAM, &p, &r);
 	stream = st == 0 && reply_result(&r) == 0 ? reply_binder(&r) : 0;
 	if (r.data.ptr.buffer) hidl_free_buffer(&conn, r.data.ptr.buffer);
 	release_handle(dev);   // the stream keeps the device open in the HAL
-	if (!stream) { logf_("openOutputStream(speaker) failed"); return -1; }
+	if (!stream) { logf_("openOutputStream(bus1_default) failed"); return -1; }
 
 	memset(&p, 0, sizeof(p));
 	hidl_token(&p, STREAM_OUT);
@@ -219,7 +224,7 @@ static int open_stream(void)
 	}
 	if (r.data.ptr.buffer) hidl_free_buffer(&conn, r.data.ptr.buffer);
 	if (nq != 3 || !dataq.ef || statq.quantum > 64) { logf_("prepareForWriting failed"); close_stream(); return -1; }
-	logf_("speaker stream open (48 kHz, 16-bit stereo)");
+	logf_("speaker stream open (bus1_default, 48 kHz, 32-bit stereo)");
 	return 0;
 }
 
@@ -254,7 +259,7 @@ static int open_pipe(void)
 {
 	if (mkfifo(SPEAKER_PIPE, 0600) < 0 && errno != EEXIST) return -1;
 	int fd = open(SPEAKER_PIPE, O_RDWR | O_NONBLOCK | O_CLOEXEC);   // read and write: no hang-up when PipeWire closes it
-	if (fd >= 0) fcntl(fd, F_SETPIPE_SZ, 16384);
+	if (fd >= 0) fcntl(fd, F_SETPIPE_SZ, 32768);
 	return fd;
 }
 
