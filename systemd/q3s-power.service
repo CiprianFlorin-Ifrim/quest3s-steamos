@@ -1,10 +1,14 @@
 # Horizon OS's VR clock levels (tools/power/q3s-power.c, docs/design/prd-46-power-levels.md): the idle levels from
-# boot, the worn levels while the SteamVR driver reports the headset worn over /run/q3s-power.sock.
+# boot, the worn levels while the SteamVR driver reports the headset worn over /run/q3s-power.sock. Steam's performance
+# settings come in through steamos-manager and the request files in /run/q3s-power (prd-40); the service reports ready
+# once those exist, so steamos-manager starts after it.
 [Unit]
 Description=Quest 3S VR clock levels
+Before=steamos-manager.service
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
 ExecStart=/usr/lib/q3s/q3s-power
 Restart=always
 RestartSec=1

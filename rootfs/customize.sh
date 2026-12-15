@@ -269,6 +269,12 @@ gcc -O2 -Wall -Wextra -Werror -o "$R/usr/lib/q3s/q3s-power" "$SRC/tools/power/q3
 install -m 644 "$SRC/systemd/q3s-power.service" "$R/etc/systemd/system/"
 ln -sf /etc/systemd/system/q3s-power.service "$R/etc/systemd/system/multi-user.target.wants/q3s-power.service"
 log "clock levels: q3s-power.service"
+# Steam's performance settings (docs/design/prd-40-steamos-manager.md): steamos-manager's device file for the headset,
+# and its writes moved to q3s-power's request files, which q3s-power merges with the state levels.
+install -m 644 "$SRC/rootfs/steamos-manager/quest-3s.toml" "$R/usr/share/steamos-manager/devices/quest-3s.toml"
+mkdir -p "$R/etc/systemd/system/steamos-manager.service.d"
+install -m 644 "$SRC/systemd/steamos-manager-q3s-power.conf" "$R/etc/systemd/system/steamos-manager.service.d/q3s-power.conf"
+log "performance settings: steamos-manager device file quest-3s.toml"
 
 # Bluetooth (task 37): the QCA6490 through Meta's btpower and BlueZ (systemd/q3s-bluetooth.service). q3s-bt is built
 # here for the headset (the build container is arm64, as the headset). The kernel finds Meta's Bluetooth firmware

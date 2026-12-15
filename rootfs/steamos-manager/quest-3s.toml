@@ -1,0 +1,39 @@
+# steamos-manager device file for the Quest 3S (docs/design/prd-40-steamos-manager.md), in the Frame's schema (steam-frame.toml).
+# The GPU path and the cpufreq files are q3s-power's request files (systemd/steamos-manager-q3s-power.conf); profiles
+# from Meta's VR levels (powerhint.cfg). Not "steam_frame": Steam must not take the headset for a Frame (hardware updater).
+[[device]]
+dt.compatible = "oculus,panther"
+device = "quest_3s"
+variant = "Panther"
+friendly_name = "Meta Quest 3S"
+
+[gpu_performance]
+driver = "devfreq"
+sysfs_path = "/run/q3s-power/gpu"
+min_freq = 285
+
+[performance_profile]
+platform_profile_driver = "custom"
+suggested_default = "Performance"
+
+[[performance_profile.custom_profile]]
+name = "Performance"
+cpufreq = [
+  { policy = 0, max = 2054400 },
+  { policy = 2, max = 2361600 },
+]
+
+[[performance_profile.custom_profile]]
+name = "Balanced"
+cpufreq = [
+  { policy = 0, max = 2054400 },
+  { policy = 2, max = 1920000 },
+]
+
+[[performance_profile.custom_profile]]
+name = "Powersave"
+cpufreq = [
+  { policy = 0, max = 1651200 },
+  { policy = 2, max = 1651200 },
+]
+gpufreq_limit = 456

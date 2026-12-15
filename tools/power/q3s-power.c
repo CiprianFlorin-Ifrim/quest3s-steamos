@@ -13,6 +13,14 @@
 // worn or disconnects (SteamVR stops or crashes), the idle levels apply again. Thermal protection keeps priority: the
 // kernel clamps the GPU level to KGSL's thermal level and the CPU minimum to the thermal maximum. Unlike Meta's
 // sections, the thermal cooling devices' limits are not changed.
+//
+// Steam's performance settings (steamos-manager, docs/design/prd-40-steamos-manager.md) write the same limits. Their
+// writes come here instead: the device file's GPU sysfs_path is /run/q3s-power/gpu, and steamos-manager's unit binds
+// /run/q3s-power/cpu/policy<N>/scaling_{min,max}_freq over the cpufreq files in its own mount namespace. These request
+// files are watched (inotify) and merged with the state levels: with Steam's defaults (the full range) the state levels
+// apply unchanged; a pinned request (min = max, a manual GPU clock) is applied as asked; otherwise the request's maximum
+// caps the state's range and its minimum raises the state's floor up to that cap. The files are made once and never
+// replaced (a bind mount holds the inode), so a restart of either service keeps the other's view.
 #define _GNU_SOURCE   // accept4
 #include <errno.h>
 #include <fcntl.h>
@@ -20,26 +28,34 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #define SOCK_PATH "/run/q3s-power.sock"
+#define REQ_DIR "/run/q3s-power"
+#define GPU_DEVFREQ "/sys/class/kgsl/kgsl-3d0/devfreq"
 #define MAX_CLIENTS 8
 
 struct domain {
 	const char *name, *min_path, *max_path;
-	unsigned long hw_min, hw_max;   // read at start
+	const char *req_dir, *req_min, *req_max;   // steamos-manager's request files
+	unsigned long hw_min, hw_max;               // read at start
 };
 
-static struct domain gpu = { "GPU", "/sys/class/kgsl/kgsl-3d0/devfreq/min_freq", "/sys/class/kgsl/kgsl-3d0/devfreq/max_freq", 0, 0 };
+static struct domain gpu = { "GPU", GPU_DEVFREQ "/min_freq", GPU_DEVFREQ "/max_freq",
+			     REQ_DIR "/gpu", REQ_DIR "/gpu/min_freq", REQ_DIR "/gpu/max_freq", 0, 0 };
 static struct domain little = { "little cluster", "/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq",
-				"/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", 0, 0 };
+				"/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", REQ_DIR "/cpu/policy0",
+				REQ_DIR "/cpu/policy0/scaling_min_freq", REQ_DIR "/cpu/policy0/scaling_max_freq", 0, 0 };
 static struct domain big = { "big cluster", "/sys/devices/system/cpu/cpufreq/policy2/scaling_min_freq",
-			     "/sys/devices/system/cpu/cpufreq/policy2/scaling_max_freq", 0, 0 };
+			     "/sys/devices/system/cpu/cpufreq/policy2/scaling_max_freq", REQ_DIR "/cpu/policy2",
+			     REQ_DIR "/cpu/policy2/scaling_min_freq", REQ_DIR "/cpu/policy2/scaling_max_freq", 0, 0 };
 
 // One level: min and max per domain; 0 means the hardware limit.
 struct level {
@@ -91,29 +107,144 @@ static int read_range(const char *path, unsigned long *lo, unsigned long *hi)
 }
 
 // Open the range, then set the maximum, then the minimum, so that every write keeps min <= max.
-static void apply_domain(struct domain *d, unsigned long min, unsigned long max)
+static void write_domain(struct domain *d, unsigned long min, unsigned long max)
 {
-	if (!min)
-		min = d->hw_min;
-	if (!max)
-		max = d->hw_max;
 	if (write_ulong(d->min_path, d->hw_min) < 0 || write_ulong(d->max_path, max) < 0 || write_ulong(d->min_path, min) < 0)
 		fprintf(stderr, "q3s-power: %s %lu-%lu: %s\n", d->name, min, max, strerror(errno));
+}
+
+static unsigned long clamp(unsigned long v, const struct domain *d)
+{
+	return v < d->hw_min ? d->hw_min : v > d->hw_max ? d->hw_max : v;
+}
+
+// The request from steamos-manager's files; the full range when a file is missing or unreadable. A request written in
+// two steps can be seen half-way with min above max, so the two are ordered.
+static void read_request(const struct domain *d, unsigned long *min, unsigned long *max)
+{
+	unsigned long a, b;
+	if (read_ulong(d->req_min, &a) < 0)
+		a = d->hw_min;
+	if (read_ulong(d->req_max, &b) < 0)
+		b = d->hw_max;
+	a = clamp(a, d);
+	b = clamp(b, d);
+	*min = a < b ? a : b;
+	*max = a < b ? b : a;
+}
+
+// The merge rule of prd-40, for one domain: s_min and s_max from the state (0 = the hardware limit).
+static void merge(const struct domain *d, unsigned long s_min, unsigned long s_max, unsigned long *min, unsigned long *max)
+{
+	unsigned long r_min, r_max;
+	read_request(d, &r_min, &r_max);
+	if (!s_min)
+		s_min = d->hw_min;
+	if (!s_max)
+		s_max = d->hw_max;
+	if (r_min == r_max && !(r_min == d->hw_min && r_max == d->hw_max)) {
+		*min = *max = r_min;   // pinned by Steam (a manual GPU clock)
+		return;
+	}
+	*max = s_max < r_max ? s_max : r_max;
+	*min = s_min > r_min ? s_min : r_min;
+	if (*min > *max)
+		*min = *max;
 }
 
 // The requested limits are logged: the CPU limits take effect asynchronously (cpufreq's QoS update runs from a work
 // item), so reading them back at once can show the previous level.
 static void apply(const struct level *l)
 {
-	apply_domain(&gpu, l->gpu_min, l->gpu_max);
-	apply_domain(&little, l->little_min, l->little_max);
-	apply_domain(&big, l->big_min, l->big_max);
-#define OR(v, hw) ((v) ? (v) : (hw))
+	unsigned long g0, g1, l0, l1, b0, b1;
+	merge(&gpu, l->gpu_min, l->gpu_max, &g0, &g1);
+	merge(&little, l->little_min, l->little_max, &l0, &l1);
+	merge(&big, l->big_min, l->big_max, &b0, &b1);
+	write_domain(&gpu, g0, g1);
+	write_domain(&little, l0, l1);
+	write_domain(&big, b0, b1);
 	printf("q3s-power: %s: GPU %lu-%lu MHz, little cluster %lu-%lu MHz, big cluster %lu-%lu MHz\n", l->name,
-	       OR(l->gpu_min, gpu.hw_min) / 1000000, OR(l->gpu_max, gpu.hw_max) / 1000000, OR(l->little_min, little.hw_min) / 1000,
-	       OR(l->little_max, little.hw_max) / 1000, OR(l->big_min, big.hw_min) / 1000, OR(l->big_max, big.hw_max) / 1000);
-#undef OR
+	       g0 / 1000000, g1 / 1000000, l0 / 1000, l1 / 1000, b0 / 1000, b1 / 1000);
 	fflush(stdout);
+}
+
+static int mkdirs(const char *path)
+{
+	char b[128];
+	snprintf(b, sizeof(b), "%s", path);
+	for (char *p = b + 1; *p; p++) {
+		if (*p != '/')
+			continue;
+		*p = 0;
+		if (mkdir(b, 0755) < 0 && errno != EEXIST)
+			return -1;
+		*p = '/';
+	}
+	return mkdir(b, 0755) < 0 && errno != EEXIST ? -1 : 0;
+}
+
+// A request file, made with the full range only if it does not exist yet: an existing file is kept with its content
+// and inode (steamos-manager's bind mounts point at it).
+static int make_request(const char *path, unsigned long v)
+{
+	const int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+	if (fd < 0)
+		return errno == EEXIST ? 0 : -1;
+	char b[32];
+	const int n = snprintf(b, sizeof(b), "%lu\n", v);
+	const int ok = write(fd, b, (size_t)n) == n;
+	close(fd);
+	return ok ? 0 : -1;
+}
+
+// /run/q3s-power: the request files, and for the GPU the read-only files steamos-manager's devfreq driver reads
+// (links to KGSL's devfreq node). Returns the inotify descriptor, or -1 (then Steam's writes are not merged).
+static int requests_start(void)
+{
+	struct domain *all[] = { &gpu, &little, &big };
+	const int in = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+	for (int i = 0; i < 3; i++) {
+		struct domain *d = all[i];
+		if (mkdirs(d->req_dir) < 0 || make_request(d->req_min, d->hw_min) < 0 || make_request(d->req_max, d->hw_max) < 0 ||
+		    in < 0 || inotify_add_watch(in, d->req_dir, IN_CLOSE_WRITE) < 0) {
+			fprintf(stderr, "q3s-power: request files in %s: %s; Steam's settings are not merged\n", d->req_dir, strerror(errno));
+			if (in >= 0)
+				close(in);
+			return -1;
+		}
+	}
+	const char *links[] = { "available_frequencies", "cur_freq" };
+	for (int i = 0; i < 2; i++) {
+		char from[96], to[96];
+		snprintf(from, sizeof(from), "%s/%s", GPU_DEVFREQ, links[i]);
+		snprintf(to, sizeof(to), "%s/%s", gpu.req_dir, links[i]);
+		if (symlink(from, to) < 0 && errno != EEXIST)
+			fprintf(stderr, "q3s-power: %s: %s\n", to, strerror(errno));
+	}
+	return in;
+}
+
+// Tell systemd that the request files exist (Type=notify), so that steamos-manager, ordered after this service, finds
+// them for its bind mounts and its GPU path.
+static void notify_ready(void)
+{
+	const char *ns = getenv("NOTIFY_SOCKET");
+	if (!ns || !*ns)
+		return;
+	struct sockaddr_un a = { .sun_family = AF_UNIX };
+	const size_t len = strlen(ns);
+	if (len >= sizeof(a.sun_path))
+		return;
+	memcpy(a.sun_path, ns, len);
+	if (a.sun_path[0] == '@')
+		a.sun_path[0] = 0;
+	const int s = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (s < 0)
+		return;
+	static const char msg[] = "READY=1";
+	if (sendto(s, msg, sizeof(msg) - 1, 0, (struct sockaddr *)&a, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len)) < 0)
+		fprintf(stderr, "q3s-power: readiness notice: %s\n", strerror(errno));
+	close(s);
 }
 
 static int init_domains(void)
@@ -149,49 +280,60 @@ int main(void)
 	signal(SIGPIPE, SIG_IGN);
 	if (init_domains() < 0)
 		return 1;
+	const int in = requests_start();
 	apply(&kIdle);
 	const int ls = listen_socket();
 	if (ls < 0)
 		return 1;
+	notify_ready();
 
-	struct pollfd pf[1 + MAX_CLIENTS];
+	// pf[0]: new clients; pf[1]: the request files (ignored when -1); pf[2...]: the clients.
+	enum { kFirst = 2 };
+	struct pollfd pf[kFirst + MAX_CLIENTS];
 	int worn[MAX_CLIENTS];
 	int n = 0, state = 0;
 	for (;;) {
 		pf[0] = (struct pollfd){ ls, POLLIN, 0 };
-		if (poll(pf, (nfds_t)(1 + n), -1) < 0) {
+		pf[1] = (struct pollfd){ in, POLLIN, 0 };
+		if (poll(pf, (nfds_t)(kFirst + n), -1) < 0) {
 			if (errno == EINTR)
 				continue;
 			return 1;
 		}
-		for (int i = n; i >= 1; i--) {
+		for (int i = kFirst + n - 1; i >= kFirst; i--) {
 			if (!pf[i].revents)
 				continue;
 			char c;
 			if ((pf[i].revents & POLLIN) && recv(pf[i].fd, &c, 1, MSG_DONTWAIT) == 1) {
 				if (c == '0' || c == '1')
-					worn[i - 1] = c == '1';
+					worn[i - kFirst] = c == '1';
 				continue;
 			}
 			close(pf[i].fd);   // a hang-up or an error: the client is gone
-			pf[i] = pf[n];
-			worn[i - 1] = worn[n - 1];
+			pf[i] = pf[kFirst + n - 1];
+			worn[i - kFirst] = worn[n - 1];
 			n--;
 		}
 		if (pf[0].revents & POLLIN) {
 			const int c = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
 			if (c >= 0 && n < MAX_CLIENTS) {
+				pf[kFirst + n] = (struct pollfd){ c, POLLIN, 0 };
+				worn[n] = 0;
 				n++;
-				pf[n] = (struct pollfd){ c, POLLIN, 0 };
-				worn[n - 1] = 0;
 			} else if (c >= 0) {
 				close(c);
 			}
 		}
+		int changed = 0;
+		if (pf[1].revents & POLLIN) {
+			char buf[4096];
+			while (read(in, buf, sizeof(buf)) > 0)
+				changed = 1;   // which file does not matter: all requests are read again
+		}
 		int any = 0;
 		for (int i = 0; i < n; i++)
 			any |= worn[i];
-		if (any != state) {
+		if (any != state || changed) {
 			state = any;
 			apply(state ? &kWorn : &kIdle);
 		}
