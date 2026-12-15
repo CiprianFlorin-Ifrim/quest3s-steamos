@@ -46,6 +46,9 @@
 namespace {
 
 const uint32_t kFourccNV12 = 0x3231564e;
+// Our NV12 buffers per camera, as XRService sets up: the compositor holds at most one and one is the newest
+// published frame, so two are always free to write.
+const uint32_t kOurBuffers = 4;
 const char *const kCalibration = "/persist/calibration/camera_calibration.json";
 volatile sig_atomic_t g_stop = 0;
 
@@ -526,7 +529,7 @@ int main()
 		Log("camera buffers smaller than NV12 needs (%u < %zu)\n", cfg.size, luma + chroma);
 		return 1;
 	}
-	std::vector<Nv12Buffer> ours(2 * cfg.nbuffers);
+	std::vector<Nv12Buffer> ours(2 * kOurBuffers);
 	for (Nv12Buffer &b : ours)
 		if (!AllocNv12(luma + chroma, b))
 			return 1;
@@ -543,7 +546,7 @@ int main()
 		return 1;
 	}
 	q3s::PassthroughSetup setup = {};
-	setup.buffer_count = cfg.nbuffers;
+	setup.buffer_count = kOurBuffers;
 	setup.width = cfg.visible_width;
 	setup.height = cfg.visible_height;
 	setup.flag = 1;
@@ -552,7 +555,7 @@ int main()
 	static vr::DmabufAttributes_t attrs[q3s::kPassthroughCameras][q3s::kPassthroughMaxBuffers];
 	memset(attrs, 0, sizeof attrs);
 	for (uint32_t c = 0; c < 2; c++)
-		for (uint32_t i = 0; i < cfg.nbuffers; i++) {
+		for (uint32_t i = 0; i < kOurBuffers; i++) {
 			vr::DmabufAttributes_t &a = attrs[c][i];
 			a.unWidth = cfg.visible_width;
 			a.unHeight = cfg.visible_height;
@@ -563,15 +566,15 @@ int main()
 			a.unFormat = kFourccNV12;
 			a.ulModifier = 0;   // DRM_FORMAT_MOD_LINEAR
 			a.unPlaneCount = 2;
-			a.plane[0] = {0, cfg.width, ours[c * cfg.nbuffers + i].fd};
-			a.plane[1] = {(uint32_t)luma, cfg.width, ours[c * cfg.nbuffers + i].fd};
+			a.plane[0] = {0, cfg.width, ours[c * kOurBuffers + i].fd};
+			a.plane[1] = {(uint32_t)luma, cfg.width, ours[c * kOurBuffers + i].fd};
 		}
 	r = ovr.pt->SetupSharedCameraFrames(q3s::PT_CameraPassthrough, &setup, &attrs[0][0]);
 	if (r != q3s::PT_Ok) {
 		Log("SetupSharedCameraFrames: %d\n", r);
 		return 1;
 	}
-	Log("shared camera frames set up (%u per camera, NV12 %ux%u, stride %u)\n", cfg.nbuffers, cfg.visible_width,
+	Log("shared camera frames set up (%u per camera, NV12 %ux%u, stride %u)\n", kOurBuffers, cfg.visible_width,
 	    cfg.visible_height, cfg.width);
 
 	float head_from_camera[2][12];
@@ -589,6 +592,7 @@ int main()
 	const q3s_cam_config geom = cam.cfg;
 	cam.Close();
 	uint64_t published = 0, skipped_busy = 0, total = 0;
+	uint32_t next_buffer = 0;
 	bool was_active = false;
 	double last_active = 0, next_connect = 0, last_report = Now(CLOCK_MONOTONIC);
 	while (!g_stop) {
@@ -610,7 +614,7 @@ int main()
 			last_active = t;
 		if (t - last_report > 60) {
 			if (published || skipped_busy)
-				Log("last minute: %llu frame pairs published, %llu skipped (buffer in use)\n",
+				Log("last minute: %llu frame pairs published, %llu skipped (no free buffer)\n",
 				    (unsigned long long)published, (unsigned long long)skipped_busy);
 			published = skipped_busy = 0;
 			last_report = t;
@@ -649,15 +653,18 @@ int main()
 		}
 		if (!active)
 			continue;
-		bool busy = false;
-		for (uint32_t c = 0; c < 2; c++) {
-			uint32_t st[q3s::kPassthroughMaxBuffers] = {};
-			if (fr.buffer[c] >= geom.nbuffers ||
-			    ovr.pt->GetFrameStatuses(q3s::PT_CameraPassthrough, c, st, sizeof st) != q3s::PT_Ok ||
-			    st[fr.buffer[c]] == q3s::PT_BufferInUse)
-				busy = true;
+		// One of our buffers that is free for both cameras, in turn: not held by the compositor, not the newest frame.
+		uint32_t st[2][q3s::kPassthroughMaxBuffers] = {};
+		bool ok = fr.buffer[0] < geom.nbuffers && fr.buffer[1] < geom.nbuffers;
+		for (uint32_t c = 0; c < 2 && ok; c++)
+			ok = ovr.pt->GetFrameStatuses(q3s::PT_CameraPassthrough, c, st[c], sizeof st[c]) == q3s::PT_Ok;
+		uint32_t b = kOurBuffers;
+		for (uint32_t k = 0; ok && k < kOurBuffers && b == kOurBuffers; k++) {
+			const uint32_t i = (next_buffer + k) % kOurBuffers;
+			if (st[0][i] == q3s::PT_BufferFree && st[1][i] == q3s::PT_BufferFree)
+				b = i;
 		}
-		if (busy) {
+		if (b == kOurBuffers) {
 			skipped_busy++;
 			continue;
 		}
@@ -670,10 +677,11 @@ int main()
 		ovr.system->GetDeviceToAbsoluteTrackingPose(origin, (float)(t0 - now), &pose, 1);
 		if (pose.bPoseIsValid)
 			memcpy(universe_from_head, &pose.mDeviceToAbsoluteTracking, sizeof universe_from_head);
+		next_buffer = (b + 1) % kOurBuffers;
 		for (uint32_t c = 0; c < 2; c++) {
-			const uint32_t i = fr.buffer[c];
+			const uint32_t i = fr.buffer[c];   // Meta's buffer holding this camera's frame
 			const uint8_t *src = cam.maps[c * geom.nbuffers + i];
-			Nv12Buffer &dst = ours[c * geom.nbuffers + i];
+			Nv12Buffer &dst = ours[c * kOurBuffers + b];
 			DmaSync(cam.fds[c * geom.nbuffers + i], DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
 			DmaSync(dst.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
 			ConvertNv21ToNv12(src, dst.map, luma, chroma);
@@ -691,13 +699,13 @@ int main()
 			Mul34(universe_from_head, head_from_camera[c], m.m30);
 			m.gamma = gamma;
 			m.gain = (float)((std::min(std::max(fr.gain[c], 1.0), 4.0) - 1.0) / 3.0);
-			ovr.pt->SetFrameMetadata(q3s::PT_CameraPassthrough, c, i, &m);
+			ovr.pt->SetFrameMetadata(q3s::PT_CameraPassthrough, c, b, &m);
 		}
-		int pr0 = ovr.pt->PublishFrame(q3s::PT_CameraPassthrough, 0, fr.buffer[0]);
-		int pr1 = ovr.pt->PublishFrame(q3s::PT_CameraPassthrough, 1, fr.buffer[1]);
+		int pr0 = ovr.pt->PublishFrame(q3s::PT_CameraPassthrough, 0, b);
+		int pr1 = ovr.pt->PublishFrame(q3s::PT_CameraPassthrough, 1, b);
 		if (total++ == 0)
-			Log("first frame pair published (buffers %u and %u, results %d %d, %.1f ms after capture)\n", fr.buffer[0],
-			    fr.buffer[1], pr0, pr1, (now - meta[0].time) * 1e3);
+			Log("first frame pair published (buffer %u, results %d %d, %.1f ms after capture)\n", b, pr0, pr1,
+			    (now - meta[0].time) * 1e3);
 		published++;
 	}
 	ovr.shut();
