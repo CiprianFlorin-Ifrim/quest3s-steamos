@@ -81,6 +81,8 @@
 #define POWERSTATE_PROX_OFF 3
 
 static AIBinder *(*sm_wait)(const char *);
+static AIBinder *(*sm_check)(const char *);   // does not wait for the service
+static void room_memory(void);
 
 static void *on_create(void *args) { return args; }
 static void on_destroy(void *data) { (void)data; }
@@ -496,6 +498,11 @@ static int serve(int fd, const struct q3s_region_msg *m, int hfd, const struct q
 		for (int i = 0; i < npeers; i++) ps_peers[i] = pf[kFirstPeer + i].fd;
 		update_hands(fid, &hands_held, want_hands, npeers);
 		check_floor();
+		// Room memory every 30 s until this room's anchor is persisted (task 45.1d).
+		struct timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		static time_t room_at;
+		if (now.tv_sec >= room_at) { room_at = now.tv_sec + 30; room_memory(); }
 		if (pf[1].revents & POLLIN) hidl_run(&ps_conn, NULL);
 		if (pf[2].revents & POLLIN) activity_read(act);
 		if (!(pf[0].revents & POLLIN)) continue;
@@ -522,6 +529,69 @@ static int serve(int fd, const struct q3s_region_msg *m, int hfd, const struct q
 		printf("q3s-trackbridge: gave the head region to pid %d, uid %d (%d connected)\n", cr.pid, (int)cr.uid, npeers);
 		fflush(stdout);
 	}
+}
+
+// Room memory (task 45.1d, prd-45): Meta's tracker keeps a map across boots only once a client persists an anchor in it
+// (the map context is then promoted from transient to persistent; its store, /vision/insideout, is kept by
+// q3s-androidbase). On Horizon a Java service does that over Meta's runtime IPC; here the bridge uses the tracking
+// console that trackingservice's binder dump offers (dumpsys TrackingService TrackingConsole ...): "do placeAnchor"
+// answers "Anchor Handle: <n>" only while the tracker tracks on a map (else "Cannot place anchors."), then
+// "do persistAnchor <n>" answers "Anchor UUID: <uuid>". Only a parsed number is ever passed: a word there aborts
+// trackingservice (stoul). The uuid goes to /data/vendor/q3s/room-anchor; while that file exists nothing more is done.
+#define ROOM_ANCHOR_FILE "/data/vendor/q3s/room-anchor"
+
+// One tracking console command through the binder dump; its text output in out. 0 on success.
+static int tracking_console(const char *const *words, uint32_t n, char *out, size_t size)
+{
+	out[0] = 0;
+	AIBinder *ts = sm_check ? sm_check("TrackingService") : NULL;
+	if (!ts) return -1;
+	int p[2];
+	if (pipe(p) < 0) { AIBinder_decStrong(ts); return -1; }
+	fcntl(p[0], F_SETFD, FD_CLOEXEC);
+	fcntl(p[1], F_SETFD, FD_CLOEXEC);
+	fcntl(p[1], F_SETFL, O_NONBLOCK);   // a long answer is cut, never a blocked dump call
+	const char *args[8] = { "TrackingConsole" };
+	for (uint32_t i = 0; i < n && i < 7; i++) args[i + 1] = words[i];
+	const binder_status_t st = AIBinder_dump(ts, p[1], args, n + 1);
+	close(p[1]);
+	size_t got = 0;
+	ssize_t r;
+	while (got + 1 < size && (r = read(p[0], out + got, size - 1 - got)) > 0) got += (size_t)r;
+	out[got] = 0;
+	close(p[0]);
+	AIBinder_decStrong(ts);
+	return st == STATUS_OK ? 0 : -1;
+}
+
+static void room_memory(void)
+{
+	static int done = -1;   // -1: not checked yet
+	if (done < 0) done = access(ROOM_ANCHOR_FILE, F_OK) == 0;
+	if (done) return;
+	char out[512];
+	const char *place[] = { "do", "placeAnchor" };
+	if (tracking_console(place, 2, out, sizeof(out))) return;
+	const char *h = strstr(out, "Anchor Handle:");
+	if (!h) return;   // the tracker does not track on a map yet (dark room, not moved)
+	h += strlen("Anchor Handle:");
+	while (*h == ' ') h++;
+	if (*h < '0' || *h > '9') return;
+	char num[16];
+	snprintf(num, sizeof(num), "%lu", strtoul(h, NULL, 10));
+	const char *persist[] = { "do", "persistAnchor", num };
+	if (tracking_console(persist, 3, out, sizeof(out)) || !strstr(out, "Anchor UUID:")) {
+		fprintf(stderr, "q3s-trackbridge: anchor %s placed but not persisted (%.80s); no more tries this boot\n", num, out);
+		done = 1;
+		return;
+	}
+	char *u = strstr(out, "Anchor UUID:") + strlen("Anchor UUID:");
+	while (*u == ' ') u++;
+	u[strcspn(u, "\r\n")] = 0;
+	FILE *f = fopen(ROOM_ANCHOR_FILE, "w");
+	if (!f || fprintf(f, "%s\n", u) < 0 || fclose(f)) fprintf(stderr, "q3s-trackbridge: %s: %s\n", ROOM_ANCHOR_FILE, strerror(errno));
+	done = 1;
+	printf("q3s-trackbridge: room anchor %s persisted; the tracker keeps this room's map across boots\n", u);
 }
 
 // --probe: the sizes of one region and a hex dump of the start of its data, with the offsets of nonzero 16-byte rows.
@@ -669,6 +739,7 @@ int main(int argc, char **argv)
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	void *h = dlopen("libbinder_ndk.so", RTLD_NOW);
 	sm_wait = h ? (AIBinder *(*)(const char *))dlsym(h, "AServiceManager_waitForService") : NULL;
+	sm_check = h ? (AIBinder *(*)(const char *))dlsym(h, "AServiceManager_checkService") : NULL;
 	void (*pool_start)(void) = h ? (void (*)(void))dlsym(h, "ABinderProcess_startThreadPool") : NULL;
 	if (!sm_wait || !pool_start) { fprintf(stderr, "q3s-trackbridge: libbinder_ndk lacks a platform symbol\n"); return 1; }
 	pool_start();   // a binder thread delivers the death notice
