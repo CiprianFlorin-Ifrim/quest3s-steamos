@@ -35,6 +35,10 @@ Meta's runtime takes the hand skeleton from `/system/etc/handtracking/runtime/co
 
 Consequence for 33.3: the skeleton can be driven by Meta's joint angles directly: each OpenVR finger joint is SteamVR's bind rotation followed by Meta's spread (about y, at the base joint) and flexion (about z), with SteamVR's bone lengths; the thumb's four Meta joints map onto OpenVR's three. This needs no guess about Meta's bone frames; the wrist pose (the root pose's frame) is the one point left for the user's hand test.
 
+## Skeleton by retarget (2026-12-15, option 3, commits 2c823ca and e114b32)
+
+The user chose option 3 first (option 1, the joint angles, may follow behind a setting). Per bone: D = (Meta's rotation now) x (Meta's rest rotation)^-1, both relative to the wrist; D turned into SteamVR's root frame (q^-1 D q, q = SteamVR's root in Meta's wrist frame: left columns (-y, -z, +x), right (-y, +z, -x)); SteamVR's bone relative to the root = D x its bind rotation; bones without a Meta counterpart take their parent's change; SteamVR's bone lengths; aux bones = the distal joints (4, 9, 14, 19, 24) in root space. Meta bone to OpenVR bone: thumb metacarpal, proximal, distal to OpenVR thumb 0-2; index, middle, ring proximal to distal to OpenVR 1-3 of each (their metacarpals stay at bind); little 0-3 to OpenVR's little metacarpal and 0-2. The rest skeleton comes from the bridge ('S', a read-only descriptor of the base's file). Checked: a Python model (work dir misc/hand-retarget-check.py) puts Meta's rest joints within 9 to 33 mm of SteamVR's for both hands, as mirror images, and moves the fingertips like Meta's under synthetic bends (within about 10 percent, cos 0.85 to 1.00); a host build of hands.h equals the model to four decimals. Left for the hand test: a tracked hand, the wrist pose frame, the rest-pose offsets.
+
 ## Design (next steps)
 
 1. **Bridge:** request `FEATURE_HANDS` at the level Horizon OS uses for hands while SteamVR runs (and set it back to off when the bridge stops), and serve the hand region to driver_q3s as it serves the head region.
