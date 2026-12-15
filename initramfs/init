@@ -507,6 +507,12 @@ if [ -n "$ROOT_SPEC" ] && [ "$usb_ok" = "1" ]; then
       mkdir -p /newroot/run/systemd/system/debug-shell.service.d
       printf '[Service]\nExecStart=\nExecStart=/run/q3s-rescue/sh\nEnvironment=PATH=/run/q3s-rescue/bin:/usr/local/bin:/usr/bin\nEnvironment=HOME=/run/q3s-rescue\nEnvironment=ENV=\n' \
         > /newroot/run/systemd/system/debug-shell.service.d/50-q3s-rescue.conf
+      # No suspend while the root and home ride on the USB link: the suspend stops at systemd-sleep with the link down and
+      # every process that touches the disk blocks for good (task 38; Steam's idle sleep asks for it after its timeout).
+      # sleep.conf.d in /run exists only for this boot, so a root on the headset (task 23) gets suspend back (task 42).
+      mkdir -p /newroot/run/systemd/sleep.conf.d
+      printf '[Sleep]\nAllowSuspend=no\nAllowHibernation=no\nAllowSuspendThenHibernate=no\nAllowHybridSleep=no\n' \
+        > /newroot/run/systemd/sleep.conf.d/50-q3s-netroot.conf
       mount --move /proc /newroot/proc
       mount --move /sys /newroot/sys
       exec switch_root /newroot /usr/lib/systemd/systemd --log-target=kmsg
