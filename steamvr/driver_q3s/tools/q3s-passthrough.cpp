@@ -13,7 +13,7 @@
 // (q3s-passthrough.service). OpenVR's client library is SteamVR's own, opened at run time.
 // Options (environment, for alignment checks): Q3S_PT_CAMERA_GL=1 gives the camera frame in OpenGL axes (y up,
 // z back) instead of Meta's (y down, z forward); Q3S_PT_UNIVERSE=standing|seated|raw (default raw);
-// Q3S_PT_GAMMA=<value> sets the metadata gamma (default 1); Q3S_PT_GAIN=<0..1> fixes the gain field, which sets
+// Q3S_PT_GAMMA=<value> sets the metadata gamma (default 1/2.2, as XRService for sRGB-like frames); Q3S_PT_GAIN=<0..1> fixes the gain field, which sets
 // the strength of the compositor's filter pass (0 turns the pass off; default: from the frame's gain, as XRService).
 #include "camera_passthrough.h"
 #include "openvr.h"
@@ -506,7 +506,9 @@ int main()
 	const vr::ETrackingUniverseOrigin origin = !uni || !strcmp(uni, "raw") ? vr::TrackingUniverseRawAndUncalibrated
 	                                           : !strcmp(uni, "seated")   ? vr::TrackingUniverseSeated
 	                                                                      : vr::TrackingUniverseStanding;
-	const float gamma = getenv("Q3S_PT_GAMMA") ? (float)atof(getenv("Q3S_PT_GAMMA")) : 1.0f;
+	// XRService writes 1/2.2 for gamma-encoded (sRGB-like) frames, a per-frame value for a custom curve and 1 for
+	// linear ones (0xf2fe50); the ISP's NV21 output is gamma-encoded, so 1/2.2.
+	const float gamma = getenv("Q3S_PT_GAMMA") ? (float)atof(getenv("Q3S_PT_GAMMA")) : 1.0f / 2.2f;
 	const float fixed_gain = getenv("Q3S_PT_GAIN") ? (float)atof(getenv("Q3S_PT_GAIN")) : -1.0f;
 
 	CameraSource cam;
