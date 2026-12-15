@@ -63,6 +63,7 @@
 #define FIDELITY_DESCRIPTOR "oculus.internal.ITrackingFidelityService"
 #define FIDELITY_SET_FEATURE_FIDELITY 1   // setFeatureFidelity(int feature, int fidelity) -> bool, from libossdk's proxy
 #define REGION_HEAD_TRACKER 7
+#define REGION_CONTROLLER 3
 #define REGION_HAND_TRACKER 6
 #define HAND_SKELETON_FILE "/system/etc/handtracking/runtime/common/defaultfbx_restSkeletons.msgpack"
 #define FEATURE_HANDS 1
@@ -419,7 +420,8 @@ static void update_hands(AIBinder *fid, int *held, const int *want, int npeers)
 }
 
 // fd/m: the head region; hfd/hm: the hand region (hfd -1 when the tracker gave none); fid: the fidelity service or NULL.
-static int serve(int fd, const struct q3s_region_msg *m, int hfd, const struct q3s_region_msg *hm, AIBinder *fid)
+static int serve(int fd, const struct q3s_region_msg *m, int hfd, const struct q3s_region_msg *hm, int cfd,
+                 const struct q3s_region_msg *cm, AIBinder *fid)
 {
 	int ls = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
 	struct sockaddr_un a = { .sun_family = AF_UNIX };
@@ -458,6 +460,9 @@ static int serve(int fd, const struct q3s_region_msg *m, int hfd, const struct q
 				if (memchr(b, Q3S_HAND_REQUEST, (size_t)n) && !want_hands[i - kFirstPeer] && hfd >= 0 &&
 				    send_region(pf[i].fd, hfd, hm) == 0)
 					want_hands[i - kFirstPeer] = 1;
+				// The controller region (task 17.2), for a driver with controller devices.
+				if (memchr(b, Q3S_CONTROLLER_REQUEST, (size_t)n) && cfd >= 0)
+					send_region(pf[i].fd, cfd, cm);
 				// Meta's rest hand skeletons, read only, for the driver's hand skeleton (task 33.3).
 				if (memchr(b, Q3S_SKELETON_REQUEST, (size_t)n)) {
 					int sfd = open(HAND_SKELETON_FILE, O_RDONLY | O_CLOEXEC);
@@ -722,9 +727,23 @@ int main(int argc, char **argv)
 	if (hfd >= 0)
 		hmsg = (struct q3s_region_msg){ Q3S_REGION_MAGIC, Q3S_REGION_VERSION, REGION_HAND_TRACKER, (uint32_t)hsize,
 			(uint32_t)hfields[2], (uint32_t)hfields[1], clock, 0 };
+	// The controller region (task 17.2), served on request when the tracker gives it with the expected layout.
+	struct q3s_region_msg cmsg = { 0 };
+	int32_t cfields[3] = { 0 };
+	int cfd = get_region(broker, client, REGION_CONTROLLER, cfields);
+	int csize = cfd >= 0 ? ioctl(cfd, ASHMEM_GET_SIZE, 0) : 0;
+	if (cfd >= 0 && csize <= 0) { struct stat st; csize = fstat(cfd, &st) == 0 ? (int)st.st_size : 0; }
+	if (cfd >= 0 && (cfields[1] != (int32_t)Q3S_CONTROLLER_DATA_SIZE || cfields[2] < 0 || cfields[2] + cfields[1] > csize)) {
+		fprintf(stderr, "q3s-trackbridge: unexpected controller region (size %d, data %d at %d); no controllers\n", csize, cfields[1], cfields[2]);
+		close(cfd);
+		cfd = -1;
+	}
+	if (cfd >= 0)
+		cmsg = (struct q3s_region_msg){ Q3S_REGION_MAGIC, Q3S_REGION_VERSION, REGION_CONTROLLER, (uint32_t)csize,
+			(uint32_t)cfields[2], (uint32_t)cfields[1], clock, 0 };
 	AIBinder_Class *fid_cls = AIBinder_Class_define(FIDELITY_DESCRIPTOR, on_create, on_destroy, no_tx);
 	AIBinder *fid = hfd >= 0 ? sm_wait(FIDELITY_NAME) : NULL;
 	if (fid && !AIBinder_associateClass(fid, fid_cls)) fid = NULL;
 	if (hfd >= 0 && !fid) fprintf(stderr, "q3s-trackbridge: no fidelity service; hands stay as they are\n");
-	return serve(fd, &msg, hfd, &hmsg, fid);
+	return serve(fd, &msg, hfd, &hmsg, cfd, &cmsg, fid);
 }
