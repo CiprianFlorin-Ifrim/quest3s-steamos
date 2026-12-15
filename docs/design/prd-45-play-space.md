@@ -23,14 +23,24 @@ SteamVR places the dashboard, Steam's windows and the environment relative to th
 
 A floor or play space stored in SteamVR's file is valid only while the tracking origin stays where it was: after the next boot Meta's origin is elsewhere (and the head height at start differs between sitting, standing and the desk), so a stored floor would be wrong, possibly by a metre. A default eye height (Meta's SDK uses 1.675 m when no floor is known) fails in the common case here, a boot with the headset on the desk.
 
-## Design (proposed; needs the user's choices)
+## Design v1 (rejected 2026-12-15)
 
-1. **Stable tracking space, as Horizon:** keep Meta's maps across boots (a persistent folder in the home for the tracker's map store, found from the tracker's own paths) and act as the client that Guardian is on Horizon: promote the map to persistent when a play space is set up, and give the tracker the list of known spaces so it relocalizes. Research first: the calls Guardian makes (the Java framework's tracking service interface in `com.oculus.os.platform.jar` and the Guardian APK, read only), and where MapDB stores maps.
-2. **SteamVR universes, as the Frame:** one chaperone universe per Meta space (`Prop_CurrentUniverseId_Uint64` from the space's UUID), so SteamVR restores the floor and bounds when the room is recognised; a new room gets a new universe.
-3. **Floor:** take Meta's floor when the tracker provides one (the engine's floor plane, if a client can ask for it), else SteamVR's own "adjust floor height" step of the playspace menu (usable with the head-gaze click), stored with the universe.
-4. **Playspace menu:** the HMD properties 11003 and 11004, so recenter, floor height and boundary setup are in SteamVR's dashboard as on the Frame.
+The first design kept Meta's room data as Horizon's Guardian does and used SteamVR's floor adjustment as a fallback. The user rejected it: SteamOS VR must be complete and proper on its own, with Horizon OS only as a debugging reference, not a source of room data or fallbacks.
 
-Interim (until 1 works): only the playspace menu, with the floor set per session; it is honest about the moving origin, but the floor would need setting at each boot. To be decided with the user.
+## Design v2 (2026-12-15)
+
+The split is the Frame's: SteamVR owns the room, the tracker only tracks. On the Frame, driver_cv keeps SteamVR's chaperone universes (states: no chaperone, half, full, and their relocalized forms), tells Valve's XRService to build a relocalization map for each universe, and switches to a universe when XRService reports that it recognised the room (driver_cv strings: "tell xrservice to start building the reloc mapping for a full chaperone universe", "Handle the xrservice relocalization ... the relocalized chaperone universe id", `/chaperone/persistent_map_from_map/transform`). On the 3S, Meta's tracker takes XRService's place:
+
+1. **The tracker's own map store, kept by SteamOS.** Meta's tracking engine has map persistence and relocalization in itself (the Vega mapper: `VegaMapDb`, `updateMapPersistency`, "Relocalization + ViT succeeded on submap", anchor persistence). Its store lives with the tracker in the Android base, kept in /var/lib/q3s as XRService keeps its maps on the Frame. Nothing of Guardian, Meta's OpenXR runtime or Horizon's room data is used.
+2. **Universes in driver_q3s, as driver_cv:** one SteamVR universe per persistent tracker map. When the tracker relocalizes into a known map, the driver switches SteamVR to that map's universe and SteamVR restores its own bounds, floor and forward direction from `chaperone_info.vrchap`. A new room starts with no chaperone until the user sets one up.
+3. **The floor from the tracker's estimate:** the environment region's float pair (NaN when not worn, about -0.76 m worn, confirmed 2026-12-14) gives the standing universe's floor in every session, before any room setup, as XRService gives the Frame's.
+4. **SteamVR's room setup and playspace menu as on the Frame:** the HMD properties for in-headset room setup (11003, 11004), the chaperone setup events (start, cancel, floor height adjustment) handled as driver_cv handles them, recenter through SteamVR.
+
+Open points, to research before the implementation:
+
+- **R1:** which of the tracker's own service calls promote the transient map to a persistent one, list the stored maps and report relocalization, without Meta's OpenXR runtime (on Horizon these go through `xrSaveSpaceFB`, `xrDiscoverSpacesMETA` into the tracker); and where the map store is (the engine's "MapDB: Attempt to load with empty list" at every start; Tabby key-value tasks in `libtrackingengines.so`).
+- **R2:** how driver_cv talks to SteamVR's chaperone (`IVRChaperoneServerDriver_XXX`, internal) versus the file and properties that SteamVR's public driver interface allows; the reference ports' driver-written chaperone JSON broke saving.
+- **R3:** the floor pair's frame (relative to the tracker's origin) and its behaviour across relocalization.
 
 ## Verification (when implemented)
 
