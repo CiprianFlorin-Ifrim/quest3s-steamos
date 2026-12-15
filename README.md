@@ -97,7 +97,8 @@ SteamOS boots from memory with `fastboot boot`, with its root file system and ho
 | Clock levels | Horizon's GPU and CPU levels per state (worn, idle); Steam's performance settings (GPU level, profiles) through steamos-manager, merged with them |
 | Link to the Mac | The root and home reconnect by themselves after a drop of the USB link; suspend is refused while they come over the link, and the serial console runs from memory |
 | Crash files | A core file for every crash, kept 7 days in `/var/lib/q3s/cores` |
-| Audio | In progress: the DSP's audio framework starts; the sound card waits for the sensor lock, which gets its own driver (Meta's needs TrustZone) |
+| Audio | The speakers play SteamOS's sound (PipeWire sink "Quest 3S Speakers" through Meta's audio HAL in the Android base); the microphones wait for a decision on Meta's sensor lock, which gates them in TrustZone |
+| Cameras | The colour cameras' frames reach SteamOS (q3s-cambridge); SteamVR's room view and passthrough are not yet connected |
 | IPD | The IPD panel; the lens model per IPD stop is being checked |
 | Controllers | Quest Pro controllers cannot pair with the 3S (its firmware refuses them); the 3S's own Touch Plus controllers are being ported without a controller at hand |
 | Hands, sleep, room memory | Not yet (designs in `docs/design/`) |
