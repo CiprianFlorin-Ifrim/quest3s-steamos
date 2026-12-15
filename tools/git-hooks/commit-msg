@@ -1,0 +1,32 @@
+#!/bin/sh
+# Check a commit message against the commit message specification: `type(scope): subject` of at most 72 characters
+# with no full stop, a blank second line, ASCII only, no hard-wrapped body paragraph and no agent attribution trailer.
+# Installed with: git config core.hooksPath tools/git-hooks
+MSG=$1
+fail=0
+err() { echo "commit-msg: $*" >&2; fail=1; }
+
+# Comment lines are dropped by git; check what will be stored.
+BODY=$(grep -v '^#' "$MSG")
+SUBJECT=$(printf '%s\n' "$BODY" | sed -n 1p)
+
+printf '%s\n' "$SUBJECT" | grep -Eq '^(feat|fix|perf|refactor|docs|test|build|ci|style|revert|chore)\([a-z0-9._/-]+\)!?: [^ ]' ||
+  err "subject must be type(scope): subject, with a type from the specification: $SUBJECT"
+[ ${#SUBJECT} -le 72 ] || err "subject has ${#SUBJECT} characters, more than 72"
+case $SUBJECT in *.) err "subject ends with a full stop";; esac
+[ -z "$(printf '%s\n' "$BODY" | sed -n 2p)" ] || err "the second line must be blank"
+printf '%s\n' "$BODY" | LC_ALL=C grep -n '[^ -~	]' >/dev/null && err "non-ASCII characters: $(printf '%s\n' "$BODY" | LC_ALL=C grep -n '[^ -~	]' | head -3 | cut -c1-60)"
+printf '%s\n' "$BODY" | grep -Eiq '^(co-authored-by|generated-by|assisted-by):.*(claude|anthropic|copilot|gpt|agent)' &&
+  err "no attribution trailer for an agent"
+
+# Hard wrap: in the body, two non-empty lines in a row are one paragraph broken in two, unless they are list items,
+# table rows, indented (code), or the trailer block at the end.
+printf '%s\n' "$BODY" | awk '
+  NR <= 2 { prev = ""; next }
+  function plain(s) { return s != "" && s !~ /^(    |\t|[-*] |[0-9]+\. |\|)/ && s !~ /^[A-Za-z-]+: / }
+  { if (plain(prev) && $0 != "" && $0 !~ /^(    |\t|[-*] |[0-9]+\. |\|)/ && $0 !~ /^[A-Za-z-]+: /) {
+      printf "commit-msg: line %d continues the paragraph of line %d (hard wrap?)\n", NR, NR - 1 > "/dev/stderr"; bad = 1 }
+    prev = $0 }
+  END { exit bad }' || fail=1
+
+[ $fail -eq 0 ] || { echo "commit-msg: message kept in $MSG" >&2; exit 1; }
