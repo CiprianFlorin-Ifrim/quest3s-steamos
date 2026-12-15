@@ -47,6 +47,7 @@ vrcompositor resolves only five functions from the library (names found in its b
 - **R2:** the layout of `XRMotionEstimationSharedTexture` and the expected output (vector format, resolution, confidence), from the client and vrcompositor's `vrmotionvectors.cpp` use.
 - **R3:** Qualcomm's EVA optical flow (DME) interface in `libeva.so` on the 3S, and its cost at 2x 1832x1920 at 72 to 120 Hz; otherwise the GPU path's cost next to the compositor's budget.
 - **R4:** the setting that turns motion smoothing on in SteamVR on the Frame (today `motionSmoothing` is off in our settings) and how vrcompositor decides that the estimator is present.
+  - Answered 2026-12-15: the Frame's own driver settings (`frame_hmd_additional.vrsettings`) set `motionSmoothing` false over SteamVR's default true, with `appMotionVectors` true and the same reprojection criteria that our q3s_additional.vrsettings already carries; so on the Frame motion smoothing is off until the user turns it on in SteamVR's settings, and games' own motion vectors are used. vrcompositor's CVPMotionEstimation loads the library only then and logs "[CMotionVectors] Failed to initialize CVP Motion Estimator", "Could not load %s" or "Failed to connect XRSession to XRService" when the estimator is missing. So the replacement matters only for users who switch motion smoothing on, as on the Frame.
 
 ## Verification
 
