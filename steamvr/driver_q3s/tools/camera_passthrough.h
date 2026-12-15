@@ -27,6 +27,8 @@ enum PassthroughResult : int {
 };
 
 // Camera types: each has its own region in the shared state. The Frame's XRService uses 1 for the colour pair.
+// vrcompositor starts its tracked camera only when type 0 has shared frames too (0x15f938: type 0 ready, or type 1
+// ready and the room view byte set, and the second test runs only after the start succeeded).
 enum PassthroughCameraType : int {
 	PT_CameraTracking = 0,
 	PT_CameraPassthrough = 1,
@@ -85,9 +87,15 @@ struct PassthroughFrameMeta {
 };
 static_assert(sizeof(PassthroughFrameMeta) == 0xf8, "PassthroughFrameMeta layout");
 
+// State bytes +2..+6 (GetQuality reads them, SetQuality writes them). vrcompositor copies them into its tracked
+// camera in its per-frame update (0x15fd08); GetQuality returns whether +2 is set, and the compositor asks for camera frames
+// (consumer flag) only when +4 is set (0x15fd50 to 0x15f938). Checked live: neither byte alone starts the frames.
 struct PassthroughQuality {
-	uint32_t value;   // state +2
-	uint8_t flag;     // state +6
+	uint8_t enabled;              // state +2
+	uint8_t unknown3;             // state +3
+	uint8_t compositor_room_view; // state +4
+	uint8_t unknown5;             // state +5
+	uint8_t unknown6;             // state +6
 	uint8_t pad[3];
 };
 

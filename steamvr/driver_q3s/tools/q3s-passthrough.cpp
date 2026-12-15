@@ -580,6 +580,16 @@ int main()
 	}
 	Log("shared camera frames set up (%u per camera, NV12 %ux%u, stride %u)\n", kOurBuffers, cfg.visible_width,
 	    cfg.visible_height, cfg.width);
+	// vrcompositor starts its tracked camera only when camera type 0 has shared frames as well, and then asks for
+	// type 1's frames only when the state's room view bytes are set (camera_passthrough.h). Type 0 gets the same
+	// buffers and is never published; the compositor does not read it here.
+	r = ovr.pt->SetupSharedCameraFrames(q3s::PT_CameraTracking, &setup, &attrs[0][0]);
+	if (r != q3s::PT_Ok)
+		Log("SetupSharedCameraFrames (type 0): %d\n", r);
+	q3s::PassthroughQuality room_view = {};
+	room_view.enabled = 1;
+	room_view.compositor_room_view = 1;
+	ovr.pt->SetQuality(&room_view);
 
 	float head_from_camera[2][12];
 	for (int c = 0; c < 2; c++) {
@@ -717,6 +727,8 @@ int main()
 			    (now - meta[0].time) * 1e3);
 		published++;
 	}
+	const q3s::PassthroughQuality off = {};
+	ovr.pt->SetQuality(&off);
 	ovr.shut();
 	vk.Destroy();
 	for (Nv12Buffer &b : ours) {
