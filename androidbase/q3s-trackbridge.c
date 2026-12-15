@@ -225,6 +225,21 @@ static void update_presence(const char *why)
 // The drivers may also report motion on their connection (one byte '1'), see serve().
 // The activity socket, for q3s-standins' idle notices: one byte per datagram, '0' idle, '1' active. Only root and
 // system (uid 0, 1000) are listened to, so no other process can make the headset look taken off.
+// The wake to q3s-standins' VR power manager (abstract socket @q3s-vrpm): it moves from standby back to mounted,
+// so trackingservice runs its activity monitor again (it reports nothing more after one idle notice until then).
+static void wake_send(void)
+{
+	static int sock = -1;
+	if (sock < 0) sock = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (sock < 0) return;
+	struct sockaddr_un a = { .sun_family = AF_UNIX };
+	static const char name[] = "q3s-vrpm";
+	memcpy(a.sun_path + 1, name, sizeof(name) - 1);
+	const char c = '1';
+	if (sendto(sock, &c, 1, MSG_NOSIGNAL, (struct sockaddr *)&a, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + sizeof(name) - 1)) != 1)
+		fprintf(stderr, "q3s-trackbridge: wake notice not delivered to the power manager: %s\n", strerror(errno));
+}
+
 static int activity_open(void)
 {
 	int s = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -385,6 +400,7 @@ static int serve(int fd, const struct q3s_region_msg *m)
 					ps_active = 1;
 					ps_activity_known = 1;
 					update_presence("moving again, head pose");
+					wake_send();
 				}
 				continue;
 			}

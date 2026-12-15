@@ -12,8 +12,9 @@
 //       As in Android's AppOpsService defaults for root and system: allowed for uid 0 and 1000, ignored for
 //       every other UID. Watches are accepted; nothing changes, so no callback ever fires.
 //   oculus.internal.power.IVrPowerManager/default
-//       Meta's VR power manager (system server). A registered client is told STANDBY (1), then RUNNING (2).
-//       Locks are accepted; the power state never changes after that. Idle notices (trackingservice's activity
+//       Meta's VR power manager (system server). Its state machine as far as it applies here (mounted, waiting for
+//       sleep, then on a wake from the bridge standby and mounted again); each client is told the current state when
+//       it registers and every change after that. Locks are accepted. Idle notices (trackingservice's activity
 //       monitor: notifyDeviceIdle when the headset lies still, notifyDeviceNotIdle when it moves again) are how
 //       Horizon tells on the Quest 3S that the headset was taken off or put on (the MCU's proximity is not armed
 //       on this device). They are passed to the bridge (q3s-trackbridge, abstract socket @q3s-activity), which
@@ -42,6 +43,8 @@
 #include <android/binder_parcel.h>
 #include <android/binder_status.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <time.h>
 #include <pthread.h>
 #include <fcntl.h>
 #include <sys/eventfd.h>
@@ -262,33 +265,117 @@ static binder_status_t appops_tx(AIBinder *b, transaction_code_t code, const APa
 
 enum { PM_REGISTER_CLIENT = 1, PM_UNREGISTER_CLIENT, PM_NOTIFY_ALMOST_IDLE, PM_NOTIFY_IDLE, PM_NOTIFY_NOT_IDLE,
 	PM_ACQUIRE_LOCK, PM_RELEASE_LOCK, PM_IS_LOCKED };
-enum { PM_STATE_STANDBY = 1, PM_STATE_RUNNING = 2 };
+// VrpmStateMachine's states (oculus-system-services.jar), which clients get as they are in onStateChange.
+enum { PM_STATE_MOUNTED = 1, PM_STATE_UNMOUNTED = 2, PM_STATE_STANDBY = 3, PM_STATE_WAITING_FOR_SLEEP = 4 };
 static const char kPowerHash[] = "9737006028ac69ec5357f7238058cd765c5b26c4";
 static AIBinder_Class *power_client_class;
 
 static binder_status_t no_tx(AIBinder *b, transaction_code_t c, const AParcel *i, AParcel *o) { (void)b; (void)c; (void)i; (void)o; return STATUS_UNKNOWN_TRANSACTION; }
 
-static void power_notify(AIBinder *client, int32_t state)
+static binder_status_t power_notify(AIBinder *client, int32_t state)
 {
 	AParcel *in = NULL, *out = NULL;
-	if (AIBinder_prepareTransaction(client, &in) != STATUS_OK) return;
+	binder_status_t r = AIBinder_prepareTransaction(client, &in);
+	if (r != STATUS_OK) return r;
 	AParcel_writeInt32(in, state);
-	binder_status_t r = AIBinder_transact(client, 1, &in, &out, FLAG_ONEWAY);   // onStateChange(int), one way
+	r = AIBinder_transact(client, 1, &in, &out, FLAG_ONEWAY);   // onStateChange(int), one way
 	if (out) AParcel_delete(out);
 	printf("q3s-standins: IVrPowerManagerClient.onStateChange(%d): %d\n", state, r);
 	fflush(stdout);
+	return r;
 }
 
+// The registered clients, kept as Meta's VrPowerManagerService keeps them (ClientList), and its state machine, as far as
+// it applies here: HEADSET_MOUNTED at start; an idle notice while mounted goes to WAITING_FOR_SLEEP_MSG; a wake goes
+// through STANDBY back to HEADSET_MOUNTED. Each change goes to every client, as onEnterState does. trackingservice
+// maps these to its own power states (mounted RUNNING, standby STANDBY; it ignores WAITING_FOR_SLEEP_MSG) and builds
+// its activity monitor again on RUNNING: after one idle notice the monitor reports nothing more until then, so without
+// the cycle the headset could go to standby only once.
+// Unlike Horizon, it does not stay in STANDBY: there trackingservice stops head tracking after about 3 minutes, and
+// Horizon's wake comes from the MCU while the system sleeps, which does not happen here (the SoC does not suspend).
+// The wake is the head pose: the SteamVR driver sees it move and the bridge reports it on the abstract socket
+// @q3s-vrpm, so tracking must keep running while SteamVR is in standby.
+#define MAX_POWER_CLIENTS 16
+static pthread_mutex_t power_lock = PTHREAD_MUTEX_INITIALIZER;
+static AIBinder *power_clients[MAX_POWER_CLIENTS];
+static int power_state = PM_STATE_MOUNTED;
+
+static void power_keep(AIBinder *client)
+{
+	pthread_mutex_lock(&power_lock);
+	for (int i = 0; i < MAX_POWER_CLIENTS; i++)
+		if (!power_clients[i]) { AIBinder_incStrong(client); power_clients[i] = client; break; }
+	pthread_mutex_unlock(&power_lock);
+}
+
+// With power_lock held. A client whose process died is dropped.
+static void power_enter(int32_t state, const char *why)
+{
+	if (power_state == state) return;
+	printf("q3s-standins: VrPowerManager state %d -> %d (%s)\n", power_state, state, why);
+	fflush(stdout);
+	power_state = state;
+	for (int i = 0; i < MAX_POWER_CLIENTS; i++) {
+		if (!power_clients[i]) continue;
+		if (power_notify(power_clients[i], state) == STATUS_DEAD_OBJECT) {
+			AIBinder_decStrong(power_clients[i]);
+			power_clients[i] = NULL;
+		}
+	}
+}
+
+// The bridge's wake notices: one byte '1', from root or system only (SCM_CREDENTIALS).
+static void *power_wake_listener(void *arg)
+{
+	(void)arg;
+	int s = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	struct sockaddr_un a = { .sun_family = AF_UNIX };
+	static const char name[] = "q3s-vrpm";
+	memcpy(a.sun_path + 1, name, sizeof(name) - 1);
+	const int on = 1;
+	if (s < 0 || setsockopt(s, SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) < 0 ||
+	    bind(s, (struct sockaddr *)&a, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + sizeof(name) - 1)) < 0) {
+		printf("q3s-standins: socket @%s: %s; the headset cannot wake from standby\n", name, strerror(errno));
+		fflush(stdout);
+		if (s >= 0) close(s);
+		return NULL;
+	}
+	for (;;) {
+		char c;
+		union { struct cmsghdr h; char buf[CMSG_SPACE(sizeof(struct ucred))]; } u;
+		struct iovec v = { &c, 1 };
+		struct msghdr msg = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = u.buf, .msg_controllen = sizeof(u.buf) };
+		if (recvmsg(s, &msg, 0) != 1) continue;
+		const struct ucred *cr = NULL;
+		for (struct cmsghdr *h = CMSG_FIRSTHDR(&msg); h; h = CMSG_NXTHDR(&msg, h))
+			if (h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_CREDENTIALS) cr = (const struct ucred *)CMSG_DATA(h);
+		if (!cr || (cr->uid != 0 && cr->uid != 1000) || c != '1') {
+			printf("q3s-standins: ignored a wake notice (pid %d, uid %d)\n", cr ? cr->pid : -1, cr ? (int)cr->uid : -1);
+			fflush(stdout);
+			continue;
+		}
+		pthread_mutex_lock(&power_lock);
+		// Clients do not handle WAITING_FOR_SLEEP_MSG (they stay RUNNING), so HEADSET_MOUNTED alone would be "the same
+		// state" to them and their activity monitor would not be built again: go through STANDBY first.
+		if (power_state == PM_STATE_WAITING_FOR_SLEEP) power_enter(PM_STATE_STANDBY, "wake while waiting for sleep");
+		power_enter(PM_STATE_MOUNTED, "wake");
+		pthread_mutex_unlock(&power_lock);
+	}
+}
+
+// A new client gets the current state, as ClientList.registerClient does.
 static void *power_announce(void *arg)
 {
 	AIBinder *client = arg;
 	usleep(200 * 1000);   // after the registerClient reply
-	power_notify(client, PM_STATE_STANDBY);
-	usleep(100 * 1000);
-	power_notify(client, PM_STATE_RUNNING);
+	pthread_mutex_lock(&power_lock);
+	const int state = power_state;
+	pthread_mutex_unlock(&power_lock);
+	power_notify(client, state);
 	AIBinder_decStrong(client);
 	return NULL;
 }
+
 
 // An idle notice to the bridge: one byte, '0' idle, '1' active. Datagrams, so a bridge that is not (yet) running
 // loses nothing but this notice; the bridge assumes active until told.
@@ -313,6 +400,7 @@ static binder_status_t power_tx(AIBinder *b, transaction_code_t code, const APar
 	case PM_REGISTER_CLIENT:
 		if (AParcel_readStrongBinder(in, &client) != STATUS_OK || !client) return reply_ok(out);
 		if (!AIBinder_associateClass(client, power_client_class)) { AIBinder_decStrong(client); return reply_ok(out); }
+		power_keep(client);
 		{
 			pthread_t t;
 			if (pthread_create(&t, NULL, power_announce, client) == 0) pthread_detach(t);
@@ -331,6 +419,11 @@ static binder_status_t power_tx(AIBinder *b, transaction_code_t code, const APar
 		printf("q3s-standins: IVrPowerManager.notifyDevice%s\n", code == PM_NOTIFY_IDLE ? "Idle" : "NotIdle");
 		fflush(stdout);
 		activity_send(code == PM_NOTIFY_NOT_IDLE);
+		if (code == PM_NOTIFY_IDLE) {   // Horizon acts on it only while mounted
+			pthread_mutex_lock(&power_lock);
+			if (power_state == PM_STATE_MOUNTED) power_enter(PM_STATE_WAITING_FOR_SLEEP, "device idle");
+			pthread_mutex_unlock(&power_lock);
+		}
 		return reply_ok(out);
 	case PM_UNREGISTER_CLIENT:
 	case PM_ACQUIRE_LOCK:
@@ -585,6 +678,8 @@ int main(void)
 	add_service("oculus.internal.IVrFocusService", focus_tx, "vrfocus", false);
 	add_service("oculus.internal.ISettingsProxy", settings_tx, "settingsproxy", false);
 	add_service("oculus.internal.telemetry.ITelemetryService", telemetry_tx, "TelemetryService", false);
+	pthread_t pl;
+	if (pthread_create(&pl, NULL, power_wake_listener, NULL) == 0) pthread_detach(pl);
 	pool_start();
 	pool_join();
 	return 0;
