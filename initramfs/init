@@ -441,6 +441,7 @@ mount_home() {
     else log "home: copy of the image's /home failed"; fi
   fi
   log "home: $h:$p export $e mounted at /home ($(df -h "$r/home" | awk 'NR==2 {print $3 " used of " $2}'))"
+  HOME_NBD="$h $p $e"
   # The time: the Quest 3S's hardware clock keeps counting on the battery but cannot be set, so SteamOS keeps the offset
   # of the NTP time from it in /var/lib/q3s (q3s-rtc-offset.service). /var is not bound yet, so read it from the folder
   # behind /var; a file from before the move (/home/.q3s) counts when it is the newer one. Setting the time here, before
@@ -513,6 +514,11 @@ if [ -n "$ROOT_SPEC" ] && [ "$usb_ok" = "1" ]; then
       mkdir -p /newroot/run/systemd/sleep.conf.d
       printf '[Sleep]\nAllowSuspend=no\nAllowHibernation=no\nAllowSuspendThenHibernate=no\nAllowHybridSleep=no\n' \
         > /newroot/run/systemd/sleep.conf.d/50-q3s-netroot.conf
+      # Reconnection after a drop of the USB link (task 38.6): one q3s-nbd --watch per device hands the kernel a new
+      # connection when the old one dies. They need no files, so they keep working when the root stalls, and they
+      # outlive switch_root as the rescue services do.
+      /bin/q3s-nbd --watch "$nbd_host" "$nbd_port" "$nbd_export" /dev/nbd0 > /dev/null 2>&1 &
+      [ -n "${HOME_NBD:-}" ] && /bin/q3s-nbd --watch $HOME_NBD /dev/nbd1 > /dev/null 2>&1 &
       mount --move /proc /newroot/proc
       mount --move /sys /newroot/sys
       exec switch_root /newroot /usr/lib/systemd/systemd --log-target=kmsg
