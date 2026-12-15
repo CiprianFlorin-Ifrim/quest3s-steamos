@@ -27,7 +27,7 @@ Beyond motion smoothing, the same server is where the play space (prd-45) could 
 
 ## Open points (research before the implementation)
 
-- **R1:** the transport (socket name or path, framing, the shared memory or fd passing) and the function ids, from the library's client and server code.
+- **R1:** the transport and the function ids. Found so far (2026-12-15): the client meets XRService through POSIX shared memory named `/xrservice-ipc` ("Failed to initialize shared mem with XRService", "No running XRService instance found"); the library imports `shm_open`, `memfd_create`, `mmap`, `ftruncate`, `socket`, `socketpair`, `connect`, `sendmsg` and `recvmsg` (descriptor passing, so buffers and textures go across as file descriptors), process-shared condition variables (`pthread_cond_*`, `pthread_cond_clockwait`) and `syscall`; the client starts "reverse dispatcher" threads (calls from the server back to the client); client and server compare a `clientServerInteractionBehaviorVersion` and refuse a mismatch. Left: the segment's layout, the socket address and the call framing (`XRIPCFunctionId`, `XRIPCReturn`), from `PE_XRIPC*` in the library.
 - **R2:** the layout of `XRMotionEstimationSharedTexture` and the expected output (vector format, resolution, confidence), from the client and vrcompositor's `vrmotionvectors.cpp` use.
 - **R3:** Qualcomm's EVA optical flow (DME) interface in `libeva.so` on the 3S, and its cost at 2x 1832x1920 at 72 to 120 Hz; otherwise the GPU path's cost next to the compositor's budget.
 - **R4:** the setting that turns motion smoothing on in SteamVR on the Frame (today `motionSmoothing` is off in our settings) and how vrcompositor decides that the estimator is present.
