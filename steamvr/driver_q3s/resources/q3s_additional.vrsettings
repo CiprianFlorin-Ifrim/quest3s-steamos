@@ -126,6 +126,15 @@
 	"vrlink.client": {
 		"preferredRefreshRate": 120
 	},
+	"camera": {
+		"enableCamera": true,
+		"showOnController": false,
+		"enableCameraForCollisionBounds": false,
+		"roomView": 2,
+		"lightSourceFrequency": 0,
+		"autoLowerPassthroughResolution": 1,
+		"AllowBubbleInImmersiveApps": true
+	},
 	"internal": {
 		"autoCenterPlayArea": false,
 		"enableXRServiceOverlays": false

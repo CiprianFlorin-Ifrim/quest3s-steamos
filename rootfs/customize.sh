@@ -263,6 +263,14 @@ mkdir -p "$R/etc/systemd/system/sockets.target.wants"
 ln -sf /etc/systemd/system/q3s-screenshot.socket "$R/etc/systemd/system/sockets.target.wants/q3s-screenshot.socket"
 log "screenshots: q3s-screenshot.socket"
 
+# Room view cameras (docs/design/prd-49-passthrough.md): q3s-passthrough, from the driver package, as a user unit of
+# the VR session that gamescope-session.target wants, as the Frame's steamvr-v4l2cam.service.
+test -x "$R/usr/lib/q3s/steamvr/q3s/bin/linuxarm64/q3s-passthrough"
+install -m 644 "$SRC/systemd/q3s-passthrough.service" "$R/usr/lib/systemd/user/"
+mkdir -p "$R/usr/lib/systemd/user/gamescope-session.target.wants"
+ln -sf ../q3s-passthrough.service "$R/usr/lib/systemd/user/gamescope-session.target.wants/q3s-passthrough.service"
+log "room view cameras: q3s-passthrough.service"
+
 # Horizon's VR clock levels (docs/design/prd-46-power-levels.md): q3s-power pins the GPU and the CPU clusters per state,
 # idle from boot and worn while the SteamVR driver says so; the driver reaches it over /run/q3s-power.sock.
 gcc -O2 -Wall -Wextra -Werror -o "$R/usr/lib/q3s/q3s-power" "$SRC/tools/power/q3s-power.c"

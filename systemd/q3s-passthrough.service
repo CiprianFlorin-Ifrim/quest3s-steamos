@@ -1,0 +1,16 @@
+# The Quest 3S colour cameras for SteamVR's room view (task 49.2e, docs/design/prd-49-passthrough.md): a user unit
+# of the VR session, as the Frame's steamvr-v4l2cam.service. q3s-passthrough sets up its camera buffers in SteamVR
+# and starts the cameras only while the room view is on.
+[Unit]
+Description=Quest 3S room view cameras (q3s-passthrough)
+After=steamvr.service
+Requires=steamvr.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=5
+ExecStart=/usr/lib/q3s/steamvr/q3s/bin/linuxarm64/q3s-passthrough
+SyslogIdentifier=q3s-passthrough
+Slice=session.slice

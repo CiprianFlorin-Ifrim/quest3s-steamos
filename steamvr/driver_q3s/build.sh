@@ -10,8 +10,8 @@ OUT="${1:?usage: build.sh <output dir>}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 export DEBIAN_FRONTEND=noninteractive
 
-command -v g++ >/dev/null && command -v curl >/dev/null || {
-  apt-get update -qq && apt-get install -y -qq g++ curl ca-certificates >/dev/null
+command -v g++ >/dev/null && command -v curl >/dev/null && [ -f /usr/include/vulkan/vulkan.h ] || {
+  apt-get update -qq && apt-get install -y -qq g++ curl ca-certificates libvulkan-dev >/dev/null
 }
 INC="$OUT/include"
 mkdir -p "$INC"
@@ -34,4 +34,9 @@ echo "built $PKG/bin/linuxarm64/driver_q3s.so"
 # own libopenvr_api.so at run time.
 g++ -std=c++17 -O2 -Wall -Wextra -isystem "$INC" -o "$PKG/bin/linuxarm64/q3s-notify" "$HERE/tools/q3s-notify.cpp" -ldl
 echo "built $PKG/bin/linuxarm64/q3s-notify"
+# q3s-passthrough (tools/q3s-passthrough.cpp): the room view's camera frames, in place of the Frame's XRService
+# (docs/design/prd-49-passthrough.md); SteamVR's libopenvr_api.so is opened at run time, Vulkan is the system's.
+g++ -std=c++17 -O2 -Wall -Wextra -isystem "$INC" -I "$HERE/../../include" -I "$HERE/tools" \
+  -o "$PKG/bin/linuxarm64/q3s-passthrough" "$HERE/tools/q3s-passthrough.cpp" -ldl -lvulkan
+echo "built $PKG/bin/linuxarm64/q3s-passthrough"
 objdump -T "$PKG/bin/linuxarm64/driver_q3s.so" | grep -E "HmdDriverFactory|GLIBC_2\.[0-9]+" | grep -o "HmdDriverFactory\|GLIBC_2\.[0-9]*\|GLIBCXX_[0-9.]*" | sort -uV | tail -4
