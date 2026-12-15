@@ -18,7 +18,8 @@
  * environment region (oculus.internal.ITrackingEnvironment, 32 bytes: u32 sequence, u32 sequence copy, then
  * double-buffered u32 state[2], u32 counter[2], f32 floor[2]; read with q3s_read_latest at offset 0x18, size 4).
  * The floor is the height of the floor in tracking space (y up, the origin where tracking started): NaN until the
- * headset is worn, then for example -0.76 m when tracking started at desk height (task 45, prd-45).
+ * headset is worn (0 before the tracker first fills it), then for example -0.76 m when tracking started at desk height
+ * (task 45, prd-45). The bridge counts a floor 10 cm to 3 m below the origin as valid.
  *
  * Region layout, from Meta's reader libheadtracker.oculus.so (HEAD_TRACKER, 5552 bytes of data at offset 16 of
  * an ashmem region of 5568 bytes on firmware v71); offsets from the data start:

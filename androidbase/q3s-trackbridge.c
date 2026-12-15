@@ -243,7 +243,8 @@ static void check_floor(void)
 	if (!env_map) return;
 	float f;
 	q3s_read_latest(env_map, Q3S_ENV_FLOOR_OFFSET, sizeof(f), &f);
-	const int valid = isfinite(f) && f > -3.0f && f < 0.5f;   // below where tracking started, within 3 m
+	// Below where tracking started, by 10 cm to 3 m: the region holds 0 before the tracker first fills it.
+	const int valid = isfinite(f) && f > -3.0f && f < -0.1f;
 	if (valid == fl_valid && (!valid || fabsf(f - fl_floor) < 0.01f)) return;
 	fl_valid = valid;
 	if (valid) fl_floor = f;
