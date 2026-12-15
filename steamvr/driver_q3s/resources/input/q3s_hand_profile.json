@@ -1,0 +1,39 @@
+{
+	"jsonid": "input_profile",
+	"controller_type": "q3s_hand",
+	"device_class": "TrackedDeviceClass_Controller",
+	"input_bindingui_mode": "controller_handed",
+	"input_source": {
+		"/input/trigger": {
+			"type": "trigger",
+			"order": 1,
+			"value": true,
+			"click": true
+		},
+		"/input/grip": {
+			"type": "trigger",
+			"order": 2,
+			"value": true,
+			"click": true
+		},
+		"/input/skeleton/left": {
+			"type": "skeleton",
+			"skeleton": "/skeleton/hand/left",
+			"side": "left"
+		},
+		"/input/skeleton/right": {
+			"type": "skeleton",
+			"skeleton": "/skeleton/hand/right",
+			"side": "right"
+		},
+		"/pose/raw": {
+			"type": "pose"
+		}
+	},
+	"default_bindings": [
+		{
+			"app_key": "openvr.component.vrcompositor",
+			"binding_url": "vrcompositor_bindings_q3s_hand.json"
+		}
+	]
+}

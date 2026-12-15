@@ -25,7 +25,9 @@
 #include <cstdarg>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -135,6 +137,8 @@ void Log(const char *fmt, ...)
 	if (VRDriverLog())
 		VRDriverLog()->Log(line);
 }
+
+#include "hands.h"
 
 class Display : public IVRDisplayComponent {
 public:
@@ -261,6 +265,10 @@ public:
 		if (size)
 			response[0] = 0;
 	}
+
+	// The hand devices (task 33): the tracking thread asks the bridge for the hand region and hands it over.
+	void SetHands(hands::Hands *h) { hands_ = h; }
+	double OriginHeight() const { return origin_height_.load(std::memory_order_relaxed); }
 
 	// Before the first tracked state: connected, no pose yet. A fixed pose here would lock the world to the
 	// user's head while Meta's tracking starts.
@@ -577,8 +585,28 @@ private:
 		union {
 			q3s_presence_msg pm;
 			q3s_floor_msg fm;
+			q3s_region_msg rm;
 		} u;
-		const ssize_t n = recv(sock, &u, sizeof(u), MSG_DONTWAIT);
+		iovec iov = { &u, sizeof(u) };
+		union { char buf[CMSG_SPACE(sizeof(int))]; cmsghdr align; } cb;
+		msghdr mh = {};
+		mh.msg_iov = &iov;
+		mh.msg_iovlen = 1;
+		mh.msg_control = cb.buf;
+		mh.msg_controllen = sizeof(cb.buf);
+		const ssize_t n = recvmsg(sock, &mh, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+		int fd = -1;
+		for (cmsghdr *c = n > 0 ? CMSG_FIRSTHDR(&mh) : nullptr; c; c = CMSG_NXTHDR(&mh, c))
+			if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS)
+				memcpy(&fd, CMSG_DATA(c), sizeof(int));
+		// The hand region, the bridge's answer to our 'H' (Hands takes the descriptor).
+		if (n == (ssize_t)sizeof(u.rm) && u.rm.magic == Q3S_REGION_MAGIC && u.rm.type == 6 && fd >= 0 && hands_ &&
+		    u.rm.data_size == Q3S_HAND_DATA_SIZE && (uint64_t)u.rm.data_offset + u.rm.data_size <= u.rm.map_size) {
+			hands_->Attach(fd, u.rm);
+			return true;
+		}
+		if (fd >= 0)
+			close(fd);
 		if (n == (ssize_t)sizeof(u.pm) && u.pm.magic == Q3S_PRESENCE_MAGIC && u.pm.worn <= 1) {
 			SetWorn(u.pm.worn == 1);
 			return true;
@@ -731,6 +759,10 @@ private:
 					continue;
 				}
 				Log("q3s: head region from the bridge: %u bytes, data at %u, clock %d\n", msg.map_size, msg.data_offset, msg.clock_id);
+				if (hands_) {
+					const char h = Q3S_HAND_REQUEST;
+					send(sock, &h, 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+				}
 				last_seq = 0;
 				last_time = 0;
 				last_new = report_start = Now(msg.clock_id);
@@ -745,6 +777,8 @@ private:
 				continue;
 			if (pf.revents) {
 				Log("q3s: the bridge closed its connection; head region released\n");
+				if (hands_)
+					hands_->Detach();
 				SetWorn(true);
 				munmap((void *)map, msg.map_size);
 				close(sock);
@@ -849,6 +883,7 @@ private:
 	VRInputComponentHandle_t proximity_ = k_ulInvalidInputComponentHandle;
 	bool worn_ = true;   // /proximity as last reported
 	std::atomic<double> origin_height_{kOriginHeight};   // the tracking origin's height above the floor
+	hands::Hands *hands_ = nullptr;
 	bool have_floor_ = false;                             // origin_height_ comes from the tracker
 	int power_sock_ = -1, power_sent_ = -1;   // q3s-power link and the state last sent (tracking thread only)
 	time_t power_check_at_ = 0;
@@ -865,6 +900,11 @@ public:
 			Log("q3s: TrackedDeviceAdded failed\n");
 			return VRInitError_Driver_Failed;
 		}
+		// Hands (task 33) unless driver_q3s.enableHands is false.
+		EVRSettingsError err = VRSettingsError_None;
+		const bool hands_on = VRSettings()->GetBool("driver_q3s", "enableHands", &err);
+		if (err != VRSettingsError_None || hands_on)
+			hmd_.SetHands(&hands_);
 		return VRInitError_None;
 	}
 
@@ -875,6 +915,7 @@ public:
 	{
 		hmd_.UpdatePose();
 		hmd_.UpdateTiming();
+		hands_.Frame(hmd_.OriginHeight());
 		VREvent_t event;
 		while (VRServerDriverHost()->PollNextEvent(&event, sizeof(event))) {
 		}
@@ -885,6 +926,7 @@ public:
 	void LeaveStandby() override {}
 
 private:
+	hands::Hands hands_;
 	Hmd hmd_;
 };
 
