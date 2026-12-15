@@ -42,3 +42,21 @@ Steam shows the battery level and the charging state, and the headset's status L
   Valve's LED controller reads the same folder.
 - Design: q3s-charger (C, tools/power/q3s-charger.c) and q3s-charger.service, the same unit shape as Valve's (RuntimeDirectory deckardcharger, the /run/vpower link, before basic.target), the same files, rules and formats, every 2 s. Sources: the PMIC charger's node (battery: status, time estimates), the fuel gauge (bq27z561-0: capacity as Android's battery service and UPower show it, current), usb (online) and the ucsi source node (the PD contract). Rejected: renaming or adding a BAT0 node (mode 2 has no AC state) and changing SDL's view (Steam's own idle rules should see what the Frame shows).
 - First run (scratch folder, Mac USB-C port): ac_status "Connected slow", battery_status "Full", battery_percent "100.0", secs_until_battery_full "0", secs_until_shutdown_request "-1", typec_contract "Valid=1, Voltage=5000mV, Current=3000mA".
+
+## Decided design (2026-12-15, with the user)
+
+Charge tiers and Steam:
+- q3s-charger sorts the negotiated USB-PD power into three tiers: slow under 18 W (Meta's minimum for the Quest 3S, its in-box adapter is 18 W), normal from 18 to 40 W, fast from 40 W (Valve's limit) up to the 45 W of Meta's dock adapter. The thresholds are named constants.
+- Valve's files stay as they are for Steam: ac_status is "Connected slow" for slow and "Connected" for normal and fast (Steam's client knows only Connected, ConnectedSlow, Disconnected and Unknown), so Steam's standard battery icons apply unchanged. A new file next to them, charge_speed ("none", "slow", "normal", "fast"), carries the three tiers for our own users.
+- A small SteamVR client of ours shows a SteamVR notification (the public IVRNotifications interface) when a charger is plugged in and when its tier changes ("Slow charger", "Charging", "Fast charging"). Steam itself is not changed (its notification list is not open to other programs). The client waits for changes of the charge files and renders nothing itself, so its cost is negligible.
+
+Power LED, only while the headset is not worn (off while worn, as Meta's sensors HAL keeps it while the cameras run):
+- yellow breathing: slow charging; green breathing: normal charging; cyan breathing: fast charging; green static: full (the charger's "Full" state, not exactly 100 %);
+- red double flash (on, off, on, long pause): plugged in but not charging (heat pause, or a supply too weak for the load);
+- no charger: off; no charger and under 20 % (off again above 22 %): red static;
+- low battery with a charger: the charging colour wins; headset powered off: the firmware's own charging light.
+- Breathing and flashing by the LED hardware's patterns where the driver offers them (no CPU wakeups), a slow software pattern otherwise. A tier must hold for a few seconds before the colour changes. Moderate brightness.
+- Architecture as on the Frame: q3s-charger writes the state files, a separate small LED service reads them and drives the red, green and blue LEDs (as Valve's ledcontrol reads /run/deckardcharger); q3s-androidbase no longer gives the LED files to Meta's services, so the two cannot fight over the LED.
+- Brightness: a driver setting (as the hand modes), changed in SteamVR's settings file or by command. Valve's own "Status LED brightness" slider (SteamOS/StatusLEDBrightness) is limited to the Steam Deck OLED by a board check, and enabling it would mean posing as a Steam Deck; left aside unless a way is found that Steam client updates do not undo.
+
+To check with the user: the negotiation with Meta's 18 W and a 45 W adapter in SteamOS and in Horizon (the contract voltage and current, the battery current, the time to full); the LED driver's hardware pattern support.
