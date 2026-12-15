@@ -15,11 +15,11 @@ SteamVR's room view (the outside world on the panel, from the dashboard's toggle
 - Two colour cameras (imx471) and four tracking cameras (og0ve1b), all through Meta's camera stack in our Android base; the tracker already receives camera streams there (CameraStream clients: hand, constellation, iobt, object, ocal; trackingservice sets up `IOTcompositeStream` and `IOTColorCompositeStream`).
 - Meta's passthrough on Horizon is composed by its own services (mrsystemservice and the VR runtime), which our base does not run; the colour stream's client interface is what driver_q3s would use instead.
 
-## Design (proposed)
+## Design
 
-1. **Frames:** a client of Meta's camera stream service in the base (like the bridge for the head region) asks for the colour composite stream and hands its buffers (dma-buf) to driver_q3s, zero copy.
-2. **SteamVR side:** driver_q3s implements `IVRCameraComponent_003` with the stereo pair's intrinsics and extrinsics from the headset's own calibration (persist) and the frames above; room view without depth first (`Prop_SupportsRoomViewDepthProjection_Bool` false).
-3. **Depth later:** a mesh from Meta's tracker (its scene and floor data) into the same block queue layout that driver_cv fills, for depth projection as on the Frame.
+1. **Frames (done, 49.2a):** q3s-cambridge in the base takes the colour pair from Meta's camera stream service and hands the gralloc dma-bufs and per-frame timestamps to SteamOS on `@q3s-camera`.
+2. **SteamVR side (revised 2026-12-15, 49.2e):** `q3s-passthrough`, our own SteamOS user service in C++ in place of the Frame's XRService. It is an OpenVR background client that gets `IVRCameraPassthroughInternal_001` and does what XRService does: set its Vulkan device ([0]); allocate 4 NV12 dma-bufs per camera at the camera size and set them up once ([1], description: count 4, width, height, flag byte 1, spline lookup size 101 x 101); for each frame pair while the compositor wants frames ([2]), pick a buffer the compositor does not hold ([3]), convert Meta's NV21 into it (the compositor imports NV12 and P010 only; NV21 differs by the order of the chroma bytes, so one small Vulkan compute pass per camera), write the metadata ([5]) and publish ([4]). Intrinsics, distortion and extrinsics come from Meta's factory calibration on persist; the spline lookup images ([6]) are made from its Fisheye62 model.
+3. **Depth later:** a mesh from Meta's tracker (its scene and floor data) into the same block queue layout that the Frame fills (`/xrservice/roomview3d/meshData`, `meshLayout`), for depth projection as on the Frame.
 
 ## Open points
 
