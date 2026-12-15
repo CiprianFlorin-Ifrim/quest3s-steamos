@@ -497,6 +497,16 @@ if [ -n "$ROOT_SPEC" ] && [ "$usb_ok" = "1" ]; then
       touch $H/udhcpd.leases
       chroot /newroot /run/q3s-rescue/busybox udhcpd /run/q3s-rescue/udhcpd.conf
       chroot /newroot /run/q3s-rescue/busybox telnetd -l /run/q3s-rescue/sh -b 10.42.0.1:23
+      # Every applet as a link in /run/q3s-rescue/bin, for the shells above and below.
+      mkdir -p $H/bin
+      for a in $(busybox --list); do ln -sf ../busybox "$H/bin/$a"; done
+      # The serial console (systemd's debug-shell on ttyGS0, rootfs/customize.sh) runs this busybox from RAM, with its
+      # applets first on PATH: bash and coreutils come from the network root and hang with it, and a hang of the root
+      # is when the console is needed. The initramfs shell on ttyGS0 goes first, so that only one reader is left.
+      fuser -k /dev/ttyGS0 >/dev/null 2>&1
+      mkdir -p /newroot/run/systemd/system/debug-shell.service.d
+      printf '[Service]\nExecStart=\nExecStart=/run/q3s-rescue/sh\nEnvironment=PATH=/run/q3s-rescue/bin:/usr/local/bin:/usr/bin\nEnvironment=HOME=/run/q3s-rescue\nEnvironment=ENV=\n' \
+        > /newroot/run/systemd/system/debug-shell.service.d/50-q3s-rescue.conf
       mount --move /proc /newroot/proc
       mount --move /sys /newroot/sys
       exec switch_root /newroot /usr/lib/systemd/systemd --log-target=kmsg
