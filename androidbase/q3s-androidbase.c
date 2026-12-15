@@ -15,6 +15,9 @@
 //                     problems, calibration files when the firmware asks for them)
 //   /data/vendor/q3s  /var/lib/q3s/android/data/vendor/q3s, kept the same way: the preferences that Meta's services
 //                     write to q3s-standins' preferences service (Horizon keeps them in /data too)
+//   /vision/insideout /var/lib/q3s/android/vision/insideout, kept the same way: the head tracker's map database
+//                     (mapdb) and anchor cache. Horizon keeps them on its own 512 MiB vision partition; the
+//                     tracker prunes the database to its size limit itself
 //   /persist /mnt/vendor/persist                 SteamOS's /persist, which is mounted read only
 //   /mnt/q3s-audio    SteamOS's /run/q3s-audio: the audio pipes to SteamOS's PipeWire (q3s-audiobridge)
 //   /vendor/firmware /odm/firmware /system/etc/firmware   filtered: no SyncBoss, controller or update images
@@ -640,6 +643,7 @@ int main(int argc, char **argv)
 	persistent_dir("/data/vendor/wifi", 0770, 1010, 1010);   // wifi:wifi 0770, as Meta's init.anorak.rc makes it
 	persistent_dir("/data/vendor/q3s", 0770, 1000, 1000);    // system: q3s-standins' preferences
 	tmpfs(at("/vision"), "mode=0771");
+	persistent_dir("/vision/insideout", 0700, 1000, 1000);   // system 0700, as q3s-tracking.conf makes it (task 45.1)
 	tmpfs(at("/linkerconfig"), "mode=0755");
 	tmpfs(at("/mnt"), "mode=0755");
 	// The audio pipes between SteamOS's PipeWire (user steamos, uid 1000) and q3s-audiobridge (Android's system, the
