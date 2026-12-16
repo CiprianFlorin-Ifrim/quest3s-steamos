@@ -60,3 +60,11 @@ Power LED, only while the headset is not worn (off while worn, as Meta's sensors
 - Brightness: a driver setting (as the hand modes), changed in SteamVR's settings file or by command. Valve's own "Status LED brightness" slider (SteamOS/StatusLEDBrightness) is limited to the Steam Deck OLED by a board check, and enabling it would mean posing as a Steam Deck; left aside unless a way is found that Steam client updates do not undo.
 
 To check with the user: the negotiation with Meta's 18 W and a 45 W adapter in SteamOS and in Horizon (the contract voltage and current, the battery current, the time to full); the LED driver's hardware pattern support.
+
+## Implemented (2026-12-16)
+
+- **Tiers:** q3s-charger writes charge_speed ("none", "slow", "normal", "fast") from the USB PD contract, a new tier only after it held for two reads (4 s); Valve's files are unchanged. On the Mac's USB-C port (15 W): "slow".
+- **LED hardware:** Qualcomm's tri-LED driver on the PMXR2230, three channels (red, green, blue) with brightness, breath and a timer trigger. "breath" runs the LPG's lookup table from pmxr2230.dtsi (0 to 100 % and back in 20 steps of 100 ms: a 2 s breath, peak 100 %), shared by the three channels, so yellow and cyan breathe in step. The table is fixed in the device tree, so the breathing peak cannot be dimmed at run time.
+- **LED service:** q3s-led reads charge_speed, battery_status and battery_percent, and q3s-power's /run/q3s-power/worn (written from the driver's worn reports), and shows the decided states while not worn; static colours at 64 of 255; the double flash in software; a new state must hold for 0.5 s (the inputs are several files). q3s-androidbase gives only the camera indicator's LED files to system, so Meta's services cannot switch the status LED off.
+- **Notification:** q3s-charge-notify shows "Slow charger", "Charging" or "Fast charging" through IVRNotifications on plug-in and tier change.
+- **Open:** the brightness as a driver setting; the check with real 18 W and 45 W chargers (50.2.4).
