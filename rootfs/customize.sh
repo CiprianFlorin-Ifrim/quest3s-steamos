@@ -174,7 +174,7 @@ tar -C "$R" --no-same-owner -xf "$Q3SGPU_TAR"
 # The Android base with Meta's tracking and driver_q3s, at the paths tools/deploy-tracking.sh uses.
 mkdir -p "$R/usr/lib/q3s/androidbase/tools" "$R/usr/lib/q3s/steamvr"
 cp "$Q3S_BASE/q3s-lpmap" "$Q3S_BASE/q3s-androidbase" "$R/usr/lib/q3s/androidbase/"
-cp "$Q3S_BASE/q3s-supervisor" "$Q3S_BASE/q3s-standins" "$Q3S_BASE/q3s-vrdevice" "$Q3S_BASE/q3s-trackbridge" "$Q3S_BASE/q3s-audiobridge" "$Q3S_BASE/q3s-cambridge" "$Q3S_BASE/q3s-sensorlockstate" "$R/usr/lib/q3s/androidbase/tools/"
+cp "$Q3S_BASE/q3s-supervisor" "$Q3S_BASE/q3s-standins" "$Q3S_BASE/q3s-vrdevice" "$Q3S_BASE/q3s-trackbridge" "$Q3S_BASE/q3s-audiobridge" "$Q3S_BASE/q3s-cambridge" "$Q3S_BASE/q3s-sensorlockstate" "$Q3S_BASE/q3s-micbridge" "$R/usr/lib/q3s/androidbase/tools/"
 cp "$SRC/androidbase/q3s-tracking.conf" "$R/usr/lib/q3s/androidbase/tools/supervisor.conf"
 rm -rf "$R/usr/lib/q3s/steamvr/q3s" && cp -R "$Q3S_DRIVER/q3s" "$R/usr/lib/q3s/steamvr/"
 chown -R 0:0 "$R/usr/lib/q3s" && chmod -R go-w "$R/usr/lib/q3s"

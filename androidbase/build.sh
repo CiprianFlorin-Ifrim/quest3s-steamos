@@ -3,7 +3,7 @@
 # repository mounted (the bridge includes ../include/q3s_headregion.h).
 #   SteamOS side, static (glibc): q3s-lpmap, q3s-androidbase
 #   Inside the Android root, on Android's own libc and linker (bionic): q3s-supervisor, q3s-standins, q3s-vrdevice,
-#   q3s-trackbridge, q3s-audiobridge, q3s-cambridge, q3s-sensorlockstate. Built with the NDK's sysroot (headers and stub libraries) and compiler-rt, when NDK points at
+#   q3s-trackbridge, q3s-audiobridge, q3s-cambridge, q3s-sensorlockstate, q3s-micbridge. Built with the NDK's sysroot (headers and stub libraries) and compiler-rt, when NDK points at
 #   an unpacked android-ndk-r27c.
 # Two runs: in ubuntu:24.04 arm64 for the glibc programs, in ubuntu:24.04 amd64 with NDK set for the bionic ones.
 # Usage: [NDK=<android-ndk-r27c>] build.sh <output dir>
@@ -39,5 +39,6 @@ bionic q3s-standins -lbinder_ndk -ldl
 bionic q3s-vrdevice -lbinder_ndk -ldl
 bionic q3s-trackbridge -lbinder_ndk -ldl
 bionic q3s-audiobridge
+bionic q3s-micbridge
 bionic q3s-cambridge
 bionic q3s-sensorlockstate -lbinder_ndk -ldl
