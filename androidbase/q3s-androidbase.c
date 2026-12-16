@@ -27,7 +27,7 @@
 //   SyncBoss swd/update_firmware                 /dev/null bound over it (no microcontroller flashing)
 //   /sys/power/state wakeup_count wake_lock wake_unlock   RAM copies (SteamOS keeps power control)
 //   /sys/class/backlight/panel0-backlight/brightness      RAM copy (SteamOS keeps the display)
-// On the SteamOS side it gives the SyncBoss control files and the status LED files to system, as Meta's init
+// On the SteamOS side it gives the SyncBoss control files and the camera indicator's LED files to system, as Meta's init
 // scripts do.
 //   /proc /sys        proc, and SteamOS's /sys, with selinuxfs (SELinux has no policy loaded; in this namespace
 //                     deny_unknown reads 0 and the class names of Android's policy are listed)
@@ -603,11 +603,6 @@ static void selinux_classes(void)
 	printf("SELinux class names from plat_sepolicy.cil: %d classes\n", written);
 }
 
-// Meta's light HAL drives the status LED (red, green, blue) and the white camera indicator. Meta's sensors HAL asks
-// it to switch the status LED off while the tracking cameras run. Give it the files of these four LEDs that
-// Android's ueventd.rc (/sys/class/leds/*: delay_on, delay_off, breath, brightness, trigger) and the light HAL's
-// init script (max_brightness) give to system. The owner changes only, so SteamOS's "leds" group keeps its
-// access; the other LEDs (the camera torches) are not touched.
 // The sound card's state node, which Qualcomm's AGM (in Meta's audio HAL) waits on before it starts. Meta's init gives
 // it to media:audio; here group media too, because SteamOS's gid 1005 is its "fpga" group, which the steamos user is
 // in. The HAL's user (audioserver) is in the media group, so it gets the same access as on Android (task 16.3).
@@ -618,9 +613,15 @@ static void snd_sysfs(void)
 	if (chown(p, 1013, 1013) < 0) fprintf(stderr, "q3s-androidbase: %s: %s\n", p, strerror(errno));
 }
 
+// Meta's light HAL drives the white camera indicator. Give it the files of that LED that Android's ueventd.rc
+// (/sys/class/leds/*: delay_on, delay_off, breath, brightness, trigger) and the light HAL's init script
+// (max_brightness) give to system. The owner changes only, so SteamOS's "leds" group keeps its access. The status LED
+// (red, green, blue) stays SteamOS's, driven by q3s-led as the Frame's ledcontrol drives its LED (task 50.2.2): Meta's
+// sensors HAL asks the light HAL to switch it off while the cameras run, and the two would fight over it. The other
+// LEDs (the camera torches) are not touched.
 static void led_sysfs(void)
 {
-	static const char *leds[] = { "red", "green", "blue", "white:indicator" };
+	static const char *leds[] = { "white:indicator" };
 	static const char *files[] = { "delay_on", "delay_off", "breath", "brightness", "trigger", "max_brightness" };
 	int n = 0;
 	for (size_t i = 0; i < sizeof(leds) / sizeof(leds[0]); i++)
