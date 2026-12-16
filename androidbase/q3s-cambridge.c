@@ -142,8 +142,11 @@ static int open_camera(void)
 		return 0;
 	}
 	struct binder_transaction_data r;
-	uint32_t prov = hidl_get_service(&conn, PROVIDER, "default");
-	if (!prov) { logf_("no camera provider"); return -1; }
+	// Meta's sensors HAL registers the provider; it can still be starting when a client connects (it starts with the
+	// sensor lock's camera services), so wait for it for up to 10 s instead of exiting at once.
+	uint32_t prov = 0;
+	for (int i = 0; i < 100 && !(prov = hidl_get_service(&conn, PROVIDER, "default")); i++) usleep(100 * 1000);
+	if (!prov) { logf_("no camera provider after 10 s"); return -1; }
 	struct hidl_parcel p = { 0 };
 	hidl_token(&p, PROVIDER);
 	hidl_string(&p, "color");         // camera system

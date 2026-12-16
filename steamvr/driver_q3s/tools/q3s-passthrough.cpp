@@ -513,7 +513,7 @@ int main()
 
 	CameraSource cam;
 	while (!g_stop && !cam.Connect())
-		sleep(2);   // q3s-cambridge starts with the Android base
+		usleep(250000);   // q3s-cambridge starts once Meta's sensor lock opens; a connect attempt costs nothing
 	if (g_stop)
 		return 0;
 	const q3s_cam_config &cfg = cam.cfg;
