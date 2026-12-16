@@ -10,8 +10,8 @@ OUT="${1:?usage: build.sh <output dir>}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 export DEBIAN_FRONTEND=noninteractive
 
-command -v g++ >/dev/null && command -v curl >/dev/null && [ -f /usr/include/vulkan/vulkan.h ] || {
-  apt-get update -qq && apt-get install -y -qq g++ curl ca-certificates libvulkan-dev >/dev/null
+command -v g++ >/dev/null && command -v curl >/dev/null && [ -f /usr/include/vulkan/vulkan.h ] && [ -f /usr/include/cairo/cairo.h ] || {
+  apt-get update -qq && apt-get install -y -qq g++ curl ca-certificates libvulkan-dev libcairo2-dev >/dev/null
 }
 INC="$OUT/include"
 mkdir -p "$INC"
@@ -43,4 +43,8 @@ echo "built $PKG/bin/linuxarm64/q3s-passthrough"
 # changes (task 50.2.3); SteamVR's libopenvr_api.so is opened at run time.
 g++ -std=c++17 -O2 -Wall -Wextra -isystem "$INC" -o "$PKG/bin/linuxarm64/q3s-charge-notify" "$HERE/tools/q3s-charge-notify.cpp" -ldl
 echo "built $PKG/bin/linuxarm64/q3s-charge-notify"
+# q3s-sensorlock-prompt (tools/q3s-sensorlock-prompt.cpp): Horizon's "press the power button" prompt while Meta's sensor
+# lock is engaged (task 16.4.4); SteamVR's libopenvr_api.so is opened at run time, cairo is SteamOS's.
+g++ -std=c++17 -O2 -Wall -Wextra -isystem "$INC" -o "$PKG/bin/linuxarm64/q3s-sensorlock-prompt" "$HERE/tools/q3s-sensorlock-prompt.cpp" -ldl -lcairo
+echo "built $PKG/bin/linuxarm64/q3s-sensorlock-prompt"
 objdump -T "$PKG/bin/linuxarm64/driver_q3s.so" | grep -E "HmdDriverFactory|GLIBC_2\.[0-9]+" | grep -o "HmdDriverFactory\|GLIBC_2\.[0-9]*\|GLIBCXX_[0-9.]*" | sort -uV | tail -4

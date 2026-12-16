@@ -276,6 +276,12 @@ test -x "$R/usr/lib/q3s/steamvr/q3s/bin/linuxarm64/q3s-charge-notify"
 install -m 644 "$SRC/systemd/q3s-charge-notify.service" "$R/usr/lib/systemd/user/"
 ln -sf ../q3s-charge-notify.service "$R/usr/lib/systemd/user/gamescope-session.target.wants/q3s-charge-notify.service"
 log "charging notifications: q3s-charge-notify.service"
+# Horizon's sensor lock prompt (task 16.4.4, docs/design/prd-16-audio.md): q3s-sensorlock-prompt, from the driver
+# package, as a user unit of the VR session, shown while Meta's sensor lock is engaged.
+test -x "$R/usr/lib/q3s/steamvr/q3s/bin/linuxarm64/q3s-sensorlock-prompt"
+install -m 644 "$SRC/systemd/q3s-sensorlock-prompt.service" "$R/usr/lib/systemd/user/"
+ln -sf ../q3s-sensorlock-prompt.service "$R/usr/lib/systemd/user/gamescope-session.target.wants/q3s-sensorlock-prompt.service"
+log "sensor lock prompt: q3s-sensorlock-prompt.service"
 
 # Horizon's VR clock levels (docs/design/prd-46-power-levels.md): q3s-power pins the GPU and the CPU clusters per state,
 # idle from boot and worn while the SteamVR driver says so; the driver reaches it over /run/q3s-power.sock.

@@ -1,0 +1,16 @@
+# Horizon's sensor lock prompt in SteamVR (task 16.4.4, docs/design/prd-16-audio.md): while Meta's sensor lock is engaged,
+# q3s-sensorlock-prompt shows "Press the power button to enable cameras and microphones" in front of the user, as a user
+# unit of the VR session, as q3s-passthrough.service.
+[Unit]
+Description=Quest 3S sensor lock prompt (q3s-sensorlock-prompt)
+After=steamvr.service
+Requires=steamvr.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=2
+ExecStart=/usr/lib/q3s/steamvr/q3s/bin/linuxarm64/q3s-sensorlock-prompt
+SyslogIdentifier=q3s-sensorlock-prompt
+Slice=session.slice
