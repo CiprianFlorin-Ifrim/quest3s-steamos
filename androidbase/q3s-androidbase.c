@@ -41,6 +41,7 @@
 #include <fnmatch.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <linux/loop.h>
 #include <sched.h>
 #include <stdint.h>
@@ -284,7 +285,48 @@ static const struct { const char *pattern; mode_t mode; uid_t uid; gid_t gid; } 
 	{ "aud_pasthru_adsp", 0660, 1000, 1005 }, // audio: the packet router to the ADSP (system:audio, as Meta's ueventd.rc)
 	{ "msm_audio_ion*", 0660, 1000, 1005 },   // audio: DSP shared memory
 	{ "msm_audio_cal", 0660, 1000, 1005 },
+	{ "qseecom", 0660, 1000, 1026 },          // TrustZone: Meta's listener daemon and clients (system:drmrpc)
+	{ "smcinvoke", 0660, 1000, 1026 },
 };
+
+// TrustZone's storage for Meta's listener daemon qseecomd (task 16.4), as Meta's ueventd.rc and fstab give them:
+// the UFS RPMB unit's bsg node flat in /dev (system 0600), the UFS query node, and the raw ssd partition at its
+// by-name path. The persist partition stays read-only in the root, so its file listener cannot write there.
+static void make_tz_nodes(void)
+{
+	static const struct { const char *src, *dst; mode_t mode; uid_t uid; gid_t gid; } bsg[] = {
+		{ "/dev/bsg/0:0:0:49476", "/dev/0:0:0:49476", 0600, 1000, 1000 },
+		{ "/dev/bsg/ufs-bsg0", "/dev/ufs-bsg0", 0600, 0, 0 },
+	};
+	char dst[512];
+	struct stat st;
+	for (size_t i = 0; i < sizeof(bsg) / sizeof(bsg[0]); i++) {
+		snprintf(dst, sizeof(dst), "%s%s", root, bsg[i].dst);
+		if (stat(bsg[i].src, &st) < 0 || !S_ISCHR(st.st_mode)) { fprintf(stderr, "q3s-androidbase: %s missing, skipped\n", bsg[i].src); continue; }
+		if (mknod(dst, S_IFCHR | bsg[i].mode, st.st_rdev) < 0 || chown(dst, bsg[i].uid, bsg[i].gid) < 0) die(dst);
+	}
+	if (stat("/dev/disk/by-partlabel/ssd", &st) < 0 || !S_ISBLK(st.st_mode)) { fprintf(stderr, "q3s-androidbase: no ssd partition, skipped\n"); return; }
+	// /dev/block/bootdevice is a link to the UFS controller's folder, as ueventd makes it: Meta's librpmb reads the
+	// link to tell UFS from eMMC, and with a plain folder its RPMB listener fails ("Unable to read boot device", then
+	// TrustZone cannot load an app).
+	char real[PATH_MAX], ufs[128] = "", link[256];   // realpath needs PATH_MAX (glibc's fortify aborts otherwise)
+	if (realpath("/sys/block/sda/device", real))
+		for (char *t = strtok(real, "/"); t; t = strtok(NULL, "/")) if (strstr(t, ".ufshc")) { snprintf(ufs, sizeof(ufs), "%s", t); break; }
+	if (!ufs[0]) { fprintf(stderr, "q3s-androidbase: no UFS controller for sda, ssd skipped\n"); return; }
+	mkdir(at("/dev/block"), 0755);
+	mkdir(at("/dev/block/platform"), 0755);
+	mkdir(at("/dev/block/platform/soc"), 0755);
+	snprintf(link, sizeof(link), "/dev/block/platform/soc/%s", ufs);
+	mkdir(at(link), 0755);
+	snprintf(link, sizeof(link), "/dev/block/platform/soc/%s/by-name", ufs);
+	mkdir(at(link), 0755);
+	snprintf(dst, sizeof(dst), "%s/dev/block/ssd", root);
+	if (mknod(dst, S_IFBLK | 0600, st.st_rdev) < 0) die(dst);
+	snprintf(link, sizeof(link), "/dev/block/platform/soc/%s/by-name/ssd", ufs);
+	if (symlink("/dev/block/ssd", at(link)) < 0) die("ssd link");
+	snprintf(link, sizeof(link), "/dev/block/platform/soc/%s", ufs);
+	if (symlink(link, at("/dev/block/bootdevice")) < 0) die("bootdevice link");
+}
 
 static void make_rule_nodes(void)
 {
@@ -340,11 +382,11 @@ static const char *fw_blocked[] = { "syncboss", "jedi", "lcon", "ruby", "archive
 	"barista", "cobalt", "captouch", "nrf", "unwind", "downgrade", "elk", "fwupdate" };
 
 // VINTF manifest fragments of HALs that the base never runs: power, thermal and clocks (Meta's perf_service), the
-// display composers and the GPU control HAL, whose hardware SteamOS owns, Meta's sensor lock HAL (never run: see
-// the design's safety rules), and Android's stats service (statsd: there is no telemetry collection here).
+// display composers and the GPU control HAL, whose hardware SteamOS owns, and Android's stats service (statsd:
+// there is no telemetry collection here). Meta's sensor lock HAL runs since task 16.4 (TrustZone, the microphones).
 // Hidden, they are not declared, and a client's getService() returns at once instead of waiting forever for a
 // HAL that never starts.
-static const char *vintf_blocked[] = { "perfservice", "graphics.composer", "display.composer", "gpucontrol", "sensorlock", "frameworks.stats" };
+static const char *vintf_blocked[] = { "perfservice", "graphics.composer", "display.composer", "gpucontrol", "frameworks.stats" };
 
 #define LIST(a) a, sizeof(a) / sizeof(a[0])
 
@@ -683,6 +725,7 @@ int main(int argc, char **argv)
 	for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++) make_node(nodes[i], 0666, 0, 0);
 	make_node("kmsg", 0620, 0, 1000);
 	make_rule_nodes();
+	make_tz_nodes();
 	cpuset_hierarchy();
 	filter_dir("/vendor/firmware", LIST(fw_blocked), "firmware");
 	filter_dir("/odm/firmware", LIST(fw_blocked), "firmware");
