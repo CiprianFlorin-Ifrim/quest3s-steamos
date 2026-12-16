@@ -1,0 +1,27 @@
+# The Android base programs that run on Android's own libc (bionic), checked against the NDK when a push touches
+# them (task 69). The NDK's compiler runs only on x86-64, so this is a separate job on GitHub's x86-64 runner, with
+# the NDK that the runner image already carries.
+name: android base
+on:
+  push:
+    paths: ['androidbase/**', 'include/**', 'tools/lenscheck/meshoracle.c', 'tools/ci/check.sh', '.github/workflows/android.yml']
+  pull_request:
+    paths: ['androidbase/**', 'include/**', 'tools/lenscheck/meshoracle.c', 'tools/ci/check.sh', '.github/workflows/android.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  bionic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile against bionic
+        run: |
+          # r27 as androidbase/build.sh uses, when the image has it; else the newest NDK on the image.
+          NDK=$(ls -d "$ANDROID_HOME"/ndk/27.* 2>/dev/null | tail -1)
+          export NDK="${NDK:-$ANDROID_NDK_LATEST_HOME}"
+          sh tools/ci/check.sh bionic

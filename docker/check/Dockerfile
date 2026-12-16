@@ -1,14 +1,14 @@
-# Check environment for the repository's git hooks (tools/git-hooks): compile checks of the C and C++ that runs on the
-# headset, and shell checks. Native arm64 with Ubuntu 24.04's glibc 2.39, as SteamOS 0.3.0. The OpenVR headers are
-# the driver's (steamvr/driver_q3s/build.sh, OPENVR_TAG); the NDK for the bionic programs is mounted at /ndk.
+# The CI environment on the Mac: native arm64 Ubuntu 24.04 (glibc 2.39, as SteamOS 0.3.0) with the packages that
+# .github/workflows/ci.yml installs, so tools/ci/check.sh gives the same answer here as on GitHub.
+#   docker build -t q3s-check:2 docker/check
+#   docker run --rm -v "$PWD":/src q3s-check:2 sh tools/ci/check.sh compile
+#   docker run --rm -v "$PWD":/src -v <android-ndk-r27c>:/ndk:ro -e NDK=/ndk q3s-check:2 sh tools/ci/check.sh bionic
 FROM ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG OPENVR_TAG=v2.15.6
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        gcc g++ libc6-dev linux-libc-dev zlib1g-dev clang lld shellcheck curl ca-certificates \
-    && mkdir -p /opt/openvr \
-    && for h in openvr_driver.h openvr.h; do \
-         curl -fsSL -o /opt/openvr/$h https://raw.githubusercontent.com/ValveSoftware/openvr/$OPENVR_TAG/headers/$h; done \
+        gcc g++ clang libc6-dev linux-libc-dev pkg-config git curl ca-certificates shellcheck \
+        libpipewire-0.3-dev libvulkan-dev libcairo2-dev zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
+RUN git config --global --add safe.directory '*'
 WORKDIR /src

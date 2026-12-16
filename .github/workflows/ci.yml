@@ -1,0 +1,78 @@
+# Checks on every push and pull request (task 69). The commit messages and the hygiene rules of the local hooks run
+# again as a backstop; the C and C++ and the scripts are checked only when the push touches them. Every check is in
+# tools/ci/check.sh. Native arm64 Ubuntu 24.04, the ABI of SteamOS 0.3.0. "Run workflow" by hand also builds the
+# SteamVR driver package and keeps it as an artifact.
+name: ci
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  checks:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: What the push changed
+        id: changed
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          SHA: ${{ github.sha }}
+        run: |
+          case $EVENT in
+            pull_request) r="$PR_BASE..$SHA" ;;
+            workflow_dispatch) r="$SHA~1..$SHA" ;;
+            *) r="$BEFORE..$SHA" ;;
+          esac
+          echo "range=$r" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT" = workflow_dispatch ]; then printf 'code=true\nshell=true\n' >> "$GITHUB_OUTPUT"
+          else sh tools/ci/check.sh changed "$r" >> "$GITHUB_OUTPUT"; fi
+      - name: Hygiene
+        run: sh tools/ci/check.sh hygiene "${{ steps.changed.outputs.range }}"
+      - name: Commit messages
+        run: sh tools/ci/check.sh messages "${{ steps.changed.outputs.range }}"
+      - name: Packages
+        if: steps.changed.outputs.code == 'true' || steps.changed.outputs.shell == 'true'
+        run: |
+          p="libpipewire-0.3-dev libvulkan-dev libcairo2-dev zlib1g-dev shellcheck"
+          sudo apt-get install -y -qq --no-install-recommends $p >/dev/null 2>&1 ||
+            { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $p >/dev/null; }
+      - name: Header cache
+        if: steps.changed.outputs.code == 'true'
+        uses: actions/cache@v4
+        with:
+          path: .ci-cache
+          key: headers-${{ hashFiles('tools/ci/check.sh') }}
+      - name: Compile
+        if: steps.changed.outputs.code == 'true'
+        run: sh tools/ci/check.sh compile
+      - name: Scripts
+        if: steps.changed.outputs.shell == 'true'
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = workflow_dispatch ]; then sh tools/ci/check.sh shell
+          else sh tools/ci/check.sh shell "${{ steps.changed.outputs.range }}"; fi
+  driver:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the driver package
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends g++ curl libvulkan-dev libcairo2-dev >/dev/null
+          bash steamvr/driver_q3s/build.sh "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: driver_q3s-${{ github.sha }}
+          path: ${{ runner.temp }}/out/q3s

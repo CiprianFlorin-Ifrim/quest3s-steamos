@@ -1,71 +1,7 @@
 #!/bin/sh
-# Checks on what is about to be committed (the index, not the working tree):
-#   1. no binary files;
-#   2. no personal data in added lines: MAC addresses, Steam IDs, and the words in .git/info/q3s-private-words (one per
-#      line, kept out of the repository: network names and the like);
-#   3. ASCII only in added lines (third-party patches excepted);
-#   4. compile checks of the C and C++ that runs on the headset, and shell checks, in the q3s-check image
-#      (docker/check), when such files are staged.
-# Installed with: git config core.hooksPath tools/git-hooks. Q3S_SKIP_BUILD=1 skips step 4 (no Docker).
-fail=0
-err() { echo "pre-commit: $*" >&2; fail=1; }
-ROOT=$(git rev-parse --show-toplevel)
-
-# 1. Binary files show as "-" in numstat.
-bin=$(git diff --cached --numstat --diff-filter=AM | awk '$1 == "-" { print $3 }')
-[ -z "$bin" ] || err "binary files staged: $bin"
-
-# 2 and 3, on added lines with their file names.
-added=$(git diff --cached -U0 --diff-filter=AM | awk '
-  /^\+\+\+ b\// { f = substr($0, 7); next }
-  /^\+/ && !/^\+\+\+/ { print f ": " substr($0, 2) }')
-mac=$(printf '%s\n' "$added" | grep -E '([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}' | head -3)
-[ -z "$mac" ] || err "MAC address in added lines: $(printf '%s' "$mac" | cut -c1-80)"
-sid=$(printf '%s\n' "$added" | grep -E '7656119[0-9]{10}' | head -3)
-[ -z "$sid" ] || err "Steam ID in added lines: $(printf '%s' "$sid" | cut -c1-80)"
-words="$ROOT/.git/info/q3s-private-words"
-if [ -s "$words" ]; then
-  hit=$(printf '%s\n' "$added" | grep -i -F -f "$words" | cut -d: -f1 | sort -u)
-  [ -z "$hit" ] || err "a word from .git/info/q3s-private-words in: $hit"
-fi
-nonascii=$(printf '%s\n' "$added" | grep -v -E '^(mesa/patches|kernel/[^:]*patch)' | LC_ALL=C grep '[^ -~	]' | cut -c1-80 | head -3)
-[ -z "$nonascii" ] || err "non-ASCII characters in added lines: $nonascii"
-
-# 4. Compile and shell checks on the staged tree.
-staged=$(git diff --cached --name-only --diff-filter=AM)
-if [ -z "${Q3S_SKIP_BUILD:-}" ] && printf '%s\n' "$staged" | grep -Eq '\.(c|cc|cpp|h|sh)$|^initramfs/init$'; then
-  T="$ROOT/.git/q3s-check"
-  rm -rf "$T" && mkdir -p "$T" && git checkout-index -a --prefix="$T/"
-  NDK=/Volumes/q3s-kernel/work/ndk/android-ndk-r27c
-  [ -d "$NDK" ] && NDKMOUNT="-v $NDK:/ndk:ro" || NDKMOUNT=
-  if ! docker --context colima-q3s-build run --rm --platform linux/arm64 -v "$T":/src:ro $NDKMOUNT q3s-check:1 sh -c '
-    set -u; rc=0
-    c() { gcc -fsyntax-only -std=gnu11 -Wall -Wextra -Werror -I include "$@" || rc=1; }
-    cxx() { g++ -fsyntax-only -std=c++17 -Wall -Wextra -Werror -isystem /opt/openvr -I include "$@" || rc=1; }
-    for f in tools/power/q3s-power.c tools/screenshot/q3s-screenshot.c bluetooth/q3s-bt.c timesync/q3s-timesync.c \
-             initramfs/q3s-nbd.c initramfs/q3s-kms.c androidbase/q3s-lpmap.c androidbase/q3s-androidbase.c; do
-      [ -f "$f" ] && c "$f"
-    done
-    for f in steamvr/driver_q3s/src/driver_q3s.cpp steamvr/driver_q3s/tools/q3s-notify.cpp tools/frametiming/frametiming.cpp; do
-      [ -f "$f" ] && cxx "$f"
-    done
-    if [ -d /ndk ]; then
-      T=/ndk/toolchains/llvm/prebuilt/linux-x86_64
-      for p in q3s-supervisor q3s-standins q3s-vrdevice q3s-trackbridge; do
-        clang --target=aarch64-linux-android31 --sysroot=$T/sysroot -fsyntax-only -Wall -Wextra -Werror -I include \
-          androidbase/$p.c || rc=1
-      done
-    else
-      echo "pre-commit: no NDK mounted, the bionic programs are not checked" >&2
-    fi
-    for f in $(find . -name "*.sh" -not -path "./.git/*") initramfs/init; do
-      case $f in initramfs/init) sh -n "$f" || rc=1;; *) bash -n "$f" || rc=1;; esac
-      shellcheck -S error "$f" || rc=1
-    done
-    exit $rc'; then
-    err "compile or shell checks failed (see above)"
-  fi
-  rm -rf "$T"
-fi
-
-[ $fail -eq 0 ] || exit 1
+# Checks on what is about to be committed (the index), before it can be pushed: no binaries, no personal data (MAC
+# addresses, Steam IDs, the words in .git/info/q3s-private-words), ASCII only, Markdown that renders as written.
+# These stay local because a pushed commit cannot be fixed without rewriting history; the compile and shell checks
+# run in CI on every push (.github/workflows/ci.yml). All checks live in tools/ci/check.sh.
+# Installed with: git config core.hooksPath tools/git-hooks
+exec sh "$(git rev-parse --show-toplevel)/tools/ci/check.sh" hygiene --staged
