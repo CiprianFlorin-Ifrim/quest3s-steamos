@@ -32,7 +32,7 @@ From Meta's power HAL configuration, `/vendor/etc/powerhint.cfg` (TOML, 943 line
 
 steamos-manager's device file for the Frame (`/usr/share/steamos-manager/devices/steam-frame.toml`) gives CPU caps per performance profile (Performance, Balanced, Powersave) and a GPU devfreq range with `min_freq` 500 for Steam's manual GPU clock setting; the Frame's SteamVR settings name the profiles (`performanceSteamOSManagerCustomProfile`, `powersaveSteamOSManagerCustomProfile`). The Quest 3S has no device file yet (task 40), so Steam's performance settings do nothing.
 
-## Proposed design (to confirm with the user)
+## Design (the user chose Horizon's pinning on 2026-12-15; see Implementation)
 
 1. **Scheduler as Meta runs it:** `sched_swqueue` 1 and powerhint.cfg's default scheduler tunables, at boot (they apply with or without VR).
 2. **VR levels while SteamVR runs and the headset is worn:** a GPU floor at Meta's home level (456 MHz, VR_MODE_2) with the governor free to go up to 690 MHz, and the little cluster's floor at 1382.4 MHz, as Meta applies for its home; released (Meta's idle state) when SteamVR stops or the headset is taken off (proximity, task 35). Unlike Meta's pinning, a floor lets the governor go higher for heavy games, which SteamVR cannot ask for (SteamVR offers no performance-level API: its runtime has XR_META_performance_metrics, not XR_EXT_performance_settings).

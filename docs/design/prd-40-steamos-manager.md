@@ -32,7 +32,7 @@ q3s-power is today the only writer of exactly the files steamos-manager writes: 
    - q3s-power watches those files (inotify, close after write) and merges them with its state levels into the real nodes, in the order it already uses (open the range, maximum, minimum).
    - **Merge rule:** with Steam on its defaults (automatic GPU level, default profile) the state levels of task 46 apply unchanged. A Steam choice is the user's intent and wins where it is explicit: a manual GPU clock is pinned as asked; a profile's maximum caps the state's maximum (and so a state floor above the cap is lowered to the cap, as cpufreq itself does). Thermal limits stay above both, in the kernel.
 
-## Profiles for the 3S (proposed)
+## Profiles for the 3S
 
 Named and ordered as on the Frame, with the clocks from Meta's VR levels (powerhint.cfg `[clocks_cpu]`, `[clocks_gpu]`):
 

@@ -15,7 +15,7 @@ VR Link, Steam's streaming (Remote Play, Steam Link), general video and games sh
 ## Measured (2026-12-16, image 72)
 
 - A 1080p60 H.264 test clip (5 s, FFmpeg testsrc2, libx264): FFmpeg's `h264_v4l2m2m` failed to open the decoder; GStreamer's `v4l2h264dec` failed in every buffer mode.
-- Probe with heap buffers on both queues (work dir tmp-vidc/vidc-probe.c): 300 of 300 frames, 1920x1088 NV12, in 0.24 s (about 1280 fps), 0.05 s of CPU. Software decoding (FFmpeg): 0.43 s on all cores, 1.0 s on one.
+- Probe with heap buffers on both queues (a probe): 300 of 300 frames, 1920x1088 NV12, in 0.24 s (about 1280 fps), 0.05 s of CPU. Software decoding (FFmpeg): 0.43 s on all cores, 1.0 s on one.
 
 ## The shim
 
@@ -31,13 +31,13 @@ VR Link, Steam's streaming (Remote Play, Steam Link), general video and games sh
 
 Other devices and calls pass through.
 
-Results (image 85, work dir tmp-vidc/repeat.sh and codectest.sh, each frame compared with FFmpeg's software decoders):
+Results (image 85, test scripts outside the repository, each frame compared with FFmpeg's software decoders):
 
 - FFmpeg's own `h264_v4l2m2m`, unchanged: 300 frames in 0.31 s (21.5 times real time); 25 of 25 runs bit-exact.
 - FFmpeg's `hevc_v4l2m2m` (2 s 1080p60 libx265 clip): bit-exact when it runs, but not every run: 25 of 25, then 9 of 10, 9 of 12, 16 of 20 and 12 of 20 in later sets on the same boot. A failed run decodes no frame. Two failures in the kernel log: the firmware stops the session at the start ("h265DecCalcBufReq: num of col buffer not enough. host 4 < fw 7", session error 0x4000003; the driver counts co-located buffers from the minimum picture buffer count, 4 before the header), or the resolution change after the first header never ends ("msm_vidc_process_stop_done: drc last flag pkt not received"). Both come from the picture queue running before the first header (msm_vidc's mid-stream resolution change, DRC).
 - GStreamer's `v4l2h264dec`: 25 of 25 runs bit-exact (before: a crash in the shim on the EXPBUF probe, then a wrong stride).
 - Not working yet: GStreamer's `v4l2h265dec` (stops after the source change), GStreamer's `v4l2vp9dec` (one frame), FFmpeg's `vp9_v4l2m2m` (one frame more than the software decoder).
-- GStreamer HEVC, tried without success (work dir tmp-vidc/shim-71.1-experiment.patch): the picture queue held until the first SOURCE_CHANGE, V4L2_FMT_FLAG_DYN_RESOLUTION added to the bitstream formats (GStreamer 1.24 then waits for the event before it sets up the picture queue, the interface's order), the decoder state shared between dup'd descriptors (kcmp; GStreamer sends DEC_CMD_STOP on the other one). The firmware then takes 7 bitstream buffers and returns no picture (debugfs FBD 0), also in the interface's order.
+- GStreamer HEVC, tried without success (an experiment patch outside the repository): the picture queue held until the first SOURCE_CHANGE, V4L2_FMT_FLAG_DYN_RESOLUTION added to the bitstream formats (GStreamer 1.24 then waits for the event before it sets up the picture queue, the interface's order), the decoder state shared between dup'd descriptors (kcmp; GStreamer sends DEC_CMD_STOP on the other one). The firmware then takes 7 bitstream buffers and returns no picture (debugfs FBD 0), also in the interface's order.
 
 ## Steam
 

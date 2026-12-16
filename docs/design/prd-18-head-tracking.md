@@ -1,6 +1,4 @@
-# Head Tracking Design
-
-Task 18 in TASKS.md.
+# Head tracking (task 18)
 
 Status: approach approved by the user on 2026-12-13 (option A, as a system component with a binder client). The details below follow the research of the same day; the risks in "Open points" are checked first.
 

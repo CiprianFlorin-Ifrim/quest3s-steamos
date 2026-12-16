@@ -1,4 +1,4 @@
-# Kernel Options for Steam Design
+# Kernel options for Steam (task 24)
 
 Task 24 (with 18.6): turn on the kernel options that the Steam client and its sandbox need, as the Steam Frame's own kernel has them, without breaking Meta's prebuilt vendor modules.
 
@@ -82,4 +82,4 @@ Found on the way, not caused by the kernel: after a reboot the RAM overlay loses
 
 - `kernel/steamos-3.config` (kernel s38, commit 8b8528f): the drivers the Frame's kernel has and Meta's lacks: CRYPTO_DES (iwd refuses to start without it), HID_STEAM, XPAD force feedback and LEDs, HID_PID, JOYDEV, HIDDEV, USB Ethernet (USBNET with CDC ECM and NCM, ASIX, LAN78xx, Realtek ECM), exFAT, ISO 9660, UDF, FAT UTF-8, WireGuard. The Frame's netfilter and nftables options stay off: CONFIG_NF_TABLES adds its state to struct net.
 - `kernel/steamos-4.config` (kernel s39, commit b60d89f): what firewalld's iptables backend needs: IPv6 NAT and masquerade (struct netns_ipv6 already holds the table's pointer), the IPv4 reverse path filter and ipset.
-- Both: the CRC gate shows 0 mismatches and 0 unresolved symbols over the 382 vendor modules; the kernel builds in docker with /Volumes/q3s-kernel mounted at its own path, because the kernel tree is a git worktree.
+- Both: the CRC gate shows 0 mismatches and 0 unresolved symbols over the 382 vendor modules; the kernel builds in docker with the build volume mounted at its own path, because the kernel tree is a git worktree.

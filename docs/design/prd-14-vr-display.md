@@ -1,6 +1,6 @@
-# VR display design
+# VR display (task 14)
 
-Task 14 in TASKS.md, built in items 25 to 31.
+Built in tasks 25 to 31.
 
 Status: approved 2026-12-13. Corrected 2026-12-13: one 1920-wide plane does not show correctly on this panel; `wsi_display` needs a two-plane split (task 26.7).
 
@@ -12,7 +12,7 @@ Rule for every part: use what Meta's Quest 3S firmware or the Frame image alread
 
 ## How the Frame does it
 
-Evidence: the Frame rootfs copy at `/Volumes/q3s-kernel/work/frame-rootfs`.
+Evidence: the Frame's root file system (rootfs-A of the Steam Frame image).
 
 - **vrcompositor owns the display through Vulkan direct mode.** It uses `VK_KHR_display`, `VK_EXT_acquire_drm_display`, `VK_EXT_display_control` and `VK_EXT_display_surface_counter`, with its vblank thread on `vkRegisterDisplayEventEXT`. Mesa Turnip's display code (`wsi_display`) does the KMS work: atomic commits, page-flip events and CRTC sequence events on `card0` (upstream `drm/msm`). No display daemon and no extra Vulkan layer sit in this path.
 - **gamescope runs `--backend openvr`** and never touches KMS. Steam's interface and flat games become SteamVR overlays. It is started by `gamescope-session.service`; SteamVR by `steamvr.service` (`vrcmd --background --waitforquit`); Steam by `steam.service` with `-deckard -gamepadui -steamos3 -vrgamepadui`.

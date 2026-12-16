@@ -1,4 +1,4 @@
-# PRD 48: Screenshots of both lenses
+# Screenshots of both lenses (task 48)
 
 ## Need
 
