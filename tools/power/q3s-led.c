@@ -128,8 +128,9 @@ int main(void)
 	double next_flash = 0, pending_since = 0;
 	static const int kFlashMs[4] = { 150, 150, 150, 1550 };   // on, off, on, pause
 	for (;;) {
-		if (in >= 0 && wc < 0) wc = inotify_add_watch(in, CHARGER_DIR, IN_MOVED_TO | IN_CLOSE_WRITE);
-		if (in >= 0 && wp < 0) wp = inotify_add_watch(in, POWER_DIR, IN_MOVED_TO | IN_CLOSE_WRITE);
+		// Renames only: both writers write a temporary file and rename it, and the closes of those files (and of q3s-power's other files) woke the loop for nothing.
+		if (in >= 0 && wc < 0) wc = inotify_add_watch(in, CHARGER_DIR, IN_MOVED_TO);
+		if (in >= 0 && wp < 0) wp = inotify_add_watch(in, POWER_DIR, IN_MOVED_TO);
 		const enum state s = decide(&low);
 		if (s != pending) {
 			pending = s;
