@@ -18,7 +18,7 @@ SteamOS on the Quest 3S has no sound: PipeWire offers only its "Dummy Output". T
 
 ## Design
 
-1. **The sensor lock (decision for the user).**
+1. **The sensor lock (decision for the user; decided 2026-12-16: (a), see "Decision on the sensor lock (2026-12-16)").**
    - **(a) Meta's TrustZone listeners, as Android:** run Meta's `qseecomd` in the Android base before `sensorlock.ko` is loaded (the init would load it later, from SteamOS, after the listeners register). Faithful to Meta: the TA loads, the sensor lock works as on Android (its microphone gating and the GPIO). The cost: `qseecomd` gets the RPMB and the TrustZone storage partition (`sda1`), which Android's TrustZone apps also use. With the same firmware it reads the version table and should write nothing, but RPMB writes cannot be undone.
    - **(b) No TrustZone app:** a small replacement driver binds the sensor lock's device node after Meta's driver fails and provides the `dmic-sensorlock` regulator straight from L11B. TrustZone stays untouched; Meta's sensor lock function (which the TA enforces) is lost, and the microphones are powered whenever the codec asks.
 2. **Meta's audio services in the Android base:** `audioadsprpcd audiopd` and the audio HAL service (PAL and AGM in it), from their `.rc` entries, as the tracking services run. The base already provides binder, the service managers and properties.
@@ -31,7 +31,7 @@ SteamOS on the Quest 3S has no sound: PipeWire offers only its "Dummy Output". T
    - **Revised 2026-12-16 (tested):** PipeWire's `module-pipe-tunnel` in sink mode is not usable here: it follows the graph's driver (the Dummy-Driver, the CPU clock) and has no rate matching, writes whole quanta in bursts, and drops sound when the pipe is full (PipeWire's source). The pipe then ran dry before each burst (23 times a second in one measurement) and drifted against the DSP's clock; a jitter buffer with frame trimming in the bridge only moved the glitches. With the sink as the graph's driver PipeWire produces exactly what the speakers play: no drift, no resampling, no overflow.
    - **Volume (2026-12-16, tested):** the sink's volume is PipeWire's. The headset's keys go the Frame's way: driver_q3s reports them as `/input/volume_up` and `/input/volume_down`, vrcompositor binds them to its system actions and changes the volume of the headset's playback device (q3s_speakers) itself; Steam's client only shows its panel. PipeWire's percentage is cubic (40 % is -24 dB), while Meta's media curve for the speaker (`META_MEDIA_SPEAKER_VOLUME_CURVE` in `default_volume_tables.xml`) is 3 dB per step from -45 dB to 0 dB, which keeps the low steps audible. Decided with the user (2026-12-16): the speakers follow Meta's curve on the same percentage. PipeWire's audioconvert applies the cubic gain c as usual, and q3s-speakers scales each quantum by meta(c) / c while it copies it into the pipe (one multiply per sample, nothing buffered); 0 % stays mute, 100 % is 0 dB. Rejected: setting softVolumes through the stream (PipeWire's audioconvert would apply it in place of channelVolumes), because the sink then reported channelVolumes 1.0 and the volume shown in Steam and SteamVR went back to 100 %. At full volume the HAL gets the same level as from Horizon at full media volume (Horizon adds no gain before the HAL; measured at index 4 of 15: -33 dB, as its curve says).
    - **Latency (2026-12-16, measured):** the HAL reports 21 ms and holds 20.9 ms (frames written minus frames presented), the same as for Horizon's fast mixer; the pipe adds at most 20 ms. Steam's audio threads waited at most 2.3 ms for a CPU while the store loaded, so steam.service keeps the Frame's LimitRTPRIO=0.
-   - **Microphones:** a source in the same way once the sensor lock question is settled (16.4).
+   - **Microphones:** powered since the TrustZone port (2026-12-16: a 4 s capture through the HAL gave live samples throughout). The PipeWire source and the bridge's capture thread are next (16.4).
 5. **Bluetooth audio:** PipeWire's own BlueZ support (A2DP, HFP), independent of the DSP; checked once a Bluetooth headset is at hand.
 
 ## Verification
@@ -43,8 +43,29 @@ SteamOS on the Quest 3S has no sound: PipeWire offers only its "Dummy Output". T
 - **A7, volume keys.** The headset's volume keys change the sink's volume, and Steam's panel follows (user).
 - **A6, no dropouts.** Two 6 s tones 4 s apart and six short clicks across the standby edges sound clean to the user, and the bridge logs no block that ran out of sound ("blocks ran out of sound").
 - **A5, no regression.** Tracking, display, Bluetooth and Wi-Fi as before; Android's sound works after a return.
+- **A8, sensor lock.** The lock comes up engaged at every boot, as on Horizon; one press of the power button opens it, the headset stays on, the camera services start and head tracking goes live; before the press no service aborts, and the audio HAL is up (user, for the press).
+
+## Decision on the sensor lock (2026-12-16): Meta's TrustZone stack
+
+Supersedes the decision of 2026-12-15 below, which stays as history.
+
+**Why.** The microphones' enable is SoC GPIO 5 (`SGPIO5_TZ_AUD_SW`), and the cameras' supply switch (GPIO 7) and the camera LED (GPIO 10) are next to it: TrustZone protects them (`qcom,gpios-reserved = <3 5 7 10 11 43 44>` in Meta's `panther-base.dtsi`), and only Meta's `sensorlock64` app drives them. With our `q3s-sensorlock` the sound card probed, but the microphones never got power (samples zero after about 0.6 s). No path without TrustZone exists for these pins, and the cameras depend on the same app, so the user chose the full port. RPMB writes are accepted on these conditions: the RPMB key is already provisioned by Horizon, the app is the headset's own file (`/vendor/firmware/sensorlock64.mbn`, so anti-rollback is unchanged), and it writes the same RPMB partition as on Horizon. Meta's firmware updater (`ovrfwupdate64`) still never runs.
+
+**How it runs.** In the Android base, in Horizon's order: `qseecomd` with the devices that Meta's ueventd.rc and fstab give it (`/dev/qseecom`, `/dev/smcinvoke`, the UFS RPMB bsg node, the ssd partition by name, `/dev/block/bootdevice` as a link); then Meta's `sensorlock.ko`, loaded by the supervisor more than 1 s after `vendor.sys.listeners.registered=true` (it loads the app at probe); then Meta's sensor lock service. The init keeps Meta's module out of its early pass, and `q3s-sensorlock` is gone. The sound card registers only once the module provides the `dmic-sensorlock` regulator (about 21.7 s), so the supervisor makes the card's nodes in the base's `/dev/snd` then (`sound` line) and the audio HAL waits for `q3s.sound`.
+
+**The lock at boot.** Horizon starts every boot engaged: its lock screen (`SensorLockActivity` in VrLockscreen) says "Press the power button to enable cameras and microphones", and only that physical press, which reaches the app through its own secure pin (the kernel's GPIO 106 interrupt sends `check_signal`), opens the lock. Nothing in Horizon calls `disengage`. SteamOS does the same:
+
+- `q3s-sensorlockstate` (base) reads the state only through the service's dump ("Current state: ENGAGED", the binder dump transaction that dumpsys uses), every 250 ms until the lock opens, into `/run/q3s-sensorlock/state`, and sets `q3s.sensorlock.open=1` once it is disengaged or disabled (or the module did not load). No `ISensorLock` method is called, and `/dev/sensorlock` is not read (Meta's driver has one wait flag for all readers).
+- `q3s-sensorlock-guard` (SteamOS) holds the power key device (EVIOCGRAB, the device tagged `STEAMOS_POWER_BUTTON`) while the state is engaged, so the unlocking press does not reach logind (which powers off, task 42) or steamos-powerbuttond.
+- The camera services (sensors HAL, calibration_svr, cameramuxmodeservice, mrsystemservice, trackingservice, trackingfidelityservice) and `q3s-cambridge` start after `q3s.sensorlock.open=1`. Started while engaged, our sensors HAL aborts every 7 s (`[Sensor Lock] syncboss_camera_v2_init() failed during empty mode transition: rc: 3`) until the supervisor gives up after 20 restarts; Horizon's does not abort while engaged, which is still to be explained.
+
+**Measured (images 75 to 77, boot v41).** Engaged from 22 s; the user's press seen within 1 ms by the reader and the guard; the camera services started in the same millisecond; SteamVR's head tracking live 3.4 s after the press; no abort before or after; speakers heard; the microphone capture live for its whole 4 s (rms 6.6 to 229.6 per 40 ms window, peak 1021).
+
+**Open (user, 2026-12-16).** The time from the press to Steam (the user counts about 10 s, of which the base takes 3.4 s); the dashboard first placed in front, then moving to the bottom right and the middle right (likely the tracker's origin changing as it relocalizes after a cold start); the cyan LED during the engaged screen; and Horizon's prompt shown in SteamOS while engaged.
 
 ## Decision on the sensor lock (2026-12-15)
+
+Superseded by the decision of 2026-12-16 above.
 
 The user's rule: port Meta's TrustZone path only if TrustZone also serves other parts of SteamOS and it can be proven never to write; otherwise our own driver, as close as possible to Meta's.
 
