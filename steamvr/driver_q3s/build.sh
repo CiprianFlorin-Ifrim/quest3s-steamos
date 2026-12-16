@@ -24,6 +24,9 @@ mkdir -p "$PKG/bin/linuxarm64" "$PKG/resources/settings"
 cp "$HERE/driver.vrdrivermanifest" "$PKG/"
 cp "$HERE/resources/settings/default.vrsettings" "$PKG/resources/settings/"
 cp "$HERE/resources/q3s_additional.vrsettings" "$PKG/resources/"
+# SteamVR's background (q3s_additional.vrsettings: steamvr/background): black instead of the Frame's light blue dome, as Horizon's black behind its prompt (the user, 2026-12-16). A 16x16 black PNG, written here so that the repository holds no image file.
+mkdir -p "$PKG/resources/backgrounds"
+printf '%s' 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAEElEQVR42mNgGAWjYBTAAAADEAAB1y2EYwAAAABJRU5ErkJggg==' | base64 -d > "$PKG/resources/backgrounds/black.png"
 mkdir -p "$PKG/resources/input"
 cp "$HERE"/resources/input/*.json "$PKG/resources/input/"
 g++ -std=c++17 -O2 -Wall -Wextra -fPIC -shared -fvisibility=hidden -isystem "$INC" -I "$HERE/../../include" -pthread \
