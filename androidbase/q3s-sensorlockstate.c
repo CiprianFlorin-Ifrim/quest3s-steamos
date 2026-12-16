@@ -19,7 +19,7 @@
 // otherwise; each dump is one binder call and one read-only command to the app.
 //
 // Once the lock is disengaged or disabled, it sets the property q3s.sensorlock.open to 1: q3s-standins then lets Meta's
-// VR power state go from STANDBY to mounted (on the way to RUNNING while engaged, Meta's sensors HAL aborts), and
+// VR power state go from unmounted to mounted (on the way to RUNNING while engaged, Meta's sensors HAL aborts), and
 // q3s-cambridge starts (q3s-tracking.conf). It sets it too
 // when Meta's module did not load (q3s.module.sensorlock failed or timeout): without the app nothing switches the
 // sensors off, as before the TrustZone port. The property is never cleared.

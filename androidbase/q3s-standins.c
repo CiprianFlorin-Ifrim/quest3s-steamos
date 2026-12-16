@@ -302,14 +302,18 @@ static binder_status_t power_notify(AIBinder *client, int32_t state)
 // The registered clients, kept as Meta's VrPowerManagerService keeps them (ClientList), and its state machine, as far as
 // it applies here: HEADSET_MOUNTED at start; an idle notice while mounted goes to WAITING_FOR_SLEEP_MSG; a wake goes
 // through STANDBY back to HEADSET_MOUNTED. Each change goes to every client, as onEnterState does. trackingservice
-// maps these to its own power states (mounted RUNNING, standby STANDBY; it ignores WAITING_FOR_SLEEP_MSG) and builds
+// maps these to its own power states (VrPowerMonitor::StatusCallback::onStateChange in libsensorclientutils.so: its
+// state = 3 - ours, so mounted RUNNING, unmounted STANDBY, standby SLEEP after a delay of 60 s; it ignores
+// WAITING_FOR_SLEEP_MSG) and builds
 // its activity monitor again on RUNNING: after one idle notice the monitor reports nothing more until then, so without
 // the cycle the headset could go to standby only once.
-// While Meta's sensor lock is engaged (task 16.4) it holds STANDBY and goes to HEADSET_MOUNTED only once the lock opens
+// While Meta's sensor lock is engaged (task 16.4) it holds UNMOUNTED and goes to HEADSET_MOUNTED only once the lock opens
 // (q3s.sensorlock.open, set by q3s-sensorlockstate): on the way to RUNNING Meta's sensors HAL starts the cameras,
 // which TrustZone keeps off while engaged, and it aborts ("syncboss_camera_v2_init() failed during empty mode
 // transition"). So the camera services can run before the power button press, and the press only starts the
-// cameras, instead of every service starting cold after it.
+// cameras, instead of every service starting cold after it. UNMOUNTED, not STANDBY: with STANDBY trackingservice went to
+// SLEEP a minute after its start, and the press then had to wake its IMU part again (0.6 s) before RUNNING (0.4 s);
+// with UNMOUNTED it waits in STANDBY with the IMU and its RuntimeIPC connections up, and the press only starts RUNNING.
 // Unlike Horizon, it does not stay in STANDBY: there trackingservice stops head tracking after about 3 minutes, and
 // Horizon's wake comes from the MCU while the system sleeps, which does not happen here (the SoC does not suspend).
 // The wake is the head pose: the SteamVR driver sees it move and the bridge reports it on the abstract socket
@@ -317,7 +321,7 @@ static binder_status_t power_notify(AIBinder *client, int32_t state)
 #define MAX_POWER_CLIENTS 16
 static pthread_mutex_t power_lock = PTHREAD_MUTEX_INITIALIZER;
 static AIBinder *power_clients[MAX_POWER_CLIENTS];
-static int power_state = PM_STATE_STANDBY;   // until the sensor lock opens
+static int power_state = PM_STATE_UNMOUNTED;   // until the sensor lock opens
 static int lock_open;                          // q3s.sensorlock.open seen, with power_lock held
 
 static void power_keep(AIBinder *client)
@@ -404,6 +408,12 @@ static void *power_lock_watch(void *arg)
 }
 
 // A new client gets the current state, as ClientList.registerClient does.
+// While the sensor lock is engaged it is told again 15 s later, through STANDBY: trackingservice's power monitor
+// (BasePowerMonitor in libsensorclientutils.so) wakes to STANDBY by itself when it starts (temporarilyWake) and
+// schedules SLEEP 120 s later, and it ignores a request for the state it holds ("Ignoring same state transition"), so
+// unmounted alone, told before or after that wake, left the scheduled SLEEP in place (image 97: SLEEP 2 min after the
+// start). STANDBY asks for SLEEP, which cancels the scheduled one and schedules its own 60 s later; unmounted right
+// after it cancels that and keeps STANDBY. One way calls to one client arrive in order.
 static void *power_announce(void *arg)
 {
 	AIBinder *client = arg;
@@ -412,6 +422,13 @@ static void *power_announce(void *arg)
 	const int state = power_state;
 	pthread_mutex_unlock(&power_lock);
 	power_notify(client, state);
+	if (state == PM_STATE_UNMOUNTED) {
+		sleep(15);   // after the monitor's own wake (2 s at boot on image 97)
+		pthread_mutex_lock(&power_lock);
+		if (power_state == PM_STATE_UNMOUNTED && power_notify(client, PM_STATE_STANDBY) == STATUS_OK)
+			power_notify(client, PM_STATE_UNMOUNTED);
+		pthread_mutex_unlock(&power_lock);
+	}
 	AIBinder_decStrong(client);
 	return NULL;
 }
