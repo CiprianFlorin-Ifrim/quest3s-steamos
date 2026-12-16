@@ -1,0 +1,13 @@
+# While Meta's sensor lock is engaged (cameras and microphones off until the power button is pressed, as on Horizon),
+# hold the power key device so that the unlocking press does not also power off or sleep the headset
+# (tools/sensorlock/q3s-sensorlock-guard.c, task 16.4). The state comes from the base's q3s-sensorlockstate.
+[Unit]
+Description=Quest 3S sensor lock power key guard
+
+[Service]
+ExecStart=/usr/lib/q3s/q3s-sensorlock-guard
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

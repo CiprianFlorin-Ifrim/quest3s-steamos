@@ -277,6 +277,12 @@ gcc -O2 -Wall -Wextra -Werror -o "$R/usr/lib/q3s/q3s-power" "$SRC/tools/power/q3
 install -m 644 "$SRC/systemd/q3s-power.service" "$R/etc/systemd/system/"
 ln -sf /etc/systemd/system/q3s-power.service "$R/etc/systemd/system/multi-user.target.wants/q3s-power.service"
 log "clock levels: q3s-power.service"
+# Meta's sensor lock (task 16.4, docs/design/prd-16-audio.md): while it is engaged, q3s-sensorlock-guard holds the
+# power key device, so the press that disengages it (as Horizon asks for) does not also power off or sleep the headset.
+gcc -O2 -Wall -Wextra -Werror -o "$R/usr/lib/q3s/q3s-sensorlock-guard" "$SRC/tools/sensorlock/q3s-sensorlock-guard.c"
+install -m 644 "$SRC/systemd/q3s-sensorlock-guard.service" "$R/etc/systemd/system/"
+ln -sf /etc/systemd/system/q3s-sensorlock-guard.service "$R/etc/systemd/system/multi-user.target.wants/q3s-sensorlock-guard.service"
+log "sensor lock power key guard: q3s-sensorlock-guard.service"
 # The Frame's charger state for Steam (task 50, docs/design/prd-50-battery-led.md): q3s-charger writes /run/deckardcharger
 # (linked as /run/vpower) as Valve's deckard_charge_daemon does, so Steam reads the AC and battery state the Frame way
 # instead of falling back to SDL (which counted the headset as on battery while plugged in).
