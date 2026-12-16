@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: Lens model
+description: How driver_q3s describes the Quest 3S optics to SteamVR: distortion, field of view, lens centres and display timing from Meta's model.
+status: stable
+tags: [quest3s-steamos, design, display, lens]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-13T16:47:07Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-13T16:47:07Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-13T21:09:56Z
+---
+
 # Lens Model Design
 
 Task 31: give driver_q3s the real description of the Quest 3S optics, so that SteamVR's picture matches the lenses: the distortion (geometric and per colour), the field of view, the lens centres, and the display timing.

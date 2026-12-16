@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: Passthrough and room view
+description: How the Quest 3S colour cameras reach SteamVR's room view through Meta's camera service, and how depth would make it 3D.
+status: draft
+tags: [quest3s-steamos, design, cameras, passthrough]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-15T04:14:47Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-15T04:14:47Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-16T20:40:44Z
+---
+
 # Passthrough and room view (task 49)
 
 ## Need

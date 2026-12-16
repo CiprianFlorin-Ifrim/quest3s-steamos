@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: Boot logo
+description: How the Quest 3S shows the Steam Frame's boot logo, pre-distorted for the lenses, until SteamVR takes the panel.
+status: stable
+tags: [quest3s-steamos, design, display, boot]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-13T22:22:32Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-13T22:22:32Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-13T22:53:51Z
+---
+
 # Boot logo (task 36)
 
 ## Need

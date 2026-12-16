@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: Battery, charging and the status LED
+description: How Steam and SteamVR show the Quest 3S battery and charging state, and how the status LED follows them.
+status: draft
+tags: [quest3s-steamos, design, power, battery]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-15T04:05:50Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-15T04:05:50Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-16T20:40:44Z
+---
+
 # Battery, charging and the status LED (task 50)
 
 ## Need

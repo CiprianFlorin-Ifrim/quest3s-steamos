@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: Proximity sensor
+description: How SteamVR learns whether the Quest 3S is worn, from Meta's activity monitor, so that the panel sleeps when it is taken off.
+status: stable
+tags: [quest3s-steamos, design, power]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-14T09:27:40Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-14T09:27:40Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-15T01:49:13Z
+---
+
 # Proximity sensor (task 35)
 
 ## Need

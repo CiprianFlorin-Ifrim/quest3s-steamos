@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: Android apps
+description: How Steam's Android container, Lepton, could run on the Quest 3S, and what the kernel and the guest graphics need.
+status: draft
+tags: [quest3s-steamos, design, android]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-15T04:11:55Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-15T04:11:55Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-15T04:15:33Z
+---
+
 # Android apps (task 57)
 
 ## Need

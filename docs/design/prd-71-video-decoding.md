@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: Hardware video decoding
+description: How V4L2 clients decode video in hardware on Meta's msm_vidc through a DMA-BUF shim, for streaming, video and games.
+status: draft
+tags: [quest3s-steamos, design, video]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-16T06:42:32Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-16T06:42:32Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-16T20:40:44Z
+---
+
 # Hardware video decoding (task 71)
 
 ## Need

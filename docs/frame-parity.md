@@ -1,3 +1,20 @@
+---
+type: Reference Table
+title: Steam Frame parity on the Quest 3S
+description: A feature by feature comparison of the Steam Frame's SteamOS with the Quest 3S port, with the task or design for each gap.
+status: draft
+tags: [quest3s-steamos, parity]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-14T13:17:29Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-14T13:17:29Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-16T20:51:15Z
+---
+
 # Steam Frame parity on the Quest 3S
 
 The objective is a Steam Frame experience on the Quest 3S. This page compares the Frame's image (SteamOS 20260922.5152327) with SteamOS on the Quest 3S feature by feature, and points to the task in [tasks.md](tasks.md) or the design in [design/](design/) for each gap. Updated 2026-12-16.

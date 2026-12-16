@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: Wi-Fi
+description: How SteamOS joins Wi-Fi on the Quest 3S through Meta's QCA6490 driver, from Steam's own network settings.
+status: stable
+tags: [quest3s-steamos, design, wifi]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-14T03:12:35Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-14T03:12:35Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-16T09:53:08Z
+---
+
 # Wi-Fi (task 15)
 
 ## Need

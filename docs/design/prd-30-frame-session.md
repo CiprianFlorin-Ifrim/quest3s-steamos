@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: Frame session
+description: How the Quest 3S boots into the Steam Frame's own session, with everything the session needs carried in the boot image.
+status: stable
+tags: [quest3s-steamos, design, session]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-13T19:41:45Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-13T19:41:45Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-16T20:40:44Z
+---
+
 # Frame session (task 30)
 
 Task 30 (30.1 and 30.3): boot SteamOS on the Quest 3S into the Steam Frame's own session, so that the Steam client runs in VR as on the Frame, and put everything the session needs into the boot image, so that a reboot loses nothing that was set up by hand.

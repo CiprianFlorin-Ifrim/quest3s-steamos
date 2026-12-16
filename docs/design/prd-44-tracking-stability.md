@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: Tracking stability: time, CPU idle and interrupts
+description: Why Meta's sensors HAL aborted every few minutes, and how clock steps, CPU idle states and interrupt balance keep tracking up.
+status: stable
+tags: [quest3s-steamos, design, tracking]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-14T11:24:17Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-14T11:24:17Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-14T18:13:56Z
+---
+
 # Tracking stability: time, CPU idle and interrupts (task 44)
 
 ## Need

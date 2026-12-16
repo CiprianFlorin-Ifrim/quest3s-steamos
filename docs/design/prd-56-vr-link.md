@@ -1,3 +1,17 @@
+---
+type: Design Document
+title: PC VR streaming, VR Link
+description: How the Quest 3S could be a VR Link client, streaming SteamVR from a PC with hardware video decoding.
+status: draft
+tags: [quest3s-steamos, design, streaming]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-15T04:13:34Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-15T04:13:34Z
+---
+
 # PC VR streaming, VR Link (task 56)
 
 ## Need

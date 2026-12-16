@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: Mains frequency for the tracking cameras
+description: Why Meta's tracker logs camera timestamp errors, and how the cameras would follow the local mains frequency as on Horizon.
+status: draft
+tags: [quest3s-steamos, design, tracking, cameras]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-15T05:24:34Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-15T05:24:34Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-15T14:05:48Z
+---
+
 # Mains frequency for the tracking cameras (task 63)
 
 ## Need

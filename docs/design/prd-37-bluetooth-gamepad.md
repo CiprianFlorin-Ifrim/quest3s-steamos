@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: Bluetooth and a gamepad
+description: How SteamOS on the Quest 3S runs Bluetooth on the QCA6490, so that a gamepad pairs, works and reconnects.
+status: draft
+tags: [quest3s-steamos, design, bluetooth]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-13T23:04:08Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-13T23:04:08Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-16T20:40:44Z
+---
+
 # Bluetooth and a gamepad (task 37)
 
 ## Need

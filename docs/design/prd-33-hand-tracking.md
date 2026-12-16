@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: Hand tracking
+description: How Meta's hand tracking reaches SteamVR as skeletal input, so that Steam and SteamVR work with bare hands.
+status: draft
+tags: [quest3s-steamos, design, hands]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-14T07:58:40Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-14T07:58:40Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-16T20:40:44Z
+---
+
 # Hand tracking (task 33)
 
 ## Need

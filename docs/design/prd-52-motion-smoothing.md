@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: Motion smoothing
+description: How a replacement for the Frame's motion estimation service could give SteamVR motion smoothing on the Quest 3S, with Meta's EVA.
+status: draft
+tags: [quest3s-steamos, design, display, eva]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-15T03:23:06Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-15T03:23:06Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-15T19:33:34Z
+---
+
 # Motion smoothing (task 52)
 
 ## Need

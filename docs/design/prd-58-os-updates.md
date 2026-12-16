@@ -1,3 +1,17 @@
+---
+type: Design Document
+title: OS updates for the port
+description: How a new build of the port would reach the headset safely, as SteamOS updates reach the Frame, without touching Meta's firmware.
+status: draft
+tags: [quest3s-steamos, design, updates]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-15T04:14:10Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-15T04:14:10Z
+---
+
 # OS updates for the port (task 58)
 
 ## Need

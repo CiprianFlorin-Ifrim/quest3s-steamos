@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: Kernel options for Steam
+description: Which kernel options Steam and its sandbox need, and how to turn them on without breaking Meta's prebuilt vendor modules.
+status: stable
+tags: [quest3s-steamos, design, kernel]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-13T19:07:05Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-13T19:07:05Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-16T20:40:44Z
+---
+
 # Kernel options for Steam (task 24)
 
 Task 24 (with 18.6): turn on the kernel options that the Steam client and its sandbox need, as the Steam Frame's own kernel has them, without breaking Meta's prebuilt vendor modules.

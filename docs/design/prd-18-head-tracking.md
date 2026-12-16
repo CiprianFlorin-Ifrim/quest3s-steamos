@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: Head tracking
+description: How Meta's tracking stack runs in an Android base on SteamOS and gives SteamVR its head poses through driver_q3s.
+status: draft
+tags: [quest3s-steamos, design, tracking]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-13T12:58:05Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-13T12:58:05Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-16T20:40:44Z
+---
+
 # Head tracking (task 18)
 
 Status: approach approved by the user on 2026-12-13 (option A, as a system component with a binder client). The details below follow the research of the same day; the risks in "Open points" are checked first.

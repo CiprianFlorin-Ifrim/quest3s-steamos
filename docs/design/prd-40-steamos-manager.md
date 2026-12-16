@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: steamos-manager device file for the Quest 3S
+description: How a steamos-manager device file gives Steam's performance settings the Quest 3S's GPU and CPU levels.
+status: stable
+tags: [quest3s-steamos, design, power]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-15T02:55:36Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-15T02:55:36Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-16T20:40:44Z
+---
+
 # steamos-manager device file for the Quest 3S (task 40)
 
 ## Need

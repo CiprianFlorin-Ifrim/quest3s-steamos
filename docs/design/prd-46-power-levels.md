@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: CPU and GPU performance levels
+description: How SteamOS applies Meta's VR levels for the GPU and the CPU while the headset is worn, so that SteamVR holds its frame rate.
+status: stable
+tags: [quest3s-steamos, design, power]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-14T13:06:54Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-14T13:06:54Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-16T20:40:44Z
+---
+
 # CPU and GPU performance levels (task 46)
 
 ## Need

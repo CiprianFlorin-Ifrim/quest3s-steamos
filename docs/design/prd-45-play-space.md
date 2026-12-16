@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: Floor and play space
+description: How SteamVR gets a standing universe on the real floor, with room setup and a universe per room, as on the Frame.
+status: draft
+tags: [quest3s-steamos, design, tracking, playspace]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-14T12:52:42Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-14T12:52:42Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-16T20:40:44Z
+---
+
 # Floor and play space (task 45)
 
 ## Need

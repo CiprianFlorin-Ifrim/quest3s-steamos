@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: Audio
+description: How the Quest 3S speakers and microphones reach SteamOS through Meta's audio HAL and sensor lock, with the volume from Steam.
+status: draft
+tags: [quest3s-steamos, design, audio]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-14T04:49:16Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-14T04:49:16Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-16T20:40:44Z
+---
+
 # Audio (task 16)
 
 ## Need

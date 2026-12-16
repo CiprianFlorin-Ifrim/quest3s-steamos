@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: Screenshots of both lenses
+description: How q3s-screenshot captures both eyes exactly as the panel shows them, from the compositor's scanout framebuffer.
+status: stable
+tags: [quest3s-steamos, design, display, tools]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-14T19:04:22Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-14T19:04:22Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-16T20:40:44Z
+---
+
 # Screenshots of both lenses (task 48)
 
 ## Need

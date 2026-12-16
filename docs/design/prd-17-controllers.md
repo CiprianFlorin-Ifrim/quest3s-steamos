@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: Quest controllers
+description: Why Quest Pro controllers cannot pair with the 3S firmware, and how the 3S's own Touch Plus controllers would reach SteamVR.
+status: draft
+tags: [quest3s-steamos, design, controllers]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-14T04:50:56Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-14T04:50:56Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-16T20:40:44Z
+---
+
 # Quest controllers (task 17)
 
 ## Need

@@ -1,3 +1,17 @@
+---
+type: Design Document
+title: A light image
+description: Which processes and services on SteamOS and in the Android base cost CPU, memory and wakeups, and what to trim.
+status: draft
+tags: [quest3s-steamos, design, performance]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-16T06:29:47Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-16T06:29:47Z
+---
+
 # A light image (task 75)
 
 ## Need

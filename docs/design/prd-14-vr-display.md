@@ -1,3 +1,20 @@
+---
+type: Design Document
+title: VR display
+description: How SteamVR's compositor drives the Quest 3S panel in direct mode through Mesa Turnip on KGSL, as on the Steam Frame.
+status: stable
+tags: [quest3s-steamos, design, display]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-13T06:17:51Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-13T06:17:51Z
+edited:
+  by: claude-code/opus-5.5
+  at: 2026-12-16T20:40:44Z
+---
+
 # VR display (task 14)
 
 Built in tasks 25 to 31.

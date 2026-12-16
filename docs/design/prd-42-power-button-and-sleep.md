@@ -1,3 +1,17 @@
+---
+type: Design Document
+title: Power button and sleep
+description: How the Quest 3S sleeps and wakes as Horizon does, with Steam's own sleep and real power management.
+status: draft
+tags: [quest3s-steamos, design, power]
+generated:
+  by: claude-code/opus-5.5
+  at: 2026-12-16T19:30:49Z
+supervised:
+  by: human:ciprian-florin_ifrim
+  at: 2026-12-16T19:30:49Z
+---
+
 # Power button and sleep (task 42)
 
 ## Need
