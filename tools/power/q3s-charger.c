@@ -15,6 +15,12 @@
 //   battery_percent  the fuel gauge's capacity, "%0.01f" (the number Android's battery service and UPower show)
 //   secs_until_battery_full, secs_until_shutdown_request   the charger's time_to_full_avg and time_to_empty_avg, "%d"
 //   typec_contract   "Valid=%i, Voltage=%imV, Current=%imA" of the PD contract
+// and one file of ours next to them (decided with the user, prd-50), for our own users (the LED service and the
+// charging notification); Steam's files above keep Valve's states:
+//   charge_speed     "none" when USB is offline; "slow" under 18 W (Meta's minimum for the Quest 3S, its in-box adapter
+//                    is 18 W); "normal" from 18 W to under 40 W; "fast" from 40 W (Valve's limit; Meta's dock adapter
+//                    gives 45 W). A new tier is written once it has held for two reads (4 s), so a renegotiation of
+//                    the contract does not flicker through tiers.
 // As on the Frame, each file is written to .tmpfile and renamed, with no newline. The files are refreshed every 2 s.
 //
 // Sources: the PMIC charger's node (battery: status, time estimates), the fuel gauge (bq27z561-0: capacity, current,
@@ -36,6 +42,11 @@
 
 static const char *const kStatus[] = { "Unknown", "Charging", "Discharging", "Not charging", "Full" };
 enum { ST_UNKNOWN, ST_CHARGING, ST_DISCHARGING, ST_NOT_CHARGING, ST_FULL };
+
+#define SLOW_BELOW_W 18.0   // slow under this
+#define FAST_FROM_W 40.0    // fast from this (also Valve's "Connected slow" limit)
+#define TIER_HOLD_READS 2   // reads a new tier must hold before it is written
+static const char *const kSpeed[] = { "none", "slow", "normal", "fast" };
 
 static volatile sig_atomic_t stop;
 static void on_signal(int sig) { (void)sig; stop = 1; }
@@ -106,7 +117,13 @@ static void update(void)
 		ua = read_long(USB "current_max", 0);
 	}
 	double watts = (double)uv * (double)ua * 1e-12;
-	put("ac_status", !online ? "Disconnected" : watts < 40.0 ? "Connected slow" : "Connected");
+	put("ac_status", !online ? "Disconnected" : watts < FAST_FROM_W ? "Connected slow" : "Connected");
+
+	static int speed = -1, pending = -1, pending_reads;
+	const int now = !online ? 0 : watts < SLOW_BELOW_W ? 1 : watts < FAST_FROM_W ? 2 : 3;
+	if (now != pending) { pending = now; pending_reads = 0; }
+	if (now != speed && (speed < 0 || ++pending_reads >= TIER_HOLD_READS)) speed = now;
+	put("charge_speed", kSpeed[speed]);
 
 	int st = read_line(CHARGER "status", buf, sizeof(buf)) ? ST_UNKNOWN : status_index(buf);
 	long capacity = read_long(GAUGE "capacity", read_long(CHARGER "capacity", 0));
