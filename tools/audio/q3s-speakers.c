@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -57,7 +58,7 @@ struct impl {
 	struct spa_hook stream_listener;
 	struct spa_thread_utils *thread_utils;   // the context's: real-time through module-rt (rtkit)
 	struct spa_thread *clock_thread;
-	int data_fd, clock_fd;
+	int data_fd, clock_fd, wake_fd;   // wake_fd: the clock thread sleeps on it while the sink is suspended
 	atomic_int quit, streaming, pending, writing;
 	atomic_uint quantum_bytes;
 	_Atomic uint64_t pending_since, writing_since, last_sound;
@@ -141,12 +142,19 @@ static void *clock_main(void *data)
 		uint64_t now = now_ns();
 		int clocked = atomic_load(&impl->writing) &&
 			(now - last_tick < BRIDGE_GONE_NS || now - atomic_load(&impl->writing_since) < BRIDGE_GONE_NS);
-		int timeout = clocked ? 50 : next > now ? (int)((next - now) / 1000000ULL) : 0;
-		struct pollfd pfd = { .fd = impl->clock_fd, .events = POLLIN };
-		if (poll(&pfd, 1, timeout) > 0) {
-			uint8_t ticks[256];
-			while (read(impl->clock_fd, ticks, sizeof(ticks)) > 0) { }
-			last_tick = now_ns();
+		// Suspended sink: no timer (it woke the thread 100 times a second for nothing); the state callback wakes it.
+		int timeout = !atomic_load(&impl->streaming) ? -1 : clocked ? 50 : next > now ? (int)((next - now) / 1000000ULL) : 0;
+		struct pollfd pfd[2] = { { .fd = impl->clock_fd, .events = POLLIN }, { .fd = impl->wake_fd, .events = POLLIN } };
+		if (poll(pfd, 2, timeout) > 0) {
+			if (pfd[0].revents & POLLIN) {
+				uint8_t ticks[256];
+				while (read(impl->clock_fd, ticks, sizeof(ticks)) > 0) { }
+				last_tick = now_ns();
+			}
+			if (pfd[1].revents & POLLIN) {
+				uint64_t n;
+				if (read(impl->wake_fd, &n, sizeof(n)) < 0) { }
+			}
 		}
 		now = now_ns();
 		if (!atomic_load(&impl->streaming)) { next = now + PERIOD_NS; continue; }
@@ -206,6 +214,7 @@ static void on_state_changed(void *data, enum pw_stream_state old, enum pw_strea
 	struct impl *impl = data;
 	(void)old;
 	atomic_store(&impl->streaming, state == PW_STREAM_STATE_STREAMING);
+	if (state == PW_STREAM_STATE_STREAMING && write(impl->wake_fd, &(uint64_t){ 1 }, sizeof(uint64_t)) < 0) { }
 	if (state != PW_STREAM_STATE_STREAMING) atomic_store(&impl->writing, 0);   // paused: the bridge plays out the queue
 	if (state == PW_STREAM_STATE_ERROR) {
 		fprintf(stderr, "q3s-speakers: stream error: %s\n", error ? error : "unknown");
@@ -235,6 +244,8 @@ int main(int argc, char *argv[])
 	pw_init(&argc, &argv);
 	impl->data_fd = open_pipe(DATA_PIPE);
 	impl->clock_fd = open_pipe(CLOCK_PIPE);
+	impl->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	if (impl->wake_fd < 0) { perror("q3s-speakers: eventfd"); return 1; }
 	if (impl->data_fd < 0 || impl->clock_fd < 0) { perror("q3s-speakers: " DATA_PIPE); return 1; }
 	impl->main = pw_main_loop_new(NULL);
 	struct pw_loop *loop = pw_main_loop_get_loop(impl->main);
@@ -276,6 +287,7 @@ int main(int argc, char *argv[])
 	fprintf(stderr, "q3s-speakers: sink q3s_speakers ready (48 kHz, S32LE, stereo, quantum %d)\n", QUANTUM);
 	pw_main_loop_run(impl->main);
 	atomic_store(&impl->quit, 1);
+	if (write(impl->wake_fd, &(uint64_t){ 1 }, sizeof(uint64_t)) < 0) { }
 	spa_thread_utils_join(impl->thread_utils, impl->clock_thread, NULL);
 	pw_stream_destroy(impl->stream);
 	pw_core_disconnect(impl->core);
