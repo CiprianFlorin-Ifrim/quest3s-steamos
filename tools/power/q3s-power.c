@@ -22,6 +22,10 @@
 // caps the state's range and its minimum raises the state's floor up to that cap. The files are made once and never
 // replaced (a bind mount holds the inode), so a restart of either service keeps the other's view.
 //
+// Steam writes a slider change as two separate writes (the minimum, then the maximum); between them the request is a
+// range for a moment, so a request change applies REQUEST_SETTLE_MS after the last write instead of at once, and one
+// slider change applies once (task 73, prd-46).
+//
 // The headset's state goes to /run/q3s-power/worn ("1" worn, "0" not worn or no client), replaced atomically on each
 // change, for the status LED service (q3s-led), which shows charging states only while the headset is not worn.
 #define _GNU_SOURCE   // accept4
@@ -44,6 +48,7 @@
 #define REQ_DIR "/run/q3s-power"
 #define GPU_DEVFREQ "/sys/class/kgsl/kgsl-3d0/devfreq"
 #define MAX_CLIENTS 8
+#define REQUEST_SETTLE_MS 50   // a request change applies this long after its last write
 
 struct domain {
 	const char *name, *min_path, *max_path;
@@ -303,11 +308,12 @@ int main(void)
 	enum { kFirst = 2 };
 	struct pollfd pf[kFirst + MAX_CLIENTS];
 	int worn[MAX_CLIENTS];
-	int n = 0, state = 0;
+	int n = 0, state = 0, request_pending = 0;
 	for (;;) {
 		pf[0] = (struct pollfd){ ls, POLLIN, 0 };
 		pf[1] = (struct pollfd){ in, POLLIN, 0 };
-		if (poll(pf, (nfds_t)(kFirst + n), -1) < 0) {
+		const int ready = poll(pf, (nfds_t)(kFirst + n), request_pending ? REQUEST_SETTLE_MS : -1);
+		if (ready < 0) {
 			if (errno == EINTR)
 				continue;
 			return 1;
@@ -337,10 +343,13 @@ int main(void)
 			}
 		}
 		int changed = 0;
-		if (pf[1].revents & POLLIN) {
+		if (ready > 0 && (pf[1].revents & POLLIN)) {
 			char buf[4096];
 			while (read(in, buf, sizeof(buf)) > 0)
-				changed = 1;   // which file does not matter: all requests are read again
+				request_pending = 1;   // which file does not matter: all requests are read again once they settle
+		} else if (ready == 0 && request_pending) {   // REQUEST_SETTLE_MS without a new write
+			request_pending = 0;
+			changed = 1;
 		}
 		int any = 0;
 		for (int i = 0; i < n; i++)
