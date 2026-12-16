@@ -719,6 +719,8 @@ int main()
 			memcpy(m.m90, universe_from_head, sizeof m.m90);
 			Mul34(universe_from_head, head_from_camera[c], m.m30);
 			m.gamma = gamma;
+			m.valid[0] = m.valid[1] = 0.0f;   // the whole image (the shader draws black outside this area)
+			m.valid[2] = m.valid[3] = 1.0f;
 			// XRService's mapping for a linear gain (Meta's HAL reports linear gain, 1 to 255): 0.5 at gain 1, down
 			// to 0 at gain 4 and above, so the filter pass is weaker as the image gets noisier and off at high gain.
 			m.gain = fixed_gain >= 0 ? std::min(fixed_gain, 1.0f)

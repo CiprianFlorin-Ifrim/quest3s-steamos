@@ -76,8 +76,9 @@ struct PassthroughFrameMeta {
 	uint8_t pad_c1[3];
 	uint32_t transfer;            // 0xc4 transfer function
 	float gamma;                  // 0xc8 1/2.2 for the sRGB case, else 1
-	uint32_t zero_cc, zero_d0;    // 0xcc, 0xd0
-	float offset[2];              // 0xd4 (crop origin + c) / (size - 1)
+	float valid[4];               // 0xcc the image area the room view samples: u min, v min, u max, v max, normalised
+	                              // to the image size; vrcompositor's reprojection shader draws black outside it
+	                              // (CTrackedCamera copies it to the uniforms _m15/_m16; zeros: a black room view)
 	float gain;                   // 0xdc sensor gain normalised to 0..1
 	uint8_t has_lut;              // 0xe0 a spline lookup image is set
 	uint8_t pad_e1[3];
