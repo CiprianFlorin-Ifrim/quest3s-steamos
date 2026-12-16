@@ -416,7 +416,7 @@ printf 'd /var/lib/q3s/cores 1777 root root 7d\n' > "$R/etc/tmpfiles.d/q3s-cores
 # system, the same uid), q3s-speakers as a user unit that comes with PipeWire (the sink on the speakers' clock), and
 # WirePlumber keeping PipeWire off the sound card, which Meta's audio HAL owns.
 printf 'd /run/q3s-audio 0700 steamos steamos -\n' > "$R/etc/tmpfiles.d/q3s-audio.conf"
-gcc -O2 -Wall -Wextra -Werror $(pkg-config --cflags libpipewire-0.3) -o "$R/usr/lib/q3s/q3s-speakers" "$SRC/tools/audio/q3s-speakers.c" $(pkg-config --libs libpipewire-0.3)
+gcc -O2 -Wall -Wextra -Werror $(pkg-config --cflags libpipewire-0.3) -o "$R/usr/lib/q3s/q3s-speakers" "$SRC/tools/audio/q3s-speakers.c" $(pkg-config --libs libpipewire-0.3) -lm
 install -D -m 644 "$SRC/systemd/q3s-speakers.service" "$R/usr/lib/systemd/user/q3s-speakers.service"
 mkdir -p "$R/usr/lib/systemd/user/pipewire.service.wants"
 ln -sf ../q3s-speakers.service "$R/usr/lib/systemd/user/pipewire.service.wants/q3s-speakers.service"

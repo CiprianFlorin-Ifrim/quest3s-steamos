@@ -8,12 +8,18 @@
 // what the speakers play, at their pace: no clock drift, no resampling, no overflow, and about two quanta queued.
 //
 //   format:  48 kHz, S32LE, stereo (Meta's bus port); PipeWire's adapter converts and applies the sink's volume.
+//   volume:  Meta's media curve for the speaker (vendor/etc/default_volume_tables.xml, META_MEDIA_SPEAKER_VOLUME_CURVE:
+//            -45 dB at the lowest step up to 0 dB, linear in dB) on the percentage that Steam, SteamVR and the panel
+//            show (PipeWire's cubic channelVolumes). PipeWire's audioconvert applies the cubic gain c as usual and
+//            this program scales each quantum by meta(c) / c in the same pass that copies it into the pipe, so the
+//            user's volume stays as PipeWire keeps it (writing softVolumes through the stream reset channelVolumes).
 //   quantum: forced to 480 frames (10 ms), as the Frame forces on its speaker node; two quanta queued, about 20 ms.
 //   idle:    after 3 s of digital silence nothing is written, so the bridge puts the HAL in standby 3 s later; the
 //            graph keeps running on a 10 ms timer while the sink is active, and the first sound ends the idle state.
 //            Without ticks for 2 s (bridge gone) the graph runs on the timer and sound that does not fit is dropped.
 // Usage: q3s-speakers   (a user service: q3s-speakers.service)
 #include <errno.h>
+#include <math.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -27,6 +33,8 @@
 #include <pipewire/pipewire.h>
 #include <spa/support/thread.h>
 #include <spa/param/audio/format-utils.h>
+#include <spa/param/props.h>
+#include <spa/pod/iter.h>
 
 #define DATA_PIPE "/run/q3s-audio/speaker"
 #define CLOCK_PIPE "/run/q3s-audio/speaker-clock"
@@ -54,6 +62,7 @@ struct impl {
 	atomic_uint quantum_bytes;
 	_Atomic uint64_t pending_since, writing_since, last_sound;
 	atomic_uint dropped;
+	_Atomic float correction;   // meta(c) / c for the volume c that audioconvert applies, 1 at 100 %
 };
 
 static uint64_t now_ns(void)
@@ -97,6 +106,14 @@ static void on_process(void *data)
 		}
 		if (atomic_load(&impl->writing) && now - atomic_load(&impl->last_sound) > SILENT_NS) atomic_store(&impl->writing, 0);
 		if (atomic_load(&impl->writing)) {
+			const float k = atomic_load(&impl->correction);
+			if (k != 1.0f) {   // Meta's curve: scale the samples in place (the buffer is ours until it is queued)
+				int32_t *q = (int32_t *)(void *)((uint8_t *)d->data + off);
+				for (uint32_t i = 0; i < size / 4; i++) {
+					const float x = (float)q[i] * k;
+					q[i] = x >= 2147483520.0f ? INT32_MAX : x <= -2147483648.0f ? INT32_MIN : (int32_t)x;
+				}
+			}
 			if (pipe_fill(impl->data_fd) + (int)size <= PIPE_LIMIT && write(impl->data_fd, p, size) == (ssize_t)size) { }
 			else atomic_fetch_add(&impl->dropped, 1);
 		}
@@ -152,6 +169,38 @@ static void *clock_main(void *data)
 	return NULL;
 }
 
+// Meta's media volume curve for the speaker, linear in dB as Android interpolates it: the cubic percentage p (what the
+// user sees) gives -45 dB + 45 dB * p; 0 stays mute and above 100 % PipeWire's own gain is kept.
+static float meta_gain(float channel_volume)
+{
+	if (channel_volume <= 0.0f)
+		return 0.0f;
+	const float p = cbrtf(channel_volume);
+	if (p >= 1.0f)
+		return channel_volume;
+	return powf(10.0f, (-45.0f + 45.0f * p) / 20.0f);
+}
+
+// A Props change on the sink (Steam, SteamVR or the panel through PipeWire): the correction for the new volume. The
+// channels share one volume here (stereo speakers), so the first channel's value is used.
+static void on_param_changed(void *data, uint32_t id, const struct spa_pod *param)
+{
+	struct impl *impl = data;
+	if (id != SPA_PARAM_Props || !param || !spa_pod_is_object(param))
+		return;
+	const struct spa_pod_prop *prop;
+	SPA_POD_OBJECT_FOREACH((const struct spa_pod_object *)param, prop) {
+		float v[SPA_AUDIO_MAX_CHANNELS];
+		if (prop->key == SPA_PROP_channelVolumes && spa_pod_copy_array(&prop->value, SPA_TYPE_Float, v, SPA_AUDIO_MAX_CHANNELS) > 0) {
+			const float k = v[0] > 0.0f ? meta_gain(v[0]) / v[0] : 1.0f;
+			if (k != atomic_load(&impl->correction))
+				fprintf(stderr, "q3s-speakers: volume %.0f %%: %.1f dB (PipeWire's curve %.1f dB)\n", cbrtf(v[0]) * 100.0f,
+					v[0] > 0.0f ? 20.0f * log10f(meta_gain(v[0])) : -INFINITY, v[0] > 0.0f ? 20.0f * log10f(v[0]) : -INFINITY);
+			atomic_store(&impl->correction, k);
+		}
+	}
+}
+
 static void on_state_changed(void *data, enum pw_stream_state old, enum pw_stream_state state, const char *error)
 {
 	struct impl *impl = data;
@@ -167,6 +216,7 @@ static void on_state_changed(void *data, enum pw_stream_state old, enum pw_strea
 static const struct pw_stream_events stream_events = {
 	PW_VERSION_STREAM_EVENTS,
 	.state_changed = on_state_changed,
+	.param_changed = on_param_changed,
 	.process = on_process,
 };
 
@@ -181,6 +231,7 @@ static void on_signal(void *data, int sig)
 int main(int argc, char *argv[])
 {
 	struct impl *impl = &impl_;
+	atomic_store(&impl->correction, 1.0f);
 	pw_init(&argc, &argv);
 	impl->data_fd = open_pipe(DATA_PIPE);
 	impl->clock_fd = open_pipe(CLOCK_PIPE);
