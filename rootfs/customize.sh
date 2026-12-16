@@ -270,6 +270,12 @@ install -m 644 "$SRC/systemd/q3s-passthrough.service" "$R/usr/lib/systemd/user/"
 mkdir -p "$R/usr/lib/systemd/user/gamescope-session.target.wants"
 ln -sf ../q3s-passthrough.service "$R/usr/lib/systemd/user/gamescope-session.target.wants/q3s-passthrough.service"
 log "room view cameras: q3s-passthrough.service"
+# Charging notifications (task 50.2.3, docs/design/prd-50-battery-led.md): q3s-charge-notify, from the driver package, as a
+# user unit of the VR session.
+test -x "$R/usr/lib/q3s/steamvr/q3s/bin/linuxarm64/q3s-charge-notify"
+install -m 644 "$SRC/systemd/q3s-charge-notify.service" "$R/usr/lib/systemd/user/"
+ln -sf ../q3s-charge-notify.service "$R/usr/lib/systemd/user/gamescope-session.target.wants/q3s-charge-notify.service"
+log "charging notifications: q3s-charge-notify.service"
 
 # Horizon's VR clock levels (docs/design/prd-46-power-levels.md): q3s-power pins the GPU and the CPU clusters per state,
 # idle from boot and worn while the SteamVR driver says so; the driver reaches it over /run/q3s-power.sock.

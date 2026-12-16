@@ -39,4 +39,8 @@ echo "built $PKG/bin/linuxarm64/q3s-notify"
 g++ -std=c++17 -O2 -Wall -Wextra -isystem "$INC" -I "$HERE/../../include" -I "$HERE/tools" \
   -o "$PKG/bin/linuxarm64/q3s-passthrough" "$HERE/tools/q3s-passthrough.cpp" -ldl -lvulkan
 echo "built $PKG/bin/linuxarm64/q3s-passthrough"
+# q3s-charge-notify (tools/q3s-charge-notify.cpp): a SteamVR notification when a charger is plugged in and when its tier
+# changes (task 50.2.3); SteamVR's libopenvr_api.so is opened at run time.
+g++ -std=c++17 -O2 -Wall -Wextra -isystem "$INC" -o "$PKG/bin/linuxarm64/q3s-charge-notify" "$HERE/tools/q3s-charge-notify.cpp" -ldl
+echo "built $PKG/bin/linuxarm64/q3s-charge-notify"
 objdump -T "$PKG/bin/linuxarm64/driver_q3s.so" | grep -E "HmdDriverFactory|GLIBC_2\.[0-9]+" | grep -o "HmdDriverFactory\|GLIBC_2\.[0-9]*\|GLIBCXX_[0-9.]*" | sort -uV | tail -4

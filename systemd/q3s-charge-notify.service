@@ -1,0 +1,15 @@
+# A SteamVR notification when a charger is plugged in and when its charging tier changes (task 50.2.3,
+# steamvr/driver_q3s/tools/q3s-charge-notify.cpp, docs/design/prd-50-battery-led.md), as a user unit of the VR session.
+[Unit]
+Description=Quest 3S charging notifications (q3s-charge-notify)
+After=steamvr.service
+Requires=steamvr.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=2
+ExecStart=/usr/lib/q3s/steamvr/q3s/bin/linuxarm64/q3s-charge-notify
+SyslogIdentifier=q3s-charge-notify
+Slice=session.slice
