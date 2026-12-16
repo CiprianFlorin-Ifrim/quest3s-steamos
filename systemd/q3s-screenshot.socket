@@ -1,4 +1,4 @@
-# Screenshots of both lenses on request (tools/screenshot, docs/design/prd-48-screenshots.md). The driver connects
+# Screenshots of both lenses on request (tools/screenshot, docs/design/prd-77-screenshots.md). The driver connects
 # when the Action button and volume down are pressed together; each connection starts one q3s-screenshot@.service,
 # which runs as root (reading the scanned-out framebuffer needs it). Only root and group steamos may connect.
 [Unit]

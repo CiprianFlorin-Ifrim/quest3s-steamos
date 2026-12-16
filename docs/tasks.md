@@ -245,6 +245,9 @@ Items are numbered from 1 across every group, and a subtask takes the number of 
     - Update 2026-12-13: flashed and verified. `boot_a` hash matches the tested image, `boot_b` and the GPT attributes are unchanged, and USB adb returned 45 s after a normal reboot with no replug.
   - [X] 22.2 Give the adb shell (uid 2000) a Magisk root grant, or move the tools from `su 0` to `adb root`. Under Magisk, `su` asks the app for a grant and refuses the shell.
     - Update 2026-12-13: permanent grant for uid 2000 in `magisk.db`. Magisk's `su` takes the command as `su -c '<command>'`, and `scripts/backup_partitions.sh` uses that form now.
+- [X] 77. Screenshots of both lenses, like Horizon's capture: what the panel shows, both eyes after the lens correction, saved as a PNG on request and with Action + volume down. Design: `docs/design/prd-77-screenshots.md`.
+  - Done 2026-12-14 (247fe3a, 2e31cd3, 1f66b14): q3s-screenshot reads the panel's scanned-out framebuffer as root, q3s-screenshot.socket takes the requests and q3s-notify confirms; S1, S2 and S4 passed on root image 41, and the user confirmed Action + volume down.
+  - Numbered 77 on 2026-12-16: the work was a line of a session section and never a numbered task; its design used 48, which the cleanup of 2026-12-15 gave to the vrcompositor crashes, so the design moved from prd-48 to prd-77.
 
 ## Root File System Placement and Kernel Options
 

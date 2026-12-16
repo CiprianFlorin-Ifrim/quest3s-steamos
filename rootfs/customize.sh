@@ -254,7 +254,7 @@ printf '"InstallConfigStore"\n{\n\t"SteamOS"\n\t{\n\t\t"WifiForceWPASupplicant"\
 chown -R 1000:1000 "$R/home/steamos/.local"
 log "Wi-Fi: our wpa_supplicant 2.12 runs as wpa_supplicant.service, and it is the default backend"
 
-# Screenshots of both lenses (docs/design/prd-48-screenshots.md): q3s-screenshot reads the scanned-out framebuffer
+# Screenshots of both lenses (docs/design/prd-77-screenshots.md): q3s-screenshot reads the scanned-out framebuffer
 # (root, KMS), q3s-screenshot.socket serves the driver's Action + volume down. Linked against the system's zlib.
 gcc -O2 -Wall -Wextra -Werror -o "$R/usr/lib/q3s/q3s-screenshot" "$SRC/tools/screenshot/q3s-screenshot.c" -lz
 install -m 755 "$SRC/tools/screenshot/q3s-screenshot-request" "$R/usr/lib/q3s/"

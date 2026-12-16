@@ -15,7 +15,7 @@ edited:
   at: 2026-12-16T20:40:44Z
 ---
 
-# Screenshots of both lenses (task 48)
+# Screenshots of both lenses (task 77)
 
 ## Need
 

@@ -487,7 +487,7 @@ private:
 		return -1;
 	}
 
-	// A screenshot of both lenses (prd-48): q3s-screenshot.socket starts the root service, which answers with the
+	// A screenshot of both lenses (prd-77): q3s-screenshot.socket starts the root service, which answers with the
 	// file's path and shows a notification in the headset. Asked off this thread; one request at a time.
 	void RequestScreenshot()
 	{
