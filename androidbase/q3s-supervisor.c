@@ -17,10 +17,11 @@
 //     script command ("on" sections) is ever run.
 //
 // Usage: q3s-supervisor <config file>
-// Config lines:  service <name>      allow and start <name> at once
+// Config lines:  service <name> [after <prop>[=<value>]]   allow and start <name> at once, or once the property
+//                                    has that value (any value when none is given)
 //                allow <name>        allow <name>, start it only on request (ctl.start)
 //                prop <name> <value> set a property before the services start
-//                native <name> <user> <group> [caps=<CAP>[,<CAP>]] <path> [args]   allow and start a program of
+//                native <name> <user> <group> [caps=<CAP>[,<CAP>]] [after <prop>[=<value>]] <path> [args]   allow and start a program of
 //                                    ours that has no init script entry (the stand-ins), with that user, group
 //                                    and capabilities (names as in init scripts, such as SYS_NICE)
 //                mkdir <path> <mode> <user> <group>   make a folder before the services start (what the
@@ -28,6 +29,13 @@
 //                restore <path>      save the value of a file (a sysfs attribute that a service changes, such as
 //                                    an LED) before the services start, and write it back when the supervisor
 //                                    stops
+//                module <path> after <prop>=<value> [node <name> <mode> <user> <group>]   load a kernel module once
+//                                    the property has that value (Meta's sensorlock.ko after qseecomd's listeners),
+//                                    make the misc device's node in /dev, then set q3s.module.<name> to "loaded" or
+//                                    "failed"; after 20 s of waiting it is set to "timeout" and nothing is loaded
+//                sound <mode> <user> <group> after <prop>[=<value>]   once the property has that value, wait for the
+//                                    sound card (/sys/class/sound/controlC0), make all its nodes in /dev/snd, then
+//                                    set q3s.sound to "ready", or to "timeout" after 20 s without a card
 //                cpuset <name> <cpus|all> [wake_affine]   make the cpuset /dev/cpuset/<name> (cgroup v1, mounted
 //                                    by q3s-androidbase) as Meta's init.anorak.cgroup.rc makes it, with its cpus
 //                                    and tasks files owned by system; removed again when the supervisor stops
@@ -56,6 +64,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -182,6 +191,7 @@ struct svc {
 	int nprofiles;
 	char cpuset[64];   // from the task profiles: the cpuset the service joins, or empty
 	int start_now;
+	char after_name[96], after_value[92];   // start only once this property has this value (any if empty)
 	pid_t pid;
 	time_t restart_at;
 	int restarts;
@@ -653,7 +663,7 @@ static int control(const char *name, const char *value)
 	else if (!strcmp(what, "interface_start") || !strcmp(what, "interface_stop") || !strcmp(what, "interface_restart")) s = svc_by_iface(value);
 	if (!s || s->found < 1) { slog("refused: %s %s (not on the allow list)", name, value); return 0x14; }
 	if (strstr(what, "stop")) svc_stop(s);
-	else { s->held = 0; if (strstr(what, "restart") && s->pid > 0) kill(-s->pid, SIGTERM); else svc_start(s); }
+	else { s->held = 0; s->restarts = 0; if (strstr(what, "restart") && s->pid > 0) kill(-s->pid, SIGTERM); else svc_start(s); }   // an explicit start counts afresh
 	slog("%s %s -> %s", name, value, s->name);
 	return 0;
 }
@@ -768,6 +778,154 @@ static void run_and_wait(char *const argv[])
 	slog("%s exited with %d", argv[0], WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
 }
 
+// ---- kernel modules that wait for a property (module lines) ----
+
+#define MAX_MODS 4
+#define MODULE_WAIT_S 20
+#define MODULE_SETTLE_S 1   // after the property: qseecomd sets it before its listeners all run
+struct mod {
+	char path[256], name[64], node[64];
+	char after_name[96], after_value[92];
+	mode_t mode;
+	uid_t uid;
+	gid_t gid;
+	int done;
+	time_t met_at;   // when the property first had its value
+};
+static struct mod mods[MAX_MODS];
+static int nmods;
+
+// "name=value" or "name" (any value) into its two parts.
+static void parse_condition(const char *cond, char *name, size_t nn, char *value, size_t vn)
+{
+	const char *eq = strchr(cond, '=');
+	size_t l = eq ? (size_t)(eq - cond) : strcspn(cond, " \t");
+	snprintf(name, nn, "%.*s", (int)l, cond);
+	snprintf(value, vn, "%s", eq ? eq + 1 : "");
+	value[strcspn(value, " \t")] = 0;
+}
+
+static int condition_met(const char *name, const char *value)
+{
+	if (!name[0]) return 1;
+	char v[PROP_VALUE_MAX] = "";
+	__system_property_get(name, v);
+	return value[0] ? !strcmp(v, value) : v[0] != 0;
+}
+
+// The misc device's node in the root's /dev (its numbers from sysfs), with the owner and mode of Meta's ueventd.rc.
+static void make_misc_node(const struct mod *m)
+{
+	char sys[160], nums[32] = "", dev[96];
+	snprintf(sys, sizeof(sys), "/sys/class/misc/%s/dev", m->node);
+	snprintf(dev, sizeof(dev), "/dev/%s", m->node);
+	unsigned ma = 0, mi = 0;
+	if (read_file(sys, nums, sizeof(nums)) || sscanf(nums, "%u:%u", &ma, &mi) != 2) { slog("%s: no %s", m->name, sys); return; }
+	unlink(dev);
+	if (mknod(dev, S_IFCHR | m->mode, makedev(ma, mi)) < 0 || chown(dev, m->uid, m->gid) < 0 || chmod(dev, m->mode) < 0)
+		slog("%s: %s: %s", m->name, dev, strerror(errno));
+}
+
+static void load_module(struct mod *m)
+{
+	char prop[128];
+	snprintf(prop, sizeof(prop), "q3s.module.%s", m->name);
+	int fd = open(m->path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0 || syscall(SYS_finit_module, fd, "", 0) < 0) {
+		slog("%s: %s: %s", m->name, m->path, strerror(errno));
+		prop_set(prop, "failed");
+	} else {
+		slog("%s: loaded (%s)", m->name, m->path);
+		if (m->node[0]) make_misc_node(m);
+		prop_set(prop, "loaded");
+	}
+	if (fd >= 0) close(fd);
+	m->done = 1;
+}
+
+// ---- the sound card's nodes (sound line) ----
+// q3s-androidbase copies /dev/snd when the base starts, but the card only registers once Meta's sensorlock.ko (a
+// module line) provides the microphones' regulator, about 20 s later. Once the property has its value, this waits for
+// the card's control node in sysfs (ALSA registers it after the card's PCMs), makes every node of /sys/class/sound in
+// the root's /dev/snd, then sets q3s.sound to ready (or timeout after SOUND_WAIT_S without a card).
+#define SOUND_WAIT_S 20
+static struct {
+	int wanted, done;
+	char after_name[96], after_value[92];
+	mode_t mode;
+	uid_t uid;
+	gid_t gid;
+	time_t met_at;
+} snd;
+
+static void make_sound_nodes(void)
+{
+	DIR *d = opendir("/sys/class/sound");
+	if (!d) return;
+	mkdir("/dev/snd", 0755);
+	struct dirent *e;
+	int n = 0;
+	while ((e = readdir(d))) {
+		char sys[300], nums[32] = "", dev[300];
+		unsigned ma = 0, mi = 0;
+		snprintf(sys, sizeof(sys), "/sys/class/sound/%s/dev", e->d_name);
+		if (e->d_name[0] == '.' || read_file(sys, nums, sizeof(nums)) || sscanf(nums, "%u:%u", &ma, &mi) != 2) continue;
+		snprintf(dev, sizeof(dev), "/dev/snd/%s", e->d_name);
+		unlink(dev);
+		if (mknod(dev, S_IFCHR | snd.mode, makedev(ma, mi)) < 0 || chown(dev, snd.uid, snd.gid) < 0 || chmod(dev, snd.mode) < 0)
+			slog("sound: %s: %s", dev, strerror(errno));
+		else
+			n++;
+	}
+	closedir(d);
+	slog("sound: %d nodes in /dev/snd", n);
+}
+
+static void run_sound(void)
+{
+	if (!snd.wanted || snd.done || !condition_met(snd.after_name, snd.after_value)) return;
+	if (!snd.met_at) snd.met_at = time(NULL);
+	if (access("/sys/class/sound/controlC0/dev", F_OK) == 0) {
+		make_sound_nodes();
+		prop_set("q3s.sound", "ready");
+		snd.done = 1;
+	} else if (time(NULL) - snd.met_at >= SOUND_WAIT_S) {
+		slog("sound: no card %d s after %s", SOUND_WAIT_S, snd.after_name);
+		prop_set("q3s.sound", "timeout");
+		snd.done = 1;
+	}
+}
+
+// Modules whose property has its value, and services that waited for one; called once a second and after every
+// property change.
+static void run_conditions(time_t started)
+{
+	run_sound();
+	for (int i = 0; i < nmods; i++) {
+		struct mod *m = &mods[i];
+		if (m->done) continue;
+		if (condition_met(m->after_name, m->after_value)) {
+			if (!m->met_at) m->met_at = time(NULL);
+			if (time(NULL) - m->met_at > MODULE_SETTLE_S) load_module(m);   // whole seconds: at least one full second
+		} else if (time(NULL) - started >= MODULE_WAIT_S) {
+			char prop[128];
+			snprintf(prop, sizeof(prop), "q3s.module.%s", m->name);
+			slog("%s: %s never became %s, not loaded", m->name, m->after_name, m->after_value);
+			prop_set(prop, "timeout");
+			m->done = 1;
+		}
+	}
+	for (int i = 0; i < nsvc; i++) {
+		struct svc *s = &svcs[i];
+		if (!s->start_now || !s->after_name[0] || s->found < 1 || s->pid > 0 || s->restart_at) continue;
+		if (condition_met(s->after_name, s->after_value)) {
+			slog("%s: %s is %s, starting", s->name, s->after_name, s->after_value[0] ? s->after_value : "set");
+			s->after_name[0] = 0;   // started once; restarts follow the usual rule
+			svc_start(s);
+		}
+	}
+}
+
 static void load_config(const char *path)
 {
 	FILE *f = fopen(path, "re");
@@ -782,6 +940,35 @@ static void load_config(const char *path)
 			memset(s, 0, sizeof(*s));
 			snprintf(s->name, sizeof(s->name), "%s", b);
 			s->start_now = !strcmp(a, "service");
+			if (c && !strncmp(c, "after ", 6)) parse_condition(c + 6, s->after_name, sizeof(s->after_name), s->after_value, sizeof(s->after_value));
+		} else if (!strcmp(a, "sound")) {
+			char user[64] = "", group[64] = "", cond[200] = "";
+			unsigned uid, gid;
+			if (!c || sscanf(c, "%63s %63s after %199s", user, group, cond) != 3 || aid(user, &uid) || aid(group, &gid)) { slog("bad sound line"); continue; }
+			snd.mode = (mode_t)strtoul(b, NULL, 8);
+			snd.uid = uid;
+			snd.gid = gid;
+			parse_condition(cond, snd.after_name, sizeof(snd.after_name), snd.after_value, sizeof(snd.after_value));
+			snd.wanted = 1;
+		} else if (!strcmp(a, "module") && c && nmods < MAX_MODS) {
+			struct mod *m = &mods[nmods];
+			memset(m, 0, sizeof(*m));
+			snprintf(m->path, sizeof(m->path), "%s", b);
+			char cond[200] = "", node[64] = "", mode[16] = "", user[64] = "", group[64] = "";
+			int n = sscanf(c, "after %199s node %63s %15s %63s %63s", cond, node, mode, user, group);
+			if (n < 1) { slog("bad module line for %s", b); continue; }
+			parse_condition(cond, m->after_name, sizeof(m->after_name), m->after_value, sizeof(m->after_value));
+			const char *base = strrchr(b, '/') ? strrchr(b, '/') + 1 : b;
+			snprintf(m->name, sizeof(m->name), "%.*s", (int)strcspn(base, "."), base);
+			if (n == 5) {
+				unsigned uid, gid;
+				if (aid(user, &uid) || aid(group, &gid)) { slog("bad node owner for %s", b); continue; }
+				snprintf(m->node, sizeof(m->node), "%s", node);
+				m->mode = (mode_t)strtoul(mode, NULL, 8);
+				m->uid = uid;
+				m->gid = gid;
+			}
+			nmods++;
 		} else if (!strcmp(a, "prop") && c) {
 			if (prop_set(b, c)) slog("config property %s not set", b);
 		} else if (!strcmp(a, "native") && c && nsvc < MAX_SVC) {
@@ -806,6 +993,11 @@ static void load_config(const char *path)
 					if (k < sizeof(cap_names) / sizeof(cap_names[0])) s->caps |= 1ull << k;
 					else slog("%s: unknown capability %.*s, skipped", b, (int)(e - n), n);
 				}
+				t = strtok(NULL, " \t");
+			}
+			if (t && !strcmp(t, "after")) {   // after <prop>[=<value>]: start once the property has that value
+				t = strtok(NULL, " \t");
+				if (t) parse_condition(t, s->after_name, sizeof(s->after_name), s->after_value, sizeof(s->after_value));
 				t = strtok(NULL, " \t");
 			}
 			for (; t && na < MAX_ARGS; t = strtok(NULL, " \t"), na++) {
@@ -871,10 +1063,13 @@ int main(int argc, char **argv)
 	for (int i = 0; i < nsvc; i++) {
 		struct svc *s = &svcs[i];
 		if (s->found < 1) { slog("%s: no usable init script entry, not started", s->name); continue; }
-		slog("%s: %s, uid %u, gid %u, %d groups, caps 0x%llx%s%s", s->name, s->path, s->uid, s->gid, s->ngroups,
-		     (unsigned long long)s->caps, s->oneshot ? ", oneshot" : "", s->start_now ? "" : ", on request");
-		if (s->start_now) svc_start(s);
+		slog("%s: %s, uid %u, gid %u, %d groups, caps 0x%llx%s%s%s%s", s->name, s->path, s->uid, s->gid, s->ngroups,
+		     (unsigned long long)s->caps, s->oneshot ? ", oneshot" : "", s->start_now ? "" : ", on request",
+		     s->after_name[0] ? ", after " : "", s->after_name);
+		if (s->start_now && !s->after_name[0]) svc_start(s);
 	}
+	const time_t started = time(NULL);
+	run_conditions(started);
 
 	sigset_t set;
 	sigemptyset(&set);
@@ -892,6 +1087,7 @@ int main(int argc, char **argv)
 		if (pf[1].revents & POLLIN) {
 			int c = accept4(propfd, NULL, NULL, SOCK_CLOEXEC);
 			if (c >= 0) { property_request(c); close(c); }
+			run_conditions(started);
 		}
 		if (pf[2].revents & POLLIN) {
 			struct signalfd_siginfo si;
@@ -920,6 +1116,7 @@ int main(int argc, char **argv)
 				s->restarts++;
 			}
 		}
+		run_conditions(started);
 		time_t now = time(NULL);
 		for (int i = 0; i < nsvc; i++) {
 			struct svc *s = &svcs[i];
