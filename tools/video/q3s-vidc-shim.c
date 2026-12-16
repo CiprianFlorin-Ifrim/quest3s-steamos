@@ -44,7 +44,7 @@
 
 struct plane { int fd; uint32_t len; };
 struct queue { int count, nplanes; struct plane p[MAX_BUFS][MAX_PLANES]; };
-struct vfd { int fd; int is_vidc, draining; struct queue q[2]; };   // q[0] OUTPUT (bitstream for a decoder), q[1] CAPTURE
+struct vfd { int fd; int is_vidc, draining, src_change; struct queue q[2]; struct v4l2_pix_format_mplane seen; };   // q[0] OUTPUT (bitstream for a decoder), q[1] CAPTURE; seen: the capture format the client got last
 
 static struct vfd fds[MAX_FDS];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -52,6 +52,8 @@ static int (*real_ioctl)(int, unsigned long, ...);
 static void *(*real_mmap)(void *, size_t, int, int, int, off_t);
 static int (*real_close)(int);
 static long page;
+static int debug;   // Q3S_VIDC_DEBUG=1: one line on stderr per decision of the shim
+#define DBG(...) do { if (debug) fprintf(stderr, "q3s-vidc: " __VA_ARGS__); } while (0)
 
 static void init(void)
 {
@@ -60,6 +62,8 @@ static void init(void)
 	real_mmap = (void *(*)(void *, size_t, int, int, int, off_t))dlsym(RTLD_NEXT, "mmap");
 	real_close = (int (*)(int))dlsym(RTLD_NEXT, "close");
 	page = sysconf(_SC_PAGESIZE);
+	const char *d = getenv("Q3S_VIDC_DEBUG");
+	debug = d && *d == '1';
 }
 
 static int qindex(uint32_t type)
@@ -116,6 +120,45 @@ static uint64_t cookie(struct vfd *v, int qi, int b, int p)
 	return COOKIE_BASE + (((uint64_t)((v - fds) * 2 + qi) * MAX_BUFS + (uint64_t)b) * MAX_PLANES + (uint64_t)p) * (uint64_t)page;
 }
 
+// The bytes a buffer of plane p needs. For the decoder's NV12 or NV21 frames also the size from the bitstream queue's
+// resolution (128-byte stride, height in 32 rows, msm_vidc's layout): until the driver reads the stream header its capture
+// format can still be its small default (384 wide, 147456 bytes), and buffers allocated then are too small for the frames.
+static uint32_t plane_need(int fd, const struct v4l2_format *f, int p)
+{
+	if (!V4L2_TYPE_IS_MULTIPLANAR(f->type)) return f->fmt.pix.sizeimage;
+	uint32_t need = f->fmt.pix_mp.plane_fmt[p].sizeimage;
+	const uint32_t pf = f->fmt.pix_mp.pixelformat;
+	if (f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE || p != 0 || f->fmt.pix_mp.num_planes != 1 ||
+	    (pf != V4L2_PIX_FMT_NV12 && pf != V4L2_PIX_FMT_NV21)) return need;
+	struct v4l2_format o;
+	memset(&o, 0, sizeof(o));
+	o.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	if (real_ioctl(fd, VIDIOC_G_FMT, &o) < 0) return need;
+	const uint64_t stride = (o.fmt.pix_mp.width + 127u) & ~127u;
+	const uint64_t rows = ((o.fmt.pix_mp.height + 31u) & ~31u) + (((o.fmt.pix_mp.height + 1u) / 2u + 15u) & ~15u);
+	const uint64_t est = (stride * rows + 4095u) & ~4095u;
+	return est > need && est < (1u << 30) ? (uint32_t)est : need;
+}
+
+// msm_vidc reports its capture format as 384x256 (stride 384) until it has read the stream header, also after S_FMT on
+// the bitstream queue. GStreamer reads the format in that window and keeps the stride. So while the driver shows a
+// format smaller than the bitstream queue's, the shim reports the layout the driver gives after the header.
+static void fix_capture_fmt(int fd, struct v4l2_format *f)
+{
+	const uint32_t pf = f->fmt.pix_mp.pixelformat;
+	if (f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE || f->fmt.pix_mp.num_planes != 1 ||
+	    (pf != V4L2_PIX_FMT_NV12 && pf != V4L2_PIX_FMT_NV21)) return;
+	struct v4l2_format o;
+	memset(&o, 0, sizeof(o));
+	o.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	if (real_ioctl(fd, VIDIOC_G_FMT, &o) < 0 || !o.fmt.pix_mp.width || !o.fmt.pix_mp.height) return;
+	if (f->fmt.pix_mp.width >= o.fmt.pix_mp.width && f->fmt.pix_mp.height >= o.fmt.pix_mp.height) return;
+	f->fmt.pix_mp.width = o.fmt.pix_mp.width;
+	f->fmt.pix_mp.height = o.fmt.pix_mp.height;
+	f->fmt.pix_mp.plane_fmt[0].bytesperline = (o.fmt.pix_mp.width + 127u) & ~127u;
+	f->fmt.pix_mp.plane_fmt[0].sizeimage = plane_need(fd, f, 0);
+}
+
 static int do_reqbufs(int fd, struct vfd *v, struct v4l2_requestbuffers *rb)
 {
 	const int qi = qindex(rb->type);
@@ -139,7 +182,7 @@ static int do_reqbufs(int fd, struct vfd *v, struct v4l2_requestbuffers *rb)
 	q->count = (int)r.count;
 	for (int b = 0; b < q->count; b++)
 		for (int p = 0; p < q->nplanes; p++) {
-			const uint32_t len = mplane ? f.fmt.pix_mp.plane_fmt[p].sizeimage : f.fmt.pix.sizeimage;
+			const uint32_t len = plane_need(fd, &f, p);
 			q->p[b][p].len = len;
 			q->p[b][p].fd = heap_alloc(len);
 			if (q->p[b][p].fd < 0) { free_queue(q); errno = ENOMEM; return -1; }
@@ -152,7 +195,7 @@ static int to_dmabuf(struct vfd *v, const struct v4l2_buffer *in, struct v4l2_bu
 {
 	const int qi = qindex(in->type);
 	struct queue *q = &v->q[qi];
-	if ((int)in->index >= q->count) { errno = EINVAL; return -1; }
+	if (in->index >= (uint32_t)q->count) { errno = EINVAL; return -1; }
 	*out = *in;
 	out->memory = V4L2_MEMORY_DMABUF;
 	if (V4L2_TYPE_IS_MULTIPLANAR(in->type)) {
@@ -190,6 +233,20 @@ static void to_mmap(struct vfd *v, const struct v4l2_buffer *drv, struct v4l2_bu
 	}
 }
 
+// A capture buffer smaller than the driver's current frame: msm_vidc does not check the size and the decoder writes past
+// the buffer (an IOMMU fault that leaves the video firmware down until a reboot). So the shim checks before each QBUF.
+static int too_small(int fd, const struct queue *q, const struct v4l2_buffer *d)
+{
+	struct v4l2_format f;
+	memset(&f, 0, sizeof(f));
+	f.type = d->type;
+	if (real_ioctl(fd, VIDIOC_G_FMT, &f) < 0) return 1;
+	const int n = V4L2_TYPE_IS_MULTIPLANAR(d->type) ? f.fmt.pix_mp.num_planes : 1;
+	for (int p = 0; p < q->nplanes && p < n; p++)
+		if (q->p[d->index][p].len < plane_need(fd, &f, p)) return 1;
+	return 0;
+}
+
 int ioctl(int fd, unsigned long req, ...)
 {
 	va_list ap;
@@ -199,7 +256,7 @@ int ioctl(int fd, unsigned long req, ...)
 	init();
 	if (req != VIDIOC_REQBUFS && req != VIDIOC_QUERYBUF && req != VIDIOC_QBUF && req != VIDIOC_DQBUF &&
 	    req != VIDIOC_EXPBUF && req != VIDIOC_PREPARE_BUF && req != VIDIOC_ENUM_FMT && req != VIDIOC_TRY_FMT &&
-	    req != VIDIOC_S_FMT && req != VIDIOC_DECODER_CMD)
+	    req != VIDIOC_S_FMT && req != VIDIOC_G_FMT && req != VIDIOC_DECODER_CMD && req != VIDIOC_DQEVENT)
 		return real_ioctl(fd, req, arg);
 	pthread_mutex_lock(&lock);
 	struct vfd *v = slot(fd);
@@ -218,9 +275,19 @@ int ioctl(int fd, unsigned long req, ...)
 	}
 	if (req == VIDIOC_DECODER_CMD) {   // remember whether the client drains (STOP) or runs (START)
 		const struct v4l2_decoder_cmd *c = arg;
-		const int r = real_ioctl(fd, req, arg);
+		// In a resolution change msm_vidc accepts START (else EBUSY) only after the firmware's last-flag buffer, which
+		// the driver hands over after it records the flag. Clients send START at the SOURCE_CHANGE event, often before
+		// that buffer (FFmpeg, GStreamer). Such a START is reported as done, and the shim sends it when the LAST buffer
+		// comes (DQBUF below). A blocking retry here stalls FFmpeg: its one thread cannot queue the buffers the firmware
+		// needs to return the LAST buffer.
+		int r = real_ioctl(fd, req, arg);
+		if (r < 0 && errno == EBUSY && c->cmd == V4L2_DEC_CMD_START && v->src_change) {
+			DBG("START deferred to the LAST buffer\n");
+			return 0;
+		}
+		DBG("DECODER_CMD %u (after event %d): %d %s\n", c->cmd, v->src_change, r, r < 0 ? strerror(errno) : "");
 		if (r == 0 && c->cmd == V4L2_DEC_CMD_STOP) v->draining = 1;
-		if (r == 0 && c->cmd == V4L2_DEC_CMD_START) v->draining = 0;
+		if (r == 0 && c->cmd == V4L2_DEC_CMD_START) v->draining = v->src_change = 0;
 		return r;
 	}
 	if (req == VIDIOC_TRY_FMT || req == VIDIOC_S_FMT) {   // a capture format the driver cannot give: refused
@@ -234,7 +301,30 @@ int ioctl(int fd, unsigned long req, ...)
 			for (d.index = 0; !ok && real_ioctl(fd, VIDIOC_ENUM_FMT, &d) == 0; d.index++) ok = d.pixelformat == want && want != v4l2_fourcc('Q', '1', '2', 'C');
 			if (!ok) { errno = EINVAL; return -1; }
 		}
-		return real_ioctl(fd, req, arg);
+		const int r = real_ioctl(fd, req, arg);
+		if (r == 0) fix_capture_fmt(fd, f);
+		if (r == 0 && req == VIDIOC_S_FMT && f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) v->seen = f->fmt.pix_mp;
+		if (r == 0 && f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+			DBG("%s capture: %ux%u stride %u size %u\n", req == VIDIOC_S_FMT ? "S_FMT" : "TRY_FMT", f->fmt.pix_mp.width, f->fmt.pix_mp.height,
+			    f->fmt.pix_mp.plane_fmt[0].bytesperline, f->fmt.pix_mp.plane_fmt[0].sizeimage);
+		return r;
+	}
+	if (req == VIDIOC_DQEVENT) {
+		const int r = real_ioctl(fd, req, arg);
+		if (r == 0 && ((struct v4l2_event *)arg)->type == V4L2_EVENT_SOURCE_CHANGE) v->src_change = 1;
+		if (r == 0) DBG("event %u\n", ((struct v4l2_event *)arg)->type);
+		return r;
+	}
+	if (req == VIDIOC_G_FMT) {
+		struct v4l2_format *f = arg;
+		const int r = real_ioctl(fd, req, arg);
+		if (r == 0) fix_capture_fmt(fd, f);
+		if (r == 0 && f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+			v->seen = f->fmt.pix_mp;
+			DBG("G_FMT capture: %ux%u stride %u size %u\n", f->fmt.pix_mp.width, f->fmt.pix_mp.height, f->fmt.pix_mp.plane_fmt[0].bytesperline,
+			    f->fmt.pix_mp.plane_fmt[0].sizeimage);
+		}
+		return r;
 	}
 	if (req == VIDIOC_REQBUFS) {
 		struct v4l2_requestbuffers *rb = arg;
@@ -248,7 +338,7 @@ int ioctl(int fd, unsigned long req, ...)
 	if (req == VIDIOC_EXPBUF) {
 		struct v4l2_exportbuffer *e = arg;
 		struct queue *q = &v->q[qindex(e->type)];
-		if ((int)e->index >= q->count || (int)e->plane >= q->nplanes) { errno = EINVAL; return -1; }
+		if (e->index >= (uint32_t)q->count || e->plane >= (uint32_t)q->nplanes) { errno = EINVAL; return -1; }   // GStreamer probes with index and plane -1
 		e->fd = fcntl(q->p[e->index][e->plane].fd, (e->flags & O_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD, 0);
 		return e->fd < 0 ? -1 : 0;
 	}
@@ -278,11 +368,19 @@ int ioctl(int fd, unsigned long req, ...)
 			d.length = (uint32_t)(q->nplanes ? q->nplanes : (int)b->length);
 		}
 		if (real_ioctl(fd, VIDIOC_DQBUF, &d) < 0) return -1;
+		if (d.flags & V4L2_BUF_FLAG_LAST)
+			DBG("LAST on queue %d, index %u, bytes %u, draining %d\n", qindex(d.type), d.index,
+			    V4L2_TYPE_IS_MULTIPLANAR(d.type) ? planes[0].bytesused : d.bytesused, v->draining);
 		if (qindex(d.type) == 1 && (d.flags & V4L2_BUF_FLAG_LAST) && !v->draining && V4L2_TYPE_IS_MULTIPLANAR(d.type)) {
 			struct v4l2_format f;
 			memset(&f, 0, sizeof(f));
 			f.type = d.type;
-			if (real_ioctl(fd, VIDIOC_G_FMT, &f) == 0 && f.fmt.pix_mp.plane_fmt[0].sizeimage <= q->p[d.index][0].len) {
+			// Absorbed only when the client's view stays right: the same layout as the format it got last, and buffers
+			// big enough. Any other change reaches the client as the LAST buffer, and the client reconfigures (GStreamer).
+			const struct v4l2_pix_format_mplane *s = &v->seen;
+			if (real_ioctl(fd, VIDIOC_G_FMT, &f) == 0 && f.fmt.pix_mp.width == s->width && f.fmt.pix_mp.height == s->height &&
+			    f.fmt.pix_mp.pixelformat == s->pixelformat && f.fmt.pix_mp.plane_fmt[0].bytesperline == s->plane_fmt[0].bytesperline &&
+			    plane_need(fd, &f, 0) <= q->p[d.index][0].len) {
 				struct v4l2_buffer r = d;   // the same buffer back to the driver, empty
 				struct v4l2_plane rp[MAX_PLANES];
 				for (uint32_t p = 0; p < d.length && p < MAX_PLANES; p++) { rp[p] = planes[p]; rp[p].bytesused = 0; }
@@ -291,16 +389,21 @@ int ioctl(int fd, unsigned long req, ...)
 				struct v4l2_decoder_cmd start;
 				memset(&start, 0, sizeof(start));
 				start.cmd = V4L2_DEC_CMD_START;
-				if (real_ioctl(fd, VIDIOC_QBUF, &r) == 0 && real_ioctl(fd, VIDIOC_DECODER_CMD, &start) == 0) {
+				if (real_ioctl(fd, VIDIOC_QBUF, &r) == 0) {   // the buffer is the driver's again: never back to the client
+					const int sr = real_ioctl(fd, VIDIOC_DECODER_CMD, &start);
+					DBG("LAST absorbed: START %d\n", sr);
+					v->src_change = 0;
 					errno = EAGAIN;
 					return -1;
 				}
 			}
 		}
+		if (d.flags & V4L2_BUF_FLAG_LAST) DBG("LAST to the client\n");
 		to_mmap(v, &d, b);
 		return 0;
 	}
 	if (to_dmabuf(v, b, &d, planes) < 0) return -1;   // QBUF, PREPARE_BUF
+	if (qindex(b->type) == 1 && too_small(fd, q, &d)) { errno = EINVAL; return -1; }
 	const int r = real_ioctl(fd, req, &d);
 	if (r == 0) to_mmap(v, &d, b);
 	return r;

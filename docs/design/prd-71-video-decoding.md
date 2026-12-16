@@ -8,7 +8,9 @@ VR Link, Steam's streaming (Remote Play, Steam Link), general video and games sh
 
 - `/dev/video32`: Meta's downstream `msm_vidc` decoder (V4L2 memory-to-memory, multiplanar). Bitstreams: H264, HEVC, VP90, AV10 (AV1), HEIC. Pictures: Q12C (Qualcomm's compressed UBWC layout, listed first), NV12, NV21. At least 6 bitstream and 10 picture buffers. `/dev/video33` (`/dev/video-enc0`): the encoder (NV12, NV21, Q12C in).
 - The driver accepts only buffers that the client allocates and hands over as DMA-BUF (`V4L2_MEMORY_DMABUF`); it refuses MMAP ("Cannot allocate memory"), which is what generic clients ask for. DMA-BUF heaps: `/dev/dma_heap/system` and Qualcomm's.
-- On a stream's first sequence header the driver sends its source change event and flags a picture buffer LAST, also when the size is the one already set, and waits; a decoder command START (with that buffer queued again) lets it continue.
+- On a stream's first sequence header the driver sends its source change event and flags a picture buffer LAST, also when the size is the one already set, and waits; a decoder command START (with that buffer queued again) lets it continue. START before that LAST buffer gets EBUSY (msm_vidc_allow_start needs the DRC and DRC_LAST_BUFFER sub-states; the driver sets them before it hands over the buffer, whose data size it always sets to 0).
+- Until it has read the stream header, the driver reports its picture format as 384x256 (stride 384, 147456 bytes), also after S_FMT on the bitstream queue (1920x1088).
+- The driver does not check the size of picture buffers against the frame size. Picture buffers allocated from the placeholder format and filled with 1920x1088 frames gave an IOMMU fault, after which the video firmware does not boot again until the headset restarts ("Error booting up vidc firmware"). The firmware's internal reference buffers (DPB) are sized from the picture format the driver has at START; with the placeholder size the same fault followed.
 
 ## Measured (2026-12-16, image 72)
 
@@ -17,10 +19,24 @@ VR Link, Steam's streaming (Remote Play, Steam Link), general video and games sh
 
 ## The shim
 
-`tools/video/q3s-vidc-shim.c`, `libq3s-vidc-shim.so`, loaded with `LD_PRELOAD`: for msm_vidc file descriptors only, it turns the MMAP model into heap DMA-BUFs (REQBUFS, QUERYBUF with cookies, mmap of the cookies, QBUF and DQBUF converted, EXPBUF as a duplicate of the heap buffer), hides Q12C and refuses picture formats the driver would replace with it, and absorbs the unchanged-size resolution change (requeue and START, EAGAIN to the client). Other devices and calls pass through.
+`tools/video/q3s-vidc-shim.c`, `libq3s-vidc-shim.so`, loaded with `LD_PRELOAD`; installed in the image as `/usr/lib/q3s/libq3s-vidc-shim.so`. For msm_vidc file descriptors only:
 
-- FFmpeg's own `h264_v4l2m2m`, unchanged, through the shim: 300 frames in 0.31 s (21.6 times real time); every frame equal to FFmpeg's software decoder (PSNR infinite).
-- GStreamer's `v4l2h264dec` through the shim: hangs (not looked into yet).
+- MMAP becomes heap DMA-BUFs: REQBUFS, QUERYBUF with cookies, mmap of the cookies, QBUF and DQBUF converted, EXPBUF as a duplicate of the heap buffer. Index and plane checks are unsigned: GStreamer probes EXPBUF with index and plane -1.
+- Q12C is hidden, and picture formats the driver would replace with it are refused.
+- Picture buffers get the larger of the driver's size and the size from the bitstream queue's resolution (stride aligned to 128, height to 32, msm_vidc's NV12 layout; 3133440 bytes for 1920x1088). A picture buffer smaller than the driver's current frame is refused at QBUF, so that the decoder never writes past a buffer.
+- While the driver shows its placeholder picture format, G_FMT, TRY_FMT and S_FMT report the layout the driver gives after the header (width and height of the bitstream queue, stride aligned to 128). GStreamer reads the format right after it sends the header and keeps that stride; with 384 it read 1920-wide frames wrongly (PSNR 9 dB). The driver itself must get the real size (see the DPB fault above).
+- The LAST buffer of a resolution change is absorbed (queued again, START, EAGAIN to the client) only when the driver's new picture format has the same layout as the one the client got last, and the buffers are big enough; any other change reaches the client, which reconfigures.
+- A START after a SOURCE_CHANGE event that the driver refuses with EBUSY is reported as done, and the shim sends it when the LAST buffer comes. A blocking retry stalled FFmpeg, whose one thread then cannot queue the picture buffers the firmware needs to return the LAST buffer.
+- `Q3S_VIDC_DEBUG=1` writes one line per decision to stderr.
+
+Other devices and calls pass through.
+
+Results (image 85, work dir tmp-vidc/repeat.sh and codectest.sh, each frame compared with FFmpeg's software decoders):
+
+- FFmpeg's own `h264_v4l2m2m`, unchanged: 300 frames in 0.31 s (21.5 times real time); 25 of 25 runs bit-exact.
+- FFmpeg's `hevc_v4l2m2m` (2 s 1080p60 libx265 clip): 25 of 25 runs bit-exact. In about 1 of 40 earlier runs the firmware stopped the session at the start ("h265DecCalcBufReq: num of col buffer not enough. host 4 < fw 7", session error 0x4000003): the driver counts co-located buffers from the minimum picture buffer count, 4 before the header. Not reproduced since; the next run works.
+- GStreamer's `v4l2h264dec`: 25 of 25 runs bit-exact (before: a crash in the shim on the EXPBUF probe, then a wrong stride).
+- Not working yet: GStreamer's `v4l2h265dec` (stops after the source change), GStreamer's `v4l2vp9dec` (one frame), FFmpeg's `vp9_v4l2m2m` (one frame more than the software decoder).
 
 ## Steam
 
@@ -30,5 +46,4 @@ Steam's streaming client (`steamrtarm64/streaming_client`) has Valve's own V4L2 
 
 1. The user's decision: load the shim for Steam (steam.service Environment=LD_PRELOAD, which reaches the streaming client), or only for programs that ask; it hooks ioctl, mmap and close in every process it is loaded into and returns at once for anything that is not msm_vidc.
 2. A Steam Remote Play or Steam Link test from a PC with the shim loaded (the user has the PC).
-3. GStreamer's V4L2 elements through the shim.
-4. HEVC, VP9 and AV1 through the same path; the encoder for the headset view recording.
+3. GStreamer HEVC and VP9, FFmpeg VP9, AV1; the encoder for the headset view recording.
