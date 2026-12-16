@@ -34,6 +34,10 @@
 //       libinsights whether an event is "in verification", and libinsights looks the service up each time it has
 //       no list, which cost 5 s per step when it was missing. The verification list is empty, no event is allowed,
 //       and every event, exposure and session call is accepted and dropped.
+//   runtimeipchelper (oculus.internal.IRuntimeIpcHelper)
+//       Meta's RuntimeIPC helper, a service of Horizon's Java system server. Meta's RuntimeIPC broker (runtimeipcbroker) polls the current user through it from its start and waited for it when it was missing. getCurrentUserId answers 0 (as ISettingsProxy), startService (Horizon starts an app's service for a RuntimeIPC server; there are no apps here) is accepted and does nothing. Codes from BpRuntimeIpcHelper in libruntimeipchelper_interface-cpp.so.
+//   package_native (android.content.pm.IPackageManagerNative)
+//       Android's package manager for native callers (system server). Meta's RuntimeIPC broker looks it up for every client that connects (trackingservice, mrsystemservice), to log the client package's version name, and libbinder waits 5 s for a missing service before the broker goes on without it. trackingservice connects again at each power step from sleep, so head tracking started 5.6 s after the sensor lock's press (and 5.6 s late at every boot). Only Meta's added getVersionNameForPackage (code 14, from BpPackageManagerNative in Meta's libbinder.so) is answered, with an empty name: what the broker holds when the lookup fails. No package is known (native clients), so every other call is refused as unknown.
 //   PreferencesService (vros.preferences.IPreferencesService)
 //       Meta's preferences service (Horizon's system services), read through the OS SDK's preferences manager by
 //       trackingfidelityservice (the mains frequency for the cameras, task 63) and trackingservice (travel mode).
@@ -690,6 +694,42 @@ static binder_status_t telemetry_tx(AIBinder *b, transaction_code_t code, const 
 	}
 }
 
+// ---- oculus.internal.IRuntimeIpcHelper (codes from BpRuntimeIpcHelper in libruntimeipchelper_interface-cpp.so) ----
+
+enum { RIH_START_SERVICE = 1, RIH_GET_CURRENT_USER_ID };
+
+static binder_status_t runtimeipc_tx(AIBinder *b, transaction_code_t code, const AParcel *in, AParcel *out)
+{
+	(void)b;
+	(void)in;
+	switch (code) {
+	case RIH_START_SERVICE:   // startService(package, service, bool): no apps here
+		return reply_ok(out);
+	case RIH_GET_CURRENT_USER_ID:
+		return reply_int(out, 0);
+	default:
+		return STATUS_UNKNOWN_TRANSACTION;
+	}
+}
+
+// ---- android.content.pm.IPackageManagerNative (Meta's code 14, from BpPackageManagerNative in Meta's libbinder.so) ----
+
+enum { PMN_GET_VERSION_NAME_FOR_PACKAGE = 14 };
+
+static binder_status_t package_tx(AIBinder *b, transaction_code_t code, const AParcel *in, AParcel *out)
+{
+	(void)b;
+	(void)in;
+	binder_status_t r;
+	switch (code) {
+	case PMN_GET_VERSION_NAME_FOR_PACKAGE:   // getVersionNameForPackage(String16): unknown, empty
+		if ((r = reply_ok(out))) return r;
+		return AParcel_writeString(out, "", 0);
+	default:
+		return STATUS_UNKNOWN_TRANSACTION;
+	}
+}
+
 // ---- vros.preferences.IPreferencesService (codes from BpPreferencesService in Meta's libossdk.oculus.so) ----
 
 enum {
@@ -1003,6 +1043,8 @@ int main(void)
 	add_service("oculus.internal.IVrFocusService", focus_tx, "vrfocus", false);
 	add_service("oculus.internal.ISettingsProxy", settings_tx, "settingsproxy", false);
 	add_service("oculus.internal.telemetry.ITelemetryService", telemetry_tx, "TelemetryService", false);
+	add_service("oculus.internal.IRuntimeIpcHelper", runtimeipc_tx, "runtimeipchelper", false);
+	add_service("android.content.pm.IPackageManagerNative", package_tx, "package_native", false);
 	pref_listener_class = AIBinder_Class_define("vros.preferences.IPreferencesListener", on_create, on_destroy, no_tx);
 	prefs_load();
 	add_service("vros.preferences.IPreferencesService", prefs_tx, "PreferencesService", false);
