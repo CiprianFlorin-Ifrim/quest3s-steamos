@@ -1,0 +1,14 @@
+# The status LED from the charger state (tools/power/q3s-led.c, docs/design/prd-50-battery-led.md, task 50.2.2), as the
+# Frame's deckard-led-control.service runs Valve's ledcontrol: q3s-charger's files and q3s-power's worn state in, the
+# red, green and blue LEDs out; off while the headset is worn.
+[Unit]
+Description=Quest 3S status LED
+After=q3s-charger.service q3s-power.service
+
+[Service]
+ExecStart=/usr/lib/q3s/q3s-led
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

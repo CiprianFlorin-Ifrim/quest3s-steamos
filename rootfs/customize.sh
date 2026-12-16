@@ -291,6 +291,12 @@ install -m 644 "$SRC/systemd/q3s-charger.service" "$R/etc/systemd/system/"
 mkdir -p "$R/etc/systemd/system/basic.target.wants"
 ln -sf /etc/systemd/system/q3s-charger.service "$R/etc/systemd/system/basic.target.wants/q3s-charger.service"
 log "charger state: q3s-charger.service"
+# The status LED (task 50.2.2, docs/design/prd-50-battery-led.md): q3s-led shows the charging states while the headset is
+# not worn, from q3s-charger's files and q3s-power's worn state, as the Frame's ledcontrol.
+gcc -O2 -Wall -Wextra -Werror -o "$R/usr/lib/q3s/q3s-led" "$SRC/tools/power/q3s-led.c"
+install -m 644 "$SRC/systemd/q3s-led.service" "$R/etc/systemd/system/"
+ln -sf /etc/systemd/system/q3s-led.service "$R/etc/systemd/system/multi-user.target.wants/q3s-led.service"
+log "status LED: q3s-led.service"
 # Steam's performance settings (docs/design/prd-40-steamos-manager.md): steamos-manager's device file for the headset,
 # and its writes moved to q3s-power's request files, which q3s-power merges with the state levels.
 install -m 644 "$SRC/rootfs/steamos-manager/quest-3s.toml" "$R/usr/share/steamos-manager/devices/quest-3s.toml"
