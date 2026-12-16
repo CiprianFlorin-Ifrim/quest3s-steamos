@@ -24,6 +24,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -53,7 +54,7 @@ struct impl {
 	struct spa_hook stream_listener;
 	struct spa_thread_utils *thread_utils;   // the context's: real-time through module-rt (rtkit)
 	struct spa_thread *clock_thread;
-	int data_fd, control_fd;
+	int data_fd, control_fd, wake_fd;   // wake_fd: the clock thread sleeps on it while nothing records
 	atomic_int quit, streaming, pending;
 	_Atomic uint64_t pending_since;
 	atomic_uint dropped;
@@ -122,9 +123,13 @@ static void *clock_main(void *data)
 		const int streaming = atomic_load(&impl->streaming);
 		uint64_t now = now_ns();
 		const int clocked = streaming && now - last_data < NO_DATA_NS;
-		int timeout = !streaming ? 100 : clocked ? 20 : next > now ? (int)((next - now) / 1000000ULL) + 1 : 0;
-		struct pollfd pfd = { .fd = impl->data_fd, .events = POLLIN };
-		poll(&pfd, 1, timeout);
+		// Not recording: no timer and no data pipe (a 100 ms timer woke the thread 10 times a second for nothing); the state callback wakes it.
+		int timeout = !streaming ? -1 : clocked ? 20 : next > now ? (int)((next - now) / 1000000ULL) + 1 : 0;
+		struct pollfd pfd[2] = { { .fd = streaming ? impl->data_fd : -1, .events = POLLIN }, { .fd = impl->wake_fd, .events = POLLIN } };
+		if (poll(pfd, 2, timeout) > 0 && (pfd[1].revents & POLLIN)) {
+			uint64_t n;
+			if (read(impl->wake_fd, &n, sizeof(n)) < 0) { }
+		}
 		now = now_ns();
 		if (!streaming) { next = now + PERIOD_NS; continue; }
 		int fill = pipe_fill(impl->data_fd);
@@ -169,6 +174,7 @@ static void on_state_changed(void *data, enum pw_stream_state old, enum pw_strea
 		fprintf(stderr, "q3s-microphones: %s\n", streaming ? "recording: microphones on" : "not recording: microphones off");
 	}
 	atomic_store(&impl->streaming, streaming);
+	if (streaming && write(impl->wake_fd, &(uint64_t){ 1 }, sizeof(uint64_t)) < 0) { }
 	if (state == PW_STREAM_STATE_ERROR) {
 		fprintf(stderr, "q3s-microphones: stream error: %s\n", error ? error : "unknown");
 		pw_main_loop_quit(impl->main);
@@ -196,6 +202,8 @@ int main(int argc, char *argv[])
 	impl->data_fd = open_pipe(DATA_PIPE);
 	impl->control_fd = open_pipe(CONTROL_PIPE);
 	if (impl->data_fd < 0 || impl->control_fd < 0) { perror("q3s-microphones: " DATA_PIPE); return 1; }
+	impl->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	if (impl->wake_fd < 0) { perror("q3s-microphones: eventfd"); return 1; }
 	const char off = '0';   // whatever a crashed run left: microphones off until a recording starts
 	if (write(impl->control_fd, &off, 1) != 1) fprintf(stderr, "q3s-microphones: " CONTROL_PIPE ": %s\n", strerror(errno));
 	impl->main = pw_main_loop_new(NULL);
@@ -238,6 +246,7 @@ int main(int argc, char *argv[])
 	fprintf(stderr, "q3s-microphones: source q3s_microphones ready (48 kHz, S16LE, stereo, quantum %d)\n", QUANTUM);
 	pw_main_loop_run(impl->main);
 	atomic_store(&impl->quit, 1);
+	if (write(impl->wake_fd, &(uint64_t){ 1 }, sizeof(uint64_t)) < 0) { }
 	if (atomic_load(&impl->streaming) && write(impl->control_fd, &off, 1) != 1) { }
 	spa_thread_utils_join(impl->thread_utils, impl->clock_thread, NULL);
 	pw_stream_destroy(impl->stream);
