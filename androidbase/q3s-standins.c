@@ -390,16 +390,22 @@ static void *power_wake_listener(void *arg)
 }
 
 // HEADSET_MOUNTED once Meta's sensor lock is open: q3s-sensorlockstate sets q3s.sensorlock.open to 1 then (or when the
-// lock is disabled or its module did not load). Looked at every 100 ms until then.
+// lock is disabled or its module did not load). Woken by any property change (the supervisor writes properties with
+// bionic's own writer, which wakes waiters on the global serial), at most 100 ms apart; it was a 100 ms poll, up to
+// 100 ms of the time from the press to head tracking.
+static bool lock_open_now(void)
+{
+	char v[PROP_VALUE_MAX] = "";
+	__system_property_get("q3s.sensorlock.open", v);
+	return !strcmp(v, "1");
+}
+
 static void *power_lock_watch(void *arg)
 {
 	(void)arg;
-	for (;;) {
-		char v[PROP_VALUE_MAX] = "";
-		__system_property_get("q3s.sensorlock.open", v);
-		if (!strcmp(v, "1")) break;
-		usleep(100 * 1000);
-	}
+	const struct timespec cap = { 0, 100 * 1000 * 1000 };
+	uint32_t serial = 0;   // the first wait returns at once with the current serial
+	while (!lock_open_now()) __system_property_wait(NULL, serial, &serial, &cap);
 	pthread_mutex_lock(&power_lock);
 	lock_open = 1;
 	power_enter(PM_STATE_MOUNTED, "sensor lock open");
