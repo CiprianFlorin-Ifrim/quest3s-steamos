@@ -21,6 +21,9 @@
 // apply unchanged; a pinned request (min = max, a manual GPU clock) is applied as asked; otherwise the request's maximum
 // caps the state's range and its minimum raises the state's floor up to that cap. The files are made once and never
 // replaced (a bind mount holds the inode), so a restart of either service keeps the other's view.
+//
+// The headset's state goes to /run/q3s-power/worn ("1" worn, "0" not worn or no client), replaced atomically on each
+// change, for the status LED service (q3s-led), which shows charging states only while the headset is not worn.
 #define _GNU_SOURCE   // accept4
 #include <errno.h>
 #include <fcntl.h>
@@ -260,6 +263,14 @@ static int init_domains(void)
 	return 0;
 }
 
+// The worn state for q3s-led: one byte, written to a temporary file and renamed over /run/q3s-power/worn.
+static void publish_worn(int worn)
+{
+	const int fd = open(REQ_DIR "/.worn", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd < 0 || write(fd, worn ? "1" : "0", 1) != 1 || close(fd) < 0 || rename(REQ_DIR "/.worn", REQ_DIR "/worn") < 0)
+		fprintf(stderr, "q3s-power: %s/worn: %s\n", REQ_DIR, strerror(errno));
+}
+
 static int listen_socket(void)
 {
 	const int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
@@ -282,6 +293,7 @@ int main(void)
 		return 1;
 	const int in = requests_start();
 	apply(&kIdle);
+	publish_worn(0);
 	const int ls = listen_socket();
 	if (ls < 0)
 		return 1;
@@ -334,6 +346,8 @@ int main(void)
 		for (int i = 0; i < n; i++)
 			any |= worn[i];
 		if (any != state || changed) {
+			if (any != state)
+				publish_worn(any);
 			state = any;
 			apply(state ? &kWorn : &kIdle);
 		}
