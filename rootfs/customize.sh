@@ -303,6 +303,10 @@ gcc -O2 -Wall -Wextra -Werror -o "$R/usr/lib/q3s/q3s-led" "$SRC/tools/power/q3s-
 install -m 644 "$SRC/systemd/q3s-led.service" "$R/etc/systemd/system/"
 ln -sf /etc/systemd/system/q3s-led.service "$R/etc/systemd/system/multi-user.target.wants/q3s-led.service"
 log "status LED: q3s-led.service"
+# Hardware video decoding on Meta's msm_vidc (task 71, docs/design/prd-71-video-decoding.md): the V4L2 shim, installed for
+# LD_PRELOAD by programs that ask for it (FFmpeg's v4l2m2m codecs); not loaded by default yet.
+gcc -O2 -Wall -Wextra -Werror -fPIC -shared -o "$R/usr/lib/q3s/libq3s-vidc-shim.so" "$SRC/tools/video/q3s-vidc-shim.c" -ldl -lpthread
+log "video decoding shim: /usr/lib/q3s/libq3s-vidc-shim.so"
 # Steam's performance settings (docs/design/prd-40-steamos-manager.md): steamos-manager's device file for the headset,
 # and its writes moved to q3s-power's request files, which q3s-power merges with the state levels.
 install -m 644 "$SRC/rootfs/steamos-manager/quest-3s.toml" "$R/usr/share/steamos-manager/devices/quest-3s.toml"
