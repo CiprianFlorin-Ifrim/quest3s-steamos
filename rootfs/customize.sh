@@ -412,10 +412,14 @@ printf '[Unit]\nConditionPathExists=\nConflicts=shutdown.target\nBefore=shutdown
 # sysctl.d file wins, the managers' default core size becomes unlimited, and cores older than 7 days are removed.
 printf 'kernel.core_pattern=/var/lib/q3s/cores/core.%%e.%%p.%%t\n' > "$R/etc/sysctl.d/99-q3s-cores.conf"
 printf 'd /var/lib/q3s/cores 1777 root root 7d\n' > "$R/etc/tmpfiles.d/q3s-cores.conf"
-# The speakers (task 16.3): the pipe folder shared by PipeWire (steamos) and q3s-audiobridge (Android's system, the same
-# uid), PipeWire's pipe-tunnel sink, and WirePlumber keeping PipeWire off the sound card, which Meta's audio HAL owns.
+# The speakers (tasks 16.3 and 16.5): the pipe folder shared by q3s-speakers (steamos) and q3s-audiobridge (Android's
+# system, the same uid), q3s-speakers as a user unit that comes with PipeWire (the sink on the speakers' clock), and
+# WirePlumber keeping PipeWire off the sound card, which Meta's audio HAL owns.
 printf 'd /run/q3s-audio 0700 steamos steamos -\n' > "$R/etc/tmpfiles.d/q3s-audio.conf"
-install -D -m 644 "$SRC/rootfs/audio/q3s-speakers.conf" "$R/usr/share/pipewire/pipewire.conf.d/q3s-speakers.conf"
+gcc -O2 -Wall -Wextra -Werror $(pkg-config --cflags libpipewire-0.3) -o "$R/usr/lib/q3s/q3s-speakers" "$SRC/tools/audio/q3s-speakers.c" $(pkg-config --libs libpipewire-0.3)
+install -D -m 644 "$SRC/systemd/q3s-speakers.service" "$R/usr/lib/systemd/user/q3s-speakers.service"
+mkdir -p "$R/usr/lib/systemd/user/pipewire.service.wants"
+ln -sf ../q3s-speakers.service "$R/usr/lib/systemd/user/pipewire.service.wants/q3s-speakers.service"
 install -D -m 644 "$SRC/rootfs/audio/q3s-alsa-card.conf" "$R/usr/share/wireplumber/wireplumber.conf.d/q3s-alsa-card.conf"
 mkdir -p "$R/etc/systemd/system.conf.d" "$R/etc/systemd/user.conf.d"
 printf '[Manager]\nDefaultLimitCORE=infinity\n' > "$R/etc/systemd/system.conf.d/50-q3s-cores.conf"

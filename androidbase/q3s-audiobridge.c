@@ -1,27 +1,42 @@
-// q3s-audiobridge: the Quest 3S speakers for SteamOS (task 16.3, docs/design/prd-16-audio.md). It runs in the
-// Android base as a client of Meta's audio HAL, as Android's audioserver is, over the stable AOSP interface
-// android.hardware.audio@7.0, and plays what SteamOS's PipeWire writes into a pipe (module-pipe-tunnel, sink
-// "Quest 3S Speakers", 48 kHz, S32LE, stereo). The HAL does Meta's routing, calibration and amplifier setup.
+// q3s-audiobridge: the Quest 3S speakers for SteamOS (tasks 16.3 and 16.5, docs/design/prd-16-audio.md). It runs in
+// the Android base as a client of Meta's audio HAL, as Android's audioserver is, over the stable AOSP interface
+// android.hardware.audio@7.0, and does what AudioFlinger's fast mixer does there: it hands the HAL one block every
+// period, with sound when there is some and silence when there is none, so the HAL never runs dry.
 //
-//   pipe:   /mnt/q3s-audio/speaker in the base, SteamOS's /run/q3s-audio/speaker (q3s-androidbase binds it); PipeWire
-//           (user steamos) and this program (Android's system) are the same uid 1000. The pipe holds 32 KiB (85 ms):
-//           the tunnel matches its rate to the pipe's fill level, so this program only reads at the speakers' pace.
+//   pipes:  in the base /mnt/q3s-audio, in SteamOS /run/q3s-audio (q3s-androidbase binds it); q3s-speakers (user steamos)
+//           and this program (Android's system) are the same uid 1000. "speaker" carries the sound (48 kHz, S32LE,
+//           stereo) from q3s-speakers; after each block given to the HAL this program writes one byte into
+//           "speaker-clock", which is the clock that q3s-speakers drives the PipeWire graph with.
 //   HAL:    IDevicesFactory::openDevice("primary") (code 1), IDevice::openOutputStream (9) to the bus device
 //           "bus1_default" (AUDIO_DEVICE_OUT_BUS, PCM 32-bit, flags FAST and PRIMARY), as Meta's audio policy opens it
-//           for Horizon's default output (vendor/etc/audio_policy_configuration.xml, mixport_bus1); Horizon never uses
-//           AUDIO_DEVICE_OUT_SPEAKER, and a stream to it is taken in real time but stays silent (task 16.5.1).
-//           IStreamOut::prepareForWriting (23): PCM through the data queue, WRITE (0) through the command queue, the
-//           data queue's event flag word (NOT_EMPTY 1, NOT_FULL 2), a WriteStatus (32 bytes) back per write.
-//           Codes and sizes from the HIDL proxies of Meta's v71 build (DeviceAddress 40 bytes, AudioConfig 176).
-//   idle:   after 2 s without data the stream goes to standby (code 9), which powers the amplifiers down; the next
-//           write wakes it. If the HAL goes away, the stream is opened again when it is back.
+//           for Horizon's default output (vendor/etc/audio_policy_configuration.xml, mixport_bus1; the "media" use case
+//           in oculus_audio_configuration.xml); Horizon never uses AUDIO_DEVICE_OUT_SPEAKER, and a stream to it is taken
+//           in real time but stays silent. IStreamOut::prepareForWriting (23): PCM through the data queue, WRITE (0)
+//           through the command queue, the data queue's event flag word (NOT_EMPTY 1, NOT_FULL 2), a WriteStatus
+//           (32 bytes) back per write. Codes and sizes from the HIDL proxies of Meta's v71 build (DeviceAddress 40
+//           bytes, AudioConfig 176).
+//   timing: blocks of 192 frames (4 ms), the HAL frame count of Horizon's bus1 output. As AudioFlinger does for a FAST
+//           output, this program and the HAL's writer thread (the threadId that prepareForWriting returns) run at
+//           SCHED_FIFO priority 3 (AudioFlinger's fast mixer priority); with ordinary priority the sound dropped out
+//           under load. Needs CAP_SYS_NICE (caps=SYS_NICE in q3s-tracking.conf).
+//   idle:   3 s without sound (Android's default standby time) puts the stream in standby (code 9), which powers the
+//           amplifiers down. Out of standby the HAL first takes several blocks at once (its own buffer) or blocks for
+//           about 150 ms while the DSP starts; so, as AudioFlinger's warm-up does, it gets silence until a write takes
+//           real time (at most 300 ms), and only then the sound, which waits in the pipe meanwhile. Taken at once, the
+//           first blocks used the sound up faster than q3s-speakers sends it. After standby or a gap the sound starts
+//           only once 16 ms are queued (or 40 ms after it came), as ALSA's start threshold does: with one 10 ms
+//           quantum queued the next one depended on the playing client answering within 4 ms, which clients
+//           without real-time priority (Steam's web helper, pw-play) did not always do. If the HAL goes away, the
+//           stream is opened again when it is back.
 // Usage: q3s-audiobridge
 #include <limits.h>
 #include <linux/futex.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -31,10 +46,16 @@
 #define DEVICE "android.hardware.audio@7.0::IDevice"
 #define STREAM_OUT "android.hardware.audio@7.0::IStreamOut"
 #define SPEAKER_PIPE "/mnt/q3s-audio/speaker"
+#define CLOCK_PIPE "/mnt/q3s-audio/speaker-clock"
 #define RATE 48000
 #define FRAME 8                   // 32-bit stereo
-#define CHUNK (RATE / 50 * FRAME) // 20 ms
-#define IDLE_MS 2000
+#define CHUNK (192 * FRAME)       // 4 ms
+#define STANDBY_MS 3000
+#define WARMUP_MAX_BLOCKS 75      // 300 ms
+#define PACED_US 2000
+#define START_FILL (2 * 192 * FRAME * 2)   // 16 ms: two of q3s-speakers' 10 ms quanta are queued
+#define START_MS 40
+#define RT_PRIORITY 3
 
 enum { FACTORY_OPEN_DEVICE = 1, DEVICE_OPEN_OUTPUT_STREAM = 9, STREAM_STANDBY = 9, STREAM_CLOSE = 19,
 	STREAM_OUT_PREPARE_FOR_WRITING = 23 };
@@ -56,6 +77,14 @@ static uint32_t stream;   // IStreamOut handle, 0 when closed
 static struct mq cmdq, dataq, statq;
 
 static void logf_(const char *msg) { fprintf(stderr, "q3s-audiobridge: %s\n", msg); }
+
+// SCHED_FIFO at AudioFlinger's fast mixer priority for a thread of this program (0) or of the HAL.
+static void realtime(pid_t tid, const char *what)
+{
+	struct sched_param sp = { .sched_priority = RT_PRIORITY };
+	if (sched_setscheduler(tid, SCHED_FIFO | SCHED_RESET_ON_FORK, &sp) < 0)
+		fprintf(stderr, "q3s-audiobridge: SCHED_FIFO for %s (tid %d): %s\n", what, (int)tid, strerror(errno));
+}
 
 static int map_mq(const struct mq_desc *d, struct mq *q)
 {
@@ -222,9 +251,13 @@ static int open_stream(void)
 			nq++;
 		}
 	}
+	int32_t writer = 0;   // threadId: the reply's last field, after the three queue descriptors
+	if (nq == 3 && r.data_size >= 12) memcpy(&writer, (const uint8_t *)(uintptr_t)r.data.ptr.buffer + r.data_size - 4, 4);
 	if (r.data.ptr.buffer) hidl_free_buffer(&conn, r.data.ptr.buffer);
 	if (nq != 3 || !dataq.ef || statq.quantum > 64) { logf_("prepareForWriting failed"); close_stream(); return -1; }
-	logf_("speaker stream open (bus1_default, 48 kHz, 32-bit stereo)");
+	if (writer > 0) realtime(writer, "the HAL's writer thread");
+	else logf_("no writer thread id from prepareForWriting");
+	fprintf(stderr, "q3s-audiobridge: speaker stream open (bus1_default, 48 kHz, 32-bit stereo, writer thread %d)\n", (int)writer);
 	return 0;
 }
 
@@ -255,44 +288,99 @@ static void standby(void)
 	hidl_call(&conn, stream, STREAM_STANDBY, &p, 0, NULL, NULL);
 }
 
-static int open_pipe(void)
+static int open_pipe(const char *path)
 {
-	if (mkfifo(SPEAKER_PIPE, 0600) < 0 && errno != EEXIST) return -1;
-	int fd = open(SPEAKER_PIPE, O_RDWR | O_NONBLOCK | O_CLOEXEC);   // read and write: no hang-up when PipeWire closes it
-	if (fd >= 0) fcntl(fd, F_SETPIPE_SZ, 32768);
-	return fd;
+	if (mkfifo(path, 0600) < 0 && errno != EEXIST) return -1;
+	return open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);   // read and write: no hang-up when the other side closes it
+}
+
+static long now_ms(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1000L + t.tv_nsec / 1000000L;
+}
+
+static long now_us(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1000000L + t.tv_nsec / 1000L;
+}
+
+static int pipe_fill(int fd)
+{
+	int n = 0;
+	return ioctl(fd, FIONREAD, &n) < 0 ? 0 : n;
 }
 
 int main(void)
 {
 	signal(SIGPIPE, SIG_IGN);
 	if (hidl_open(&conn) < 0) { perror("q3s-audiobridge: hwbinder"); return 1; }
-	int fd = open_pipe();
-	if (fd < 0) { perror("q3s-audiobridge: " SPEAKER_PIPE); return 1; }
-	static uint8_t buf[CHUNK + FRAME];
-	size_t have = 0;
-	int idle = 1;
+	realtime(0, "this program");
+	int fd = open_pipe(SPEAKER_PIPE), clk = open_pipe(CLOCK_PIPE);
+	if (fd < 0 || clk < 0) { perror("q3s-audiobridge: " SPEAKER_PIPE); return 1; }
+	static uint8_t blk[CHUNK];
+	const uint8_t tick = 1;
+	int active = 0, sounding = 0, starting = 1;
+	long last_sound = 0, first_data = 0, window = now_ms();
+	unsigned underruns = 0;
 	for (;;) {
 		if (!stream && open_stream() < 0) { sleep(2); continue; }
-		struct pollfd pfd = { .fd = fd, .events = POLLIN };
-		int pr = poll(&pfd, 1, IDLE_MS);
-		if (pr < 0 && errno == EINTR) continue;
-		if (pr == 0) {   // nothing for 2 s: let the amplifiers power down
-			if (!idle) { standby(); idle = 1; }
-			continue;
+		if (!active) {   // standby: wait for sound, then warm the HAL up with silence (AudioFlinger's warm-up)
+			struct pollfd pfd = { .fd = fd, .events = POLLIN };
+			if (poll(&pfd, 1, -1) <= 0) continue;
+			memset(blk, 0, CHUNK);
+			int ok = 1;
+			for (int i = 0; i < WARMUP_MAX_BLOCKS && ok; i++) {   // until a write takes real time: the HAL paces
+				long t0 = now_us();
+				if (write_block(blk, CHUNK) < 0) ok = 0;
+				else if (write(clk, &tick, 1) < 0) { /* q3s-speakers is not reading */ }
+				if (ok && now_us() - t0 >= PACED_US) break;
+			}
+			if (!ok) { logf_("the HAL stopped answering; opening the stream again"); close_stream(); continue; }
+			active = 1;
+			starting = 1;
+			first_data = 0;
+			last_sound = now_ms();
 		}
-		ssize_t n = read(fd, buf + have, CHUNK - have);
-		if (n <= 0) continue;
-		have += (size_t)n;
-		size_t whole = have - have % FRAME;
-		idle = 0;
-		if (write_block(buf, whole) < 0) {
+		long now = now_ms();
+		if (starting) {   // after a gap the sound starts only with START_FILL queued (or START_MS after it came)
+			int fill = pipe_fill(fd);
+			if (fill > 0) {
+				if (!first_data) first_data = now;
+				last_sound = now;
+			}
+			if (fill >= START_FILL || (first_data && now - first_data >= START_MS)) starting = 0;
+		}
+		size_t have = 0;
+		while (!starting && have < CHUNK) {
+			ssize_t n = read(fd, blk + have, CHUNK - have);
+			if (n <= 0) break;
+			have += (size_t)n;
+		}
+		if (have) last_sound = now;
+		if (have % FRAME) have -= have % FRAME;   // q3s-speakers writes whole quanta, so this does not happen
+		if (have < CHUNK) {
+			if (sounding) underruns++;   // the sound ran out inside a block: q3s-speakers was late
+			memset(blk + have, 0, CHUNK - have);
+		}
+		if (!starting && have == 0) { starting = 1; first_data = 0; }   // a gap: the next sound starts with a queue again
+		sounding = 0;   // the last sample of this block, so silence that ends on its own is not counted
+		for (size_t i = have >= FRAME ? have - FRAME : 0; i < have; i++) if (blk[i]) sounding = 1;
+		if (write_block(blk, CHUNK) < 0) {
 			logf_("the HAL stopped answering; opening the stream again");
 			close_stream();
-			have = 0;
+			active = 0;
 			continue;
 		}
-		memmove(buf, buf + whole, have - whole);
-		have -= whole;
+		if (write(clk, &tick, 1) < 0) { /* q3s-speakers is not reading: nothing to tell */ }
+		if (now - last_sound >= STANDBY_MS) { standby(); active = 0; }
+		if (now - window >= 1000) {
+			if (underruns) fprintf(stderr, "q3s-audiobridge: %u blocks ran out of sound\n", underruns);
+			underruns = 0;
+			window = now;
+		}
 	}
 }

@@ -1,0 +1,14 @@
+# The Quest 3S speakers as a PipeWire sink on the speakers' own clock (tools/audio/q3s-speakers.c, task 16.5,
+# docs/design/prd-16-audio.md): a user unit that runs with PipeWire, as the Frame's ALSA sink comes with PipeWire.
+[Unit]
+Description=Quest 3S speakers (PipeWire sink on the speakers' clock)
+After=pipewire.service
+BindsTo=pipewire.service
+
+[Service]
+ExecStart=/usr/lib/q3s/q3s-speakers
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=pipewire.service
