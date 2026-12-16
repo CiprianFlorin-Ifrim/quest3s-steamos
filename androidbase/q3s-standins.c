@@ -13,8 +13,9 @@
 //       As in Android's AppOpsService defaults for root and system: allowed for uid 0 and 1000, ignored for
 //       every other UID. Watches are accepted; nothing changes, so no callback ever fires.
 //   oculus.internal.power.IVrPowerManager/default
-//       Meta's VR power manager (system server). Its state machine as far as it applies here (mounted, waiting for
-//       sleep, then on a wake from the bridge standby and mounted again); each client is told the current state when
+//       Meta's VR power manager (system server). Its state machine as far as it applies here (standby until Meta's
+//       sensor lock opens, then mounted, waiting for sleep, and on a wake from the bridge standby and mounted again);
+//       each client is told the current state when
 //       it registers and every change after that. Locks are accepted. Idle notices (trackingservice's activity
 //       monitor: notifyDeviceIdle when the headset lies still, notifyDeviceNotIdle when it moves again) are how
 //       Horizon tells on the Quest 3S that the headset was taken off or put on (the MCU's proximity is not armed
@@ -300,6 +301,11 @@ static binder_status_t power_notify(AIBinder *client, int32_t state)
 // maps these to its own power states (mounted RUNNING, standby STANDBY; it ignores WAITING_FOR_SLEEP_MSG) and builds
 // its activity monitor again on RUNNING: after one idle notice the monitor reports nothing more until then, so without
 // the cycle the headset could go to standby only once.
+// While Meta's sensor lock is engaged (task 16.4) it holds STANDBY and goes to HEADSET_MOUNTED only once the lock opens
+// (q3s.sensorlock.open, set by q3s-sensorlockstate): on the way to RUNNING Meta's sensors HAL starts the cameras,
+// which TrustZone keeps off while engaged, and it aborts ("syncboss_camera_v2_init() failed during empty mode
+// transition"). So the camera services can run before the power button press, and the press only starts the
+// cameras, instead of every service starting cold after it.
 // Unlike Horizon, it does not stay in STANDBY: there trackingservice stops head tracking after about 3 minutes, and
 // Horizon's wake comes from the MCU while the system sleeps, which does not happen here (the SoC does not suspend).
 // The wake is the head pose: the SteamVR driver sees it move and the bridge reports it on the abstract socket
@@ -307,7 +313,8 @@ static binder_status_t power_notify(AIBinder *client, int32_t state)
 #define MAX_POWER_CLIENTS 16
 static pthread_mutex_t power_lock = PTHREAD_MUTEX_INITIALIZER;
 static AIBinder *power_clients[MAX_POWER_CLIENTS];
-static int power_state = PM_STATE_MOUNTED;
+static int power_state = PM_STATE_STANDBY;   // until the sensor lock opens
+static int lock_open;                          // q3s.sensorlock.open seen, with power_lock held
 
 static void power_keep(AIBinder *client)
 {
@@ -366,10 +373,30 @@ static void *power_wake_listener(void *arg)
 		pthread_mutex_lock(&power_lock);
 		// Clients do not handle WAITING_FOR_SLEEP_MSG (they stay RUNNING), so HEADSET_MOUNTED alone would be "the same
 		// state" to them and their activity monitor would not be built again: go through STANDBY first.
-		if (power_state == PM_STATE_WAITING_FOR_SLEEP) power_enter(PM_STATE_STANDBY, "wake while waiting for sleep");
-		power_enter(PM_STATE_MOUNTED, "wake");
+		if (lock_open) {
+			if (power_state == PM_STATE_WAITING_FOR_SLEEP) power_enter(PM_STATE_STANDBY, "wake while waiting for sleep");
+			power_enter(PM_STATE_MOUNTED, "wake");
+		}
 		pthread_mutex_unlock(&power_lock);
 	}
+}
+
+// HEADSET_MOUNTED once Meta's sensor lock is open: q3s-sensorlockstate sets q3s.sensorlock.open to 1 then (or when the
+// lock is disabled or its module did not load). Looked at every 100 ms until then.
+static void *power_lock_watch(void *arg)
+{
+	(void)arg;
+	for (;;) {
+		char v[PROP_VALUE_MAX] = "";
+		__system_property_get("q3s.sensorlock.open", v);
+		if (!strcmp(v, "1")) break;
+		usleep(100 * 1000);
+	}
+	pthread_mutex_lock(&power_lock);
+	lock_open = 1;
+	power_enter(PM_STATE_MOUNTED, "sensor lock open");
+	pthread_mutex_unlock(&power_lock);
+	return NULL;
 }
 
 // A new client gets the current state, as ClientList.registerClient does.
@@ -981,6 +1008,8 @@ int main(void)
 	add_service("vros.preferences.IPreferencesService", prefs_tx, "PreferencesService", false);
 	pthread_t pl;
 	if (pthread_create(&pl, NULL, power_wake_listener, NULL) == 0) pthread_detach(pl);
+	pthread_t pw;
+	if (pthread_create(&pw, NULL, power_lock_watch, NULL) == 0) pthread_detach(pw);
 	pool_start();
 	pool_join();
 	return 0;

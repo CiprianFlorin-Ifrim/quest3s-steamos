@@ -18,8 +18,9 @@
 // It asks every 250 ms while the state is not disengaged (the prompt and the power key wait on it) and every second
 // otherwise; each dump is one binder call and one read-only command to the app.
 //
-// Once the lock is disengaged or disabled, it sets the property q3s.sensorlock.open to 1, which the camera services
-// wait for in q3s-tracking.conf (started while engaged, Meta's sensors HAL aborts again and again). It sets it too
+// Once the lock is disengaged or disabled, it sets the property q3s.sensorlock.open to 1: q3s-standins then lets Meta's
+// VR power state go from STANDBY to mounted (on the way to RUNNING while engaged, Meta's sensors HAL aborts), and
+// q3s-cambridge starts (q3s-tracking.conf). It sets it too
 // when Meta's module did not load (q3s.module.sensorlock failed or timeout): without the app nothing switches the
 // sensors off, as before the TrustZone port. The property is never cleared.
 //
