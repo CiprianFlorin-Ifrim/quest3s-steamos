@@ -67,6 +67,7 @@
 #define REGION_HAND_TRACKER 6
 #define HAND_SKELETON_FILE "/system/etc/handtracking/runtime/common/defaultfbx_restSkeletons.msgpack"
 #define FEATURE_HANDS 1
+#define FEATURE_CONSTELLATION 10   // controller tracking (constellation), from the fidelity service's catalog
 #define FIDELITY_OFF 0
 #define FIDELITY_HIGH 5
 #define ASHMEM_GET_SIZE _IO(0x77, 4)   // the broker's regions are ashmem: fstat gives no size
@@ -421,6 +422,34 @@ static void update_hands(AIBinder *fid, int *held, const int *want, int npeers)
 	printf("q3s-trackbridge: hands %s\n", any ? "on (a driver asked)" : "off");
 }
 
+// Controller tracking only while a controller is listed (task 33.5.1). Meta's tracker asks for constellation (controller
+// tracking) at level 5 on its own, and with hands on the fidelity service then picks the shared camera mode
+// handsAndControllersFlood (cameras 23 Hz); with constellation at 0 it picks the hands-only mode lowLightHandsDoubleFlood
+// (28 Hz), as Horizon runs without controllers. A slot of the controller region lists a controller when its record's id
+// is neither 0 nor all ones (the record layout of steamvr/driver_q3s/src/controllers.h).
+#define CTRL_RECORD_BASE 0x950u
+#define CTRL_RECORD_STRIDE 0x114u
+#define CTRL_RECORD_SIZE 0x80u
+#define CTRL_SLOTS 3
+static void update_constellation(AIBinder *fid, int *held, const uint8_t *cdata)
+{
+	if (!fid || !cdata) return;
+	int listed = 0;
+	for (int k = 0; k < CTRL_SLOTS; k++) {
+		uint8_t raw[CTRL_RECORD_SIZE];
+		uint64_t id;
+		q3s_read_latest(cdata + CTRL_RECORD_BASE + CTRL_RECORD_STRIDE * k, 8, CTRL_RECORD_SIZE, raw);
+		memcpy(&id, raw, sizeof(id));
+		if (id != 0 && id != ~0ull) listed = 1;
+	}
+	const int level = listed ? FIDELITY_HIGH : FIDELITY_OFF;
+	if (level == *held) return;
+	if (set_fidelity(fid, FEATURE_CONSTELLATION, level) != 0) return;   // tried again next round
+	*held = level;
+	printf("q3s-trackbridge: controller tracking %s\n", listed ? "on (a controller is listed)" : "off (no controller listed)");
+	fflush(stdout);
+}
+
 // fd/m: the head region; hfd/hm: the hand region (hfd -1 when the tracker gave none); fid: the fidelity service or NULL.
 static int serve(int fd, const struct q3s_region_msg *m, int hfd, const struct q3s_region_msg *hm, int cfd,
                  const struct q3s_region_msg *cm, AIBinder *fid)
@@ -447,6 +476,13 @@ static int serve(int fd, const struct q3s_region_msg *m, int hfd, const struct q
 	int want_hands[MAX_PEERS] = { 0 };
 	int hands_held = 1;   // unknown after an earlier bridge (the setting outlives its caller): turn it off first
 	update_hands(fid, &hands_held, want_hands, 0);
+	int constellation_held = -1;   // unknown: set at the first round
+	const uint8_t *cdata = NULL;
+	if (cfd >= 0) {
+		void *cmap = mmap(NULL, cm->map_size, PROT_READ, MAP_SHARED, cfd, 0);
+		if (cmap != MAP_FAILED) cdata = (const uint8_t *)cmap + cm->data_offset;
+		else fprintf(stderr, "q3s-trackbridge: controller region not mapped: %s\n", strerror(errno));
+	}
 	for (;;) {
 		pf[0] = (struct pollfd){ ls, POLLIN, 0 };
 		pf[1] = (struct pollfd){ hb, POLLIN, 0 };
@@ -497,6 +533,7 @@ static int serve(int fd, const struct q3s_region_msg *m, int hfd, const struct q
 		ps_npeers = npeers;
 		for (int i = 0; i < npeers; i++) ps_peers[i] = pf[kFirstPeer + i].fd;
 		update_hands(fid, &hands_held, want_hands, npeers);
+		update_constellation(fid, &constellation_held, cdata);
 		check_floor();
 		// Room memory every 30 s until this room's anchor is persisted (task 45.1d).
 		struct timespec now;
