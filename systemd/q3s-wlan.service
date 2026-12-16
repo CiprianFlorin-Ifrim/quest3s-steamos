@@ -9,7 +9,8 @@ Description=Quest 3S Wi-Fi (QCA6490, Qualcomm's qcacld driver)
 ConditionPathExists=/sys/kernel/cnss/fs_ready
 ConditionPathExists=/vendor_dlkm/lib/modules/wlan.ko
 RequiresMountsFor=/vendor /persist
-Before=NetworkManager.service wpa_supplicant.service iwd.service
+# NetworkManager and wpa_supplicant are not ordered after this unit (they and network.target, which the login session waits for, started about 3 s late at every boot): udev keeps the Wi-Fi interfaces unmanaged by NetworkManager (/etc/udev/rules.d/87-q3s-wlan-nm.rules) until the step below marks the driver ready. iwd manages interfaces by itself, so it still waits.
+Before=iwd.service
 
 [Service]
 Type=oneshot
@@ -23,6 +24,8 @@ ExecStart=/bin/sh -c 'grep -q "^wlan " /proc/modules || insmod /vendor_dlkm/lib/
 # the second start, which works (Android's log: first start 8.3 s, powered down 9.3 s, second start 13.7 s). NetworkManager would take wlan0 up about 0.3 s after the load, so wait here for that
 # idle power-down (its log line, then cnss2's QMI disconnect), at most 10 s; when the unit runs again in the same boot the lines are already there.
 ExecStart=/bin/sh -c 'n=0; until dmesg | grep -q "Psoc idle timeout elapsed" && dmesg | grep -q "QMI WLFW service disconnected"; do n=$((n+1)); [ $n -ge 50 ] && { echo "q3s-wlan: no idle power-down of the first firmware start in 10 s" >&2; exit 0; }; sleep 0.2; done; echo "q3s-wlan: first firmware start powered down after $((n*2/10)) s"'
+# Ready: NetworkManager may take the interfaces. NetworkManager reads NM_UNMANAGED when an interface appears, so the unit also tells it directly; the change event drops the property from udev's database, so a later NetworkManager restart keeps them managed.
+ExecStart=/bin/sh -c 'touch /run/q3s-wlan-ready; udevadm trigger --settle --action=change --subsystem-match=net --sysname-match=wlan0 --sysname-match=p2p0 --sysname-match=wifi-aware0; nmcli device set wlan0 managed yes 2>/dev/null || true'
 # cnss2 treats the notice as final (it stops recovery and firmware work for good), so only a system shutdown sends it,
 # as Meta's sys.shutdown.requested trigger does; NetworkManager has stopped by then (ordered after it).
 ExecStop=/bin/sh -c 'case "$(systemctl is-system-running)" in stopping) echo 1 > /sys/kernel/shutdown_wlan/shutdown ;; esac'

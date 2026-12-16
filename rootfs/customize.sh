@@ -346,6 +346,8 @@ ln -sf /dev/null "$R/etc/systemd/system/systemd-timesyncd.service"
 # Wi-Fi (task 15): Meta's driver from vendor_dlkm (systemd/q3s-wlan.service); NetworkManager as on the Frame.
 install -m 644 "$SRC/systemd/q3s-wlan.service" "$R/etc/systemd/system/"
 ln -sf /etc/systemd/system/q3s-wlan.service "$R/etc/systemd/system/multi-user.target.wants/q3s-wlan.service"
+# Until q3s-wlan.service has seen the driver's first firmware start power down (that start fails joins on 2.4 and 5 GHz, prd-15), NetworkManager must not take the Wi-Fi interfaces; the unit then creates the flag and sends a change event.
+printf 'SUBSYSTEM=="net", KERNEL=="wlan0|p2p0|wifi-aware0", TEST!="/run/q3s-wlan-ready", ENV{NM_UNMANAGED}="1"\n' > "$R/etc/udev/rules.d/87-q3s-wlan-nm.rules"
 # NetworkManager's Wi-Fi backend stays Steam's choice, as on the Frame: iwd, unless Steam's developer setting "force WPA
 # Supplicant" is on (Steam sets it through steamos-manager at every start). iwd destroys the driver's wlan0 at start
 # and makes its own, which Qualcomm's driver does not make again when iwd stops: iwd keeps the driver's interface here.
