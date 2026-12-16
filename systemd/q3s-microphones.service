@@ -1,0 +1,14 @@
+# The Quest 3S microphones as a PipeWire source on the microphones' own clock (tools/audio/q3s-microphones.c, task 16.4.6,
+# docs/design/prd-16-audio.md): a user unit that runs with PipeWire, as the speakers' q3s-speakers.service.
+[Unit]
+Description=Quest 3S microphones (PipeWire source on the microphones' clock)
+After=pipewire.service
+BindsTo=pipewire.service
+
+[Service]
+ExecStart=/usr/lib/q3s/q3s-microphones
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=pipewire.service

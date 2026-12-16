@@ -438,6 +438,11 @@ gcc -O2 -Wall -Wextra -Werror $(pkg-config --cflags libpipewire-0.3) -o "$R/usr/
 install -D -m 644 "$SRC/systemd/q3s-speakers.service" "$R/usr/lib/systemd/user/q3s-speakers.service"
 mkdir -p "$R/usr/lib/systemd/user/pipewire.service.wants"
 ln -sf ../q3s-speakers.service "$R/usr/lib/systemd/user/pipewire.service.wants/q3s-speakers.service"
+# The microphones (task 16.4.6): q3s-microphones, the source on the microphones' clock, fed by q3s-micbridge in the base
+# through the same pipe folder, also as a user unit that comes with PipeWire.
+gcc -O2 -Wall -Wextra -Werror $(pkg-config --cflags libpipewire-0.3) -o "$R/usr/lib/q3s/q3s-microphones" "$SRC/tools/audio/q3s-microphones.c" $(pkg-config --libs libpipewire-0.3)
+install -D -m 644 "$SRC/systemd/q3s-microphones.service" "$R/usr/lib/systemd/user/q3s-microphones.service"
+ln -sf ../q3s-microphones.service "$R/usr/lib/systemd/user/pipewire.service.wants/q3s-microphones.service"
 install -D -m 644 "$SRC/rootfs/audio/q3s-alsa-card.conf" "$R/usr/share/wireplumber/wireplumber.conf.d/q3s-alsa-card.conf"
 mkdir -p "$R/etc/systemd/system.conf.d" "$R/etc/systemd/user.conf.d"
 printf '[Manager]\nDefaultLimitCORE=infinity\n' > "$R/etc/systemd/system.conf.d/50-q3s-cores.conf"
