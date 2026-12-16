@@ -752,8 +752,36 @@ static uint32_t plane_fb(uint32_t id)
 	return xioctl(D.fd, DRM_IOCTL_MODE_GETPLANE, &g) ? 0 : g.fb_id;
 }
 
+// The name of a SteamVR process that is running (vrstartup, vrserver or vrcompositor), or NULL. procfd: /proc opened at the start: the splash starts in the ramdisk, and after the switch to systemd its own "/proc" path is an empty folder of the old root (the mount moved to the new root), while the descriptor keeps the mount.
+static const char *steamvr_running(int procfd)
+{
+	static const char *const names[] = { "vrstartup", "vrserver", "vrcompositor" };
+	const int dfd = procfd < 0 ? -1 : openat(procfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	DIR *pd = dfd < 0 ? NULL : fdopendir(dfd);
+	if (!pd && dfd >= 0) close(dfd);
+	struct dirent *de;
+	const char *found = NULL;
+	while (!found && pd && (de = readdir(pd))) {
+		if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
+		char path[300], comm[32] = "";
+		snprintf(path, sizeof(path), "%s/comm", de->d_name);
+		const int fd = openat(procfd, path, O_RDONLY | O_CLOEXEC);
+		if (fd < 0) continue;
+		const ssize_t n = read(fd, comm, sizeof(comm) - 1);
+		close(fd);
+		if (n <= 0) continue;
+		comm[n] = 0;
+		comm[strcspn(comm, "\n")] = 0;
+		for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+			if (!strcmp(comm, names[i])) found = names[i];
+	}
+	if (pd) closedir(pd);
+	return found;
+}
+
 static int cmd_splash(const char *path, int hz, const char *force, double secs)
 {
+	const int procfd = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);   // before the switch to systemd (steamvr_running)
 	int in = strcmp(path, "-") ? open(path, O_RDONLY | O_CLOEXEC) : 0;
 	if (in < 0) { printf("splash: %s: %s\n", path, strerror(errno)); return 1; }
 	struct fb f = { 0 };
@@ -785,12 +813,24 @@ static int cmd_splash(const char *path, int hz, const char *force, double secs)
 	if ((e = xioctl(D.fd, DRM_IOCTL_DROP_MASTER, NULL))) printf("splash: DROP_MASTER: %s\n", strerror(-e));
 	panel_on = 0;   // never turn the panel off on the way out
 	double end = secs > 0 ? now_ms() + secs * 1000 : 0;
+	// Leave as soon as SteamVR starts, before its compositor sets up the panel, with the CRTC off: the compositor's first swapchain failed on the splash's active CRTC (vkCreateSwapchainKHR -3), it crashed on the missing window, and the restart cost about 12 s at every boot. vrstartup runs about 1.5 s before the compositor touches the panel.
 	while (!stop) {
 		int ours = 0;
 		for (int i = 0; i < l.n; i++) ours |= plane_fb(l.p[i]->id) == f.id;
 		if (!ours) { printf("splash: another program has taken the panel\n"); break; }
+		const char *vr = steamvr_running(procfd);
+		if (vr) {   // and the CRTC off: from the splash's active 90 Hz the compositor's 120 Hz went through the driver's seamless path ("seamless upon active changed") and its swapchain failed; from off it gets a full modeset, as at its second start
+			printf("splash: %s is running: leaving the panel to SteamVR\n", vr);
+			const int m = xioctl(D.fd, DRM_IOCTL_SET_MASTER, NULL);
+			if (m) printf("splash: SET_MASTER: %s (the panel stays on)\n", strerror(-m));
+			else {
+				do_off();
+				xioctl(D.fd, DRM_IOCTL_DROP_MASTER, NULL);
+			}
+			break;
+		}
 		if (end && now_ms() > end) { printf("splash: timeout after %.0f s\n", secs); break; }
-		struct timespec ts = { 0, 200 * 1000 * 1000 };
+		struct timespec ts = { 0, 50 * 1000 * 1000 };
 		nanosleep(&ts, NULL);
 	}
 	return 0;
