@@ -170,17 +170,11 @@ if grep -q "393100085900611" /vendor/build.prop 2>/dev/null; then
   # (pwm-tach-fan), SyncBoss, the speaker amplifiers and more. They must load before the kernel
   # switches off unclaimed regulators about 30 s after boot, or the panel rails go down and the
   # display stays deferred (tps65132 and mp3314 then fail with -107).
-  # Meta's sensorlock.ko needs its TrustZone app, which SteamOS does not run (task 16): its probe fails and the LPASS
-  # codec and the sound card stay deferred. Our q3s-sensorlock binds the same node instead, when the ramdisk has it.
-  ODM_BLOCKLIST=""
-  if [ -f /lib/q3s/q3s-sensorlock.ko ]; then
-    echo "blocklist sensorlock" > /tmp/odm.blocklist
-    ODM_BLOCKLIST=/tmp/odm.blocklist
-  fi
-  load_modules /odm_dlkm/lib/modules "$ODM_BLOCKLIST"
-  if [ -n "$ODM_BLOCKLIST" ]; then
-    if insmod /lib/q3s/q3s-sensorlock.ko 2>/dev/null; then log "q3s-sensorlock loaded"; else log "q3s-sensorlock insmod failed"; fi
-  fi
+  # Meta's sensorlock.ko loads its TrustZone app at probe, which needs Meta's TrustZone listeners (qseecomd, in the
+  # Android base): the base's supervisor loads it once they are registered (task 16.4). Until then the LPASS codec and
+  # the sound card wait for its dmic regulator.
+  echo "blocklist sensorlock" > /tmp/odm.blocklist
+  load_modules /odm_dlkm/lib/modules /tmp/odm.blocklist
   mkdevs
   # The boot logo (task 36, docs/design/prd-36-boot-logo.md): the Steam Frame's logo, pre-distorted for the lenses
   # by tools/bootlogo, from the moment the display driver is up until SteamVR's compositor takes the panel.

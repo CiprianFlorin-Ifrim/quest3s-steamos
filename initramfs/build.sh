@@ -28,9 +28,6 @@ gcc -O2 -static -I"$SRC/qrtr/include" -o "$ROOT/bin/pd-mapper" \
 if [ -n "${AUTHORIZED_KEYS:-}" ]; then cp "$AUTHORIZED_KEYS" "$ROOT/etc/q3s-authorized_keys"; fi
 # Optional: BOOTLOGO=<file.xrgb.gz> (tools/bootlogo/build.sh) shows the boot logo (task 36).
 if [ -n "${BOOTLOGO:-}" ]; then cp "$BOOTLOGO" "$ROOT/bootlogo.xrgb.gz"; fi
-# Optional: SENSORLOCK_KO=<q3s-sensorlock.ko> (kernel/q3s-sensorlock, built against the boot kernel) replaces Meta's
-# sensor lock driver, so the audio codec and the sound card can probe (task 16.2).
-if [ -n "${SENSORLOCK_KO:-}" ]; then mkdir -p "$ROOT/lib/q3s" && cp "$SENSORLOCK_KO" "$ROOT/lib/q3s/q3s-sensorlock.ko"; fi
 chmod 755 "$ROOT/init" "$ROOT/bin/busybox"
 mknod -m 600 "$ROOT/dev/console" c 5 1
 mknod -m 666 "$ROOT/dev/null" c 1 3
