@@ -20,6 +20,7 @@
 //                     tracker prunes the database to its size limit itself
 //   /persist /mnt/vendor/persist                 SteamOS's /persist, which is mounted read only
 //   /mnt/q3s-audio    SteamOS's /run/q3s-audio: the audio pipes to SteamOS's PipeWire (q3s-audiobridge)
+//   /mnt/q3s-sensorlock   SteamOS's /run/q3s-sensorlock: the sensor lock state (q3s-sensorlockstate)
 //   /vendor/firmware /odm/firmware /system/etc/firmware   filtered: no SyncBoss, controller or update images
 //   /system /vendor /odm etc/vintf/manifest   filtered: HALs the base never runs are not declared
 //   /dev/cpuset       Android's cpuset hierarchy (cgroup v1, cpuset only), and /dev/cgroup_info/cgroup.rc
@@ -694,6 +695,12 @@ int main(int argc, char **argv)
 	if (chown("/run/q3s-audio", 1000, 1000) < 0 || chmod("/run/q3s-audio", 0700) < 0) die("/run/q3s-audio");
 	mkdir_p(at("/mnt/q3s-audio"), 0700);
 	do_mount("/run/q3s-audio", at("/mnt/q3s-audio"), NULL, MS_BIND, NULL);
+	// The sensor lock state for SteamOS (q3s-sensorlockstate, system, writes it; SteamOS reads it): SteamOS's
+	// /run/q3s-sensorlock as the base's /mnt/q3s-sensorlock (task 16.4).
+	mkdir_p("/run/q3s-sensorlock", 0755);
+	if (chown("/run/q3s-sensorlock", 1000, 1000) < 0 || chmod("/run/q3s-sensorlock", 0755) < 0) die("/run/q3s-sensorlock");
+	mkdir_p(at("/mnt/q3s-sensorlock"), 0755);
+	do_mount("/run/q3s-sensorlock", at("/mnt/q3s-sensorlock"), NULL, MS_BIND, NULL);
 	tmpfs(at("/metadata"), "mode=0755");
 	tmpfs(at("/apex"), "mode=0755");
 	do_mount(argv[3], at("/postinstall"), NULL, MS_BIND, NULL);
