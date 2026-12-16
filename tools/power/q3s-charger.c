@@ -21,18 +21,21 @@
 //                    is 18 W); "normal" from 18 W to under 40 W; "fast" from 40 W (Valve's limit; Meta's dock adapter
 //                    gives 45 W). A new tier is written once it has held for two reads (4 s), so a renegotiation of
 //                    the contract does not flicker through tiers.
-// As on the Frame, each file is written to .tmpfile and renamed, with no newline. The files are refreshed every 2 s.
+// As on the Frame, each file is written to .tmpfile and renamed, with no newline, and only when its value changes (a rename every 2 s woke q3s-led's watch 7 times for nothing). The nodes are read again at each power_supply uevent of the kernel (the charger driver sends one on every battery or USB status change from the ADSP, the fuel gauge when capacity, flags or status change, UCSI when the PD contract changes), every 30 s for the time estimates, which change without one, and every 2 s while a new tier is held. Before: 11 reads and 7 renames every 2 s.
 //
 // Sources: the PMIC charger's node (battery: status, time estimates), the fuel gauge (bq27z561-0: capacity, current,
 // positive when charging), the USB input (usb: online) and the USB PD contract (the ucsi source node: voltage_now and
 // current_now, in uV and uA; usb's voltage_max and current_max when there is no ucsi node).
 #include <dirent.h>
+#include <linux/netlink.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <time.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 
 #define PSY "/sys/class/power_supply/"
@@ -46,6 +49,8 @@ enum { ST_UNKNOWN, ST_CHARGING, ST_DISCHARGING, ST_NOT_CHARGING, ST_FULL };
 #define SLOW_BELOW_W 18.0   // slow under this
 #define FAST_FROM_W 40.0    // fast from this (also Valve's "Connected slow" limit)
 #define TIER_HOLD_READS 2   // reads a new tier must hold before it is written
+#define REFRESH_MS 30000    // the time estimates change without a uevent
+#define HOLD_MS 2000        // the read interval while a new tier is held
 static const char *const kSpeed[] = { "none", "slow", "normal", "fast" };
 
 static volatile sig_atomic_t stop;
@@ -91,16 +96,26 @@ static void find_ucsi(char *out, size_t size)
 	closedir(d);
 }
 
-// Write one state file as the Frame's daemon does: into .tmpfile, then renamed over the file.
+// Write one state file as the Frame's daemon does: into .tmpfile, then renamed over the file; only when the value changed.
 static void put(const char *name, const char *value)
 {
+	static struct { const char *name; char value[96]; int set; } last[8];
+	int i = 0;
+	while (i < 8 && last[i].name && strcmp(last[i].name, name)) i++;
+	if (i < 8) {
+		if (last[i].name && last[i].set && !strcmp(last[i].value, value)) return;
+		last[i].name = name;
+		snprintf(last[i].value, sizeof(last[i].value), "%s", value);
+		last[i].set = 1;
+	}
 	FILE *f = fopen(".tmpfile", "w");
 	if (!f) { fprintf(stderr, "q3s-charger: .tmpfile: %s\n", strerror(errno)); return; }
 	fputs(value, f);
 	if (fclose(f) || rename(".tmpfile", name)) fprintf(stderr, "q3s-charger: %s: %s\n", name, strerror(errno));
 }
 
-static void update(void)
+// 1 while a new tier waits to be confirmed by the next read.
+static int update(void)
 {
 	char ucsi[300], path[400], buf[64];
 	find_ucsi(ucsi, sizeof(ucsi));
@@ -143,6 +158,31 @@ static void update(void)
 	put("secs_until_battery_full", buf);
 	snprintf(buf, sizeof(buf), "Valid=%i, Voltage=%imV, Current=%imA", online, (int)(uv / 1000), (int)(ua / 1000));
 	put("typec_contract", buf);
+	return pending != speed;
+}
+
+// A socket for the kernel's uevents, or -1 (then the program reads every 2 s as before).
+static int uevent_socket(void)
+{
+	const int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT);
+	if (fd < 0) return -1;
+	struct sockaddr_nl a = { .nl_family = AF_NETLINK, .nl_groups = 1 };
+	if (bind(fd, (struct sockaddr *)&a, sizeof(a))) { close(fd); return -1; }
+	return fd;
+}
+
+// Reads all waiting uevents; 1 when one of them is about a power supply.
+static int power_event(int fd)
+{
+	char buf[8192];
+	int hit = 0;
+	ssize_t n;
+	while ((n = recv(fd, buf, sizeof(buf) - 1, 0)) > 0) {
+		buf[n] = 0;
+		for (char *p = buf; p < buf + n; p += strlen(p) + 1)
+			if (!strcmp(p, "SUBSYSTEM=power_supply")) hit = 1;
+	}
+	return hit;
 }
 
 int main(int argc, char **argv)
@@ -151,10 +191,21 @@ int main(int argc, char **argv)
 	if (chdir(dir)) { fprintf(stderr, "q3s-charger: %s: %s\n", dir, strerror(errno)); return 1; }
 	signal(SIGTERM, on_signal);
 	signal(SIGINT, on_signal);
+	const int ev = uevent_socket();
+	if (ev < 0) fprintf(stderr, "q3s-charger: no uevent socket (%s): reading every 2 s\n", strerror(errno));
 	while (!stop) {
-		update();
-		struct timespec ts = { 2, 0 };
-		while (nanosleep(&ts, &ts) && errno == EINTR && !stop) {}
+		const int holding = update();
+		struct pollfd pf = { ev, POLLIN, 0 };
+		const int timeout = ev < 0 || holding ? HOLD_MS : REFRESH_MS;
+		struct timespec t0, t;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		for (;;) {   // wait for a power supply uevent or the timeout; other uevents are read and dropped
+			clock_gettime(CLOCK_MONOTONIC, &t);
+			const long left = timeout - ((t.tv_sec - t0.tv_sec) * 1000L + (t.tv_nsec - t0.tv_nsec) / 1000000L);
+			if (left <= 0 || stop) break;
+			const int r = poll(&pf, ev < 0 ? 0 : 1, (int)left);
+			if (r <= 0 || power_event(ev)) break;
+		}
 	}
 	return 0;
 }
