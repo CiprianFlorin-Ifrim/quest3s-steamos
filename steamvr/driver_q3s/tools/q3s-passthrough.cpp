@@ -2,7 +2,7 @@
 // docs/design/prd-49-passthrough.md). It does on the Quest 3S what XRService does on the Steam Frame.
 //
 // Frames come from q3s-cambridge in the Android base (abstract socket @q3s-camera, include/q3s_camera.h): Meta's
-// gralloc buffers, NV21. SteamVR's compositor imports NV12 only, so each frame is copied into one of our own NV12
+// gralloc buffers, NV12 (Cb first). SteamVR's compositor imports NV12 only from its own buffers, so each frame is copied into one of our own NV12
 // dma-bufs (system dma-heap) with the chroma bytes swapped. The frames go to SteamVR through its internal interface
 // IVRCameraPassthroughInternal_001 (camera_passthrough.h): set up once, then for each frame pair, while the
 // compositor wants frames, write each camera's metadata and publish. Intrinsics and extrinsics come from Meta's
@@ -335,14 +335,11 @@ void DmaSync(int fd, uint64_t flags)
 	}
 }
 
-// NV21 (Meta) to NV12 (ours): the luma as is, the interleaved chroma with each byte pair swapped.
-void ConvertNv21ToNv12(const uint8_t *src, uint8_t *dst, size_t luma, size_t chroma)
+// Meta's colour frames to ours: both NV12 (luma, then Cb Cr pairs). Meta's ISP writes Cb first (format 0x113): in a
+// warm-lit room the first chroma byte averages 106 and the second 134; swapping them, as for NV21, gave a blue room.
+void CopyNv12(const uint8_t *src, uint8_t *dst, size_t luma, size_t chroma)
 {
-	memcpy(dst, src, luma);
-	const uint16_t *s = (const uint16_t *)(src + luma);
-	uint16_t *d = (uint16_t *)(dst + luma);
-	for (size_t i = 0; i < chroma / 2; i++)
-		d[i] = (uint16_t)((s[i] >> 8) | (s[i] << 8));
+	memcpy(dst, src, luma + chroma);
 }
 
 // ---- Vulkan device for SetGraphicsDevice --------------------------------------------------------------------------
@@ -507,7 +504,7 @@ int main()
 	                                           : !strcmp(uni, "seated")   ? vr::TrackingUniverseSeated
 	                                                                      : vr::TrackingUniverseStanding;
 	// XRService writes 1/2.2 for gamma-encoded (sRGB-like) frames, a per-frame value for a custom curve and 1 for
-	// linear ones (0xf2fe50); the ISP's NV21 output is gamma-encoded, so 1/2.2.
+	// linear ones (0xf2fe50); the ISP's NV12 output is gamma-encoded, so 1/2.2.
 	const float gamma = getenv("Q3S_PT_GAMMA") ? (float)atof(getenv("Q3S_PT_GAMMA")) : 1.0f / 2.2f;
 	const float fixed_gain = getenv("Q3S_PT_GAIN") ? (float)atof(getenv("Q3S_PT_GAIN")) : -1.0f;
 
@@ -705,7 +702,7 @@ int main()
 			Nv12Buffer &dst = ours[c * kOurBuffers + b];
 			DmaSync(cam.fds[c * geom.nbuffers + i], DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
 			DmaSync(dst.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
-			ConvertNv21ToNv12(src, dst.map, luma, chroma);
+			CopyNv12(src, dst.map, luma, chroma);
 			DmaSync(dst.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 			DmaSync(cam.fds[c * geom.nbuffers + i], DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
 			q3s::PassthroughFrameMeta &m = meta[c];

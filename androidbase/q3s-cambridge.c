@@ -4,7 +4,7 @@
 // "passthrough") to one SteamOS client (q3s-passthrough) at a time over the abstract socket @q3s-camera:
 //   - the client connects (SOCK_SEQPACKET; uid 0 or 1000 only): the stream is started (prepared on the first one);
 //   - first message: struct q3s_cam_config, with the buffers' file descriptors (SCM_RIGHTS: camera 0's buffers, then
-//     camera 1's); each is a Qualcomm gralloc buffer, NV21 (Y plane, then interleaved VU), stride = width;
+//     camera 1's); each is a Qualcomm gralloc buffer, NV12 (Y plane, then interleaved Cb Cr), stride = width;
 //   - then one struct q3s_cam_frame per FrameSet (every 20 ms at 50 Hz mains): which buffer holds each camera's
 //     frame, its exposure, gain and boot-clock timestamps;
 //   - the client hangs up: the stream stops; it stays prepared for the next client.

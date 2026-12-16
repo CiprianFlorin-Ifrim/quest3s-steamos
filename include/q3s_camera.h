@@ -9,8 +9,8 @@
 #define Q3S_CAM_MAX_BUFFERS 16
 
 // First message, with SCM_RIGHTS: nbuffers file descriptors for camera 0, then nbuffers for camera 1. Each buffer is
-// a Qualcomm gralloc buffer of size bytes, format 0x113 (NV21: a Y plane of width x height bytes, stride = width,
-// then interleaved VU at half resolution); the image is the top-left visible_width x visible_height.
+// a Qualcomm gralloc buffer of size bytes, format 0x113 (NV12: a Y plane of width x height bytes, stride = width,
+// then interleaved Cb Cr at half resolution); the image is the top-left visible_width x visible_height.
 struct q3s_cam_config {
 	uint32_t version;
 	uint32_t ncams;             // 2: the colour pair
