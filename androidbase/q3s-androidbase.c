@@ -619,6 +619,25 @@ static void snd_sysfs(void)
 // (red, green, blue) stays SteamOS's, driven by q3s-led as the Frame's ledcontrol drives its LED (task 50.2.2): Meta's
 // sensors HAL asks the light HAL to switch it off while the cameras run, and the two would fight over it. The other
 // LEDs (the camera torches) are not touched.
+// The light HAL aborts when it cannot open a status LED file ("/sys/class/leds/blue: Failed to open breath"), and the sensors HAL, which waits for it after the sensor lock opens, then died and took head tracking with it. So inside the root the status LED's files are RAM copies (shadow_sysfs, starting from the real values): the light HAL works and its writes reach no LED.
+static void status_led_shadow(void)
+{
+	static const char *leds[] = { "red", "green", "blue" };
+	static const char *files[] = { "delay_on", "delay_off", "breath", "brightness", "trigger", "max_brightness" };
+	for (size_t i = 0; i < sizeof(leds) / sizeof(leds[0]); i++)
+		for (size_t j = 0; j < sizeof(files) / sizeof(files[0]); j++) {
+			char p[256], v[256] = "0\n";
+			snprintf(p, sizeof(p), "/sys/class/leds/%s/%s", leds[i], files[j]);
+			const int fd = open(p, O_RDONLY | O_CLOEXEC);
+			if (fd < 0) continue;   // delay_on and delay_off exist only with the timer trigger
+			const ssize_t n = read(fd, v, sizeof(v) - 1);
+			close(fd);
+			if (n > 0) v[n] = 0;
+			else strcpy(v, "0\n");
+			shadow_sysfs(p, v);
+		}
+}
+
 static void led_sysfs(void)
 {
 	static const char *leds[] = { "white:indicator" };
@@ -751,6 +770,7 @@ int main(int argc, char **argv)
 	// SteamOS owns the display. Meta's light HAL opens the panel backlight at start (Android's backlight light,
 	// which only Android's system server would set); it gets a RAM copy.
 	shadow_sysfs("/sys/class/backlight/panel0-backlight/brightness", "255\n");
+	status_led_shadow();   // here, with the root's sysfs mounted: shadow_sysfs needs its target inside the root
 	{
 		// The same file through the SPI device path, if the swd device is also listed there.
 		char p[256];
