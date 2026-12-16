@@ -17,9 +17,14 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - name: Checkout (a SHA-256 repository, which actions/checkout cannot clone)
+        env:
+          REPO: ${{ github.server_url }}/${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          git init -q --object-format=sha256 . && git remote add origin "$REPO"
+          git fetch -q --no-tags origin '+refs/heads/*:refs/remotes/origin/*' "$SHA"
+          git checkout -q --detach "$SHA"
       - name: What the push changed
         id: changed
         env:
@@ -67,7 +72,14 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout (a SHA-256 repository, which actions/checkout cannot clone)
+        env:
+          REPO: ${{ github.server_url }}/${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          git init -q --object-format=sha256 . && git remote add origin "$REPO"
+          git fetch -q --no-tags --depth=1 origin "$SHA"
+          git checkout -q --detach "$SHA"
       - name: Build the driver package
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends g++ curl libvulkan-dev libcairo2-dev >/dev/null

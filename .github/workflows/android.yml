@@ -18,7 +18,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout (a SHA-256 repository, which actions/checkout cannot clone)
+        env:
+          REPO: ${{ github.server_url }}/${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          git init -q --object-format=sha256 . && git remote add origin "$REPO"
+          git fetch -q --no-tags --depth=1 origin "$SHA"
+          git checkout -q --detach "$SHA"
       - name: Compile against bionic
         run: |
           # r27 as androidbase/build.sh uses, when the image has it; else the newest NDK on the image.
