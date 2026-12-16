@@ -256,6 +256,11 @@ public:
 		// and SteamVR's quickrecenter long press (1 s, with its progress indicator) is bound to it (resources/input).
 		VRProperties()->SetStringProperty(c, Prop_ControllerType_String, "q3s_hmd");
 		VRProperties()->SetStringProperty(c, Prop_InputProfilePath_String, "{q3s}/input/q3s_hmd_profile.json");
+		// The volume keys, as Valve's driver reports the Frame's: /input/volume_up and /input/volume_down, which
+		// vrcompositor binds to its system actions (resources/input/vrcompositor_bindings_q3s_hmd.json) and answers by
+		// changing the volume of the headset's playback device (q3s_speakers, Prop_Audio_DefaultPlaybackDeviceId).
+		VRDriverInput()->CreateBooleanComponent(c, "/input/volume_up/click", &volume_up_);
+		VRDriverInput()->CreateBooleanComponent(c, "/input/volume_down/click", &volume_down_);
 		if (VRDriverInput()->CreateBooleanComponent(c, "/input/system/click", &system_) == VRInputError_None &&
 		    VRDriverInput()->CreateBooleanComponent(c, "/input/recenter/click", &recenter_) == VRInputError_None)
 			button_thread_ = std::thread([this] { ButtonThread(); });
@@ -518,15 +523,17 @@ private:
 	// input device, and volume down (KEY_VOLUMEDOWN on pmic_resin) for the screenshot combination: Action and volume
 	// down pressed together, in either order, take a screenshot; that press neither toggles the dashboard nor
 	// recenters (the recenter input is dropped at once; a hold of a second or more before volume down has already
-	// recentered, as SteamVR's long press fires at 1 s).
+	// recentered, as SteamVR's long press fires at 1 s). The volume keys (KEY_VOLUMEUP on gpio-keys, KEY_VOLUMEDOWN on
+	// pmic_resin) go to /input/volume_up and /input/volume_down; volume down pressed as part of the screenshot
+	// combination does not.
 	void ButtonThread()
 	{
 		const int fd = OpenInput("gpio-keys", "the Action button");
 		if (fd < 0)
 			return;
 		const int vol = OpenInput("pmic_resin", "the screenshot combination (volume down)");
-		Log("q3s: Action button ready (gpio-keys, key %d)%s\n", kActionKey,
-		    vol >= 0 ? "; Action + volume down takes a screenshot" : "");
+		Log("q3s: Action button ready (gpio-keys, key %d), volume keys ready%s\n", kActionKey,
+		    vol >= 0 ? "; Action + volume down takes a screenshot" : " (volume up only)");
 		double pressed_at = 0;
 		bool action_down = false, vol_down = false, combo = false;
 		while (running_) {
@@ -538,6 +545,8 @@ private:
 				if (ev.type != EV_KEY || ev.code != KEY_VOLUMEDOWN || ev.value == 2)
 					continue;
 				vol_down = ev.value == 1;
+				if (!vol_down || !action_down)
+					VRDriverInput()->UpdateBooleanComponent(volume_down_, vol_down, 0.0);
 				if (vol_down && action_down && !combo) {
 					combo = true;
 					VRDriverInput()->UpdateBooleanComponent(recenter_, false, 0.0);
@@ -545,7 +554,11 @@ private:
 				}
 			}
 			while (read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-				if (ev.type != EV_KEY || ev.code != kActionKey || ev.value == 2)   // 2: autorepeat
+				if (ev.type == EV_KEY && ev.code == KEY_VOLUMEUP && ev.value != 2) {   // 2: autorepeat
+					VRDriverInput()->UpdateBooleanComponent(volume_up_, ev.value == 1, 0.0);
+					continue;
+				}
+				if (ev.type != EV_KEY || ev.code != kActionKey || ev.value == 2)
 					continue;
 				const double t = ev.input_event_sec + ev.input_event_usec * 1e-6;
 				if (ev.value == 1) {
@@ -998,6 +1011,7 @@ private:
 	static constexpr double kWakeDegrees = 15.0, kWakeMetres = 0.10;   // picked up, see TrackingThread
 	static constexpr double kTapSeconds = 1.0;   // shorter than SteamVR's quickrecenter long press (1 s): a tap
 	VRInputComponentHandle_t system_ = k_ulInvalidInputComponentHandle, recenter_ = k_ulInvalidInputComponentHandle;
+	VRInputComponentHandle_t volume_up_ = k_ulInvalidInputComponentHandle, volume_down_ = k_ulInvalidInputComponentHandle;
 	std::thread button_thread_;
 	std::thread thread_;
 	timing::Panel panel_ = {};       // the last panel timing read (vrserver's thread only)

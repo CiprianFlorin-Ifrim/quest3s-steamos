@@ -13,6 +13,16 @@
 			"order": 2,
 			"click": true
 		},
+		"/input/volume_up": {
+			"type": "button",
+			"order": 3,
+			"click": true
+		},
+		"/input/volume_down": {
+			"type": "button",
+			"order": 4,
+			"click": true
+		},
 		"/pose/raw": {
 			"type": "pose"
 		}
